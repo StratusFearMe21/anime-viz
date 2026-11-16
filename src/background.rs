@@ -477,6 +477,10 @@ fn spawn_lasers(
 ) {
     let (mesh, settings) = scene;
     let settings = settings.as_deref().cloned().unwrap_or_default();
+    if !settings.lasers.enabled {
+        notes.clear();
+        return;
+    }
     for note in notes.read() {
         let Ok(playback) = playbacks.get(note.song) else {
             continue;
@@ -529,7 +533,7 @@ fn animate_lasers(
         .ok()
         .map(|window| Vec2::new(window.width(), window.height()));
     for (entity, mut laser, material, mut transform) in &mut lasers {
-        if flashes.song != Some(laser.song) {
+        if !settings.lasers.enabled || flashes.song != Some(laser.song) {
             commands.entity(entity).try_despawn();
             continue;
         }
@@ -619,6 +623,57 @@ mod tests {
     use super::*;
     use crate::midi::{LoudestTracks, MidiSequence};
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn disabling_lasers_clears_active_bolts_and_does_not_replay_disabled_notes() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<LaserMaterial>>()
+            .init_resource::<ScenePalette>()
+            .init_resource::<Time<Real>>()
+            .add_message::<MidiNoteEvent>()
+            .add_systems(Update, (spawn_lasers, animate_lasers).chain());
+        let song = app.world_mut().spawn(playback()).id();
+        app.insert_resource(PitchFlashes {
+            song: Some(song),
+            ..default()
+        });
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.world_mut().run_system_once(setup_lasers).unwrap();
+        let hit = MidiNoteEvent {
+            song,
+            ..note(0.0, 60, 2)
+        };
+        let count = |app: &mut App| {
+            app.world_mut()
+                .query_filtered::<Entity, With<PitchLaser>>()
+                .iter(app.world())
+                .count()
+        };
+
+        app.world_mut().write_message(hit);
+        app.update();
+        assert_eq!(count(&mut app), 1);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .lasers
+            .enabled = false;
+        app.world_mut().write_message(hit);
+        app.update();
+        assert_eq!(count(&mut app), 0);
+
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .lasers
+            .enabled = true;
+        // Keep buffered messages alive so re-enabling cannot hide a stale-reader bug.
+        app.world_mut().run_schedule(Update);
+        assert_eq!(count(&mut app), 0);
+        app.world_mut().write_message(hit);
+        app.update();
+        assert_eq!(count(&mut app), 1);
+    }
 
     #[test]
     fn settings_resize_active_lasers_without_changing_their_travel_deadline() {

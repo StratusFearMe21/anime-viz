@@ -418,6 +418,7 @@ impl Default for RenderingSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaserSettings {
+    pub enabled: bool,
     pub lightness_boost: f32,
     pub min_note_seconds: f64,
     pub duration_scale: f64,
@@ -431,6 +432,7 @@ pub struct LaserSettings {
 impl Default for LaserSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             lightness_boost: 0.2,
             min_note_seconds: 0.1,
             duration_scale: 1.0,
@@ -1040,6 +1042,7 @@ fn rendering_controls(
 }
 
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
+    ui.checkbox(&mut settings.enabled, "Enable lasers");
     ui.small(
         "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
     );
