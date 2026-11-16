@@ -32,7 +32,7 @@ mod visualizer;
 
 use background::PitchBackgroundPlugin;
 use bloom::SceneBloomPlugin;
-use dancer::{DancerPlugin, DancerSettings};
+use dancer::DancerPlugin;
 use midi_playback::{MidiNoteEntity, MidiPlayback, MidiPlaybackPlugin};
 use player::{MusicPlayer, MusicPlayerPlugin};
 use scene_theme::SceneThemePlugin;
@@ -146,7 +146,6 @@ fn toolbar(
     mut player: ResMut<MusicPlayer>,
     notes: Query<&MidiNoteEntity>,
     mut playbacks: Query<&mut MidiPlayback>,
-    mut dancer_settings: ResMut<DancerSettings>,
     mut settings: SettingsUi,
     // Creating a native macOS file dialog must happen on the main thread.
     _main_thread: NonSendMarker,
@@ -172,7 +171,7 @@ fn toolbar(
                 }
             });
             ui.separator();
-            ui.checkbox(&mut dancer_settings.full_outline, "Full outline");
+            ui.checkbox(&mut settings.values.dancer.full_outline, "Full outline");
             if ui.button("Settings").clicked() {
                 settings.panel.open = !settings.panel.open;
             }

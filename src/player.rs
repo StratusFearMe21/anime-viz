@@ -771,7 +771,8 @@ mod tests {
             })
             .add_systems(Last, measure);
         app.world_mut()
-            .resource_mut::<crate::dancer::DancerSettings>()
+            .resource_mut::<VisualSettings>()
+            .dancer
             .full_outline = std::env::var_os("OSCILI_BENCHMARK_FULL_OUTLINE").is_some();
         assert!(app.run().is_success());
     }

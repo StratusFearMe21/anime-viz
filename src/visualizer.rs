@@ -52,6 +52,7 @@ const DIAMOND_EXPANSION_BEATS: f64 = 3.4;
 #[cfg(test)]
 const EXPANSION_CURVE: EaseFunction = EaseFunction::CircularOut;
 
+#[cfg(test)]
 pub(crate) fn is_bass(note: &MidiNoteEvent) -> bool {
     is_bass_with(note, 48)
 }

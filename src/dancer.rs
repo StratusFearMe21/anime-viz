@@ -12,12 +12,11 @@ use crate::{
     midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
     player::{MusicPlayer, SongAudio},
     scene_theme::{ScenePalette, SceneThemeSystems},
-    settings::VisualSettings,
-    visualizer::is_bass,
+    settings::{DancerVisualSettings, VisualSettings},
+    visualizer::is_bass_with,
 };
 
 /// Minimum dancer height in logical pixels, even when the window is smaller.
-const MIN_DANCER_HEIGHT: f32 = 400.0;
 
 pub struct DancerPlugin;
 
@@ -33,7 +32,7 @@ impl Plugin for DancerPlugin {
         );
         app.insert_resource(clip)
             .init_resource::<ScenePalette>()
-            .init_resource::<DancerSettings>()
+            .init_resource::<VisualSettings>()
             .init_resource::<BassFlash>()
             .init_gizmo_group::<DancerGizmos>()
             .add_systems(Startup, spawn_dancer)
@@ -52,34 +51,54 @@ impl Plugin for DancerPlugin {
     }
 }
 
-#[derive(Resource, Default)]
-pub struct DancerSettings {
-    pub full_outline: bool,
-}
-
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct DancerGizmos;
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 struct BassFlash {
     song: Option<Entity>,
     strength: f32,
+    decay_seconds: f32,
+}
+
+impl Default for BassFlash {
+    fn default() -> Self {
+        Self {
+            song: None,
+            strength: 0.0,
+            decay_seconds: 0.23,
+        }
+    }
 }
 
 impl BassFlash {
     fn decay(&mut self, seconds: f32) {
-        self.strength *= (-seconds / 0.23).exp();
+        self.strength *= (-seconds / self.decay_seconds).exp();
     }
 
+    #[cfg(test)]
     fn hit(&mut self, velocity: u8) {
-        self.strength = self.strength.max(0.3 + 0.7 * f32::from(velocity) / 127.0);
+        self.hit_with(velocity, &DancerVisualSettings::default());
+    }
+    fn hit_with(&mut self, velocity: u8, settings: &DancerVisualSettings) {
+        let strength = (settings.flash_floor
+            + settings.flash_velocity_gain * f32::from(velocity) / 127.0)
+            .clamp(0.0, 1.0);
+        if strength >= self.strength {
+            self.strength = strength;
+            self.decay_seconds = settings.flash_decay_seconds;
+        }
     }
 
+    #[cfg(test)]
     fn color(&self, palette: ScenePalette) -> Color {
+        self.color_with(palette, &VisualSettings::default())
+    }
+    fn color_with(&self, palette: ScenePalette, settings: &VisualSettings) -> Color {
         let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_srgb());
         // Preserve the palette's complete baseline color. Bright palettes still
         // have headroom to flash without a hard cap dimming their resting pose.
-        color.lightness += (1.0 - color.lightness) * self.strength * 0.8;
+        color.lightness += (1.0 - color.lightness) * self.strength * settings.dancer.flash_headroom;
         let rgb: Srgb<f32> = Srgb::from_color(color);
         Color::srgb(rgb.red, rgb.green, rgb.blue)
     }
@@ -208,6 +227,7 @@ struct OutlineDancer {
 }
 
 impl OutlineDancer {
+    #[cfg(test)]
     fn advance(
         &mut self,
         song: Option<Entity>,
@@ -215,6 +235,24 @@ impl OutlineDancer {
         bpm: f64,
         delta: f64,
         playing: bool,
+    ) {
+        self.advance_with(
+            song,
+            position,
+            bpm,
+            delta,
+            playing,
+            &DancerVisualSettings::default(),
+        );
+    }
+    fn advance_with(
+        &mut self,
+        song: Option<Entity>,
+        position: Option<f64>,
+        bpm: f64,
+        delta: f64,
+        playing: bool,
+        settings: &DancerVisualSettings,
     ) {
         if song != self.song {
             self.song = song;
@@ -236,9 +274,11 @@ impl OutlineDancer {
         }
         // Audio playheads arrive at buffer boundaries. Smooth that clock at render
         // frequency while remaining anchored to audio; long frame stalls catch up directly.
-        if self.clock_started && delta > 0.0 && delta < 0.1 {
+        if self.clock_started && delta > 0.0 && delta < settings.smoothing_frame_limit {
             let predicted = self.last_position + delta;
-            position = predicted + (position - predicted) * (1.0 - (-delta / 0.08).exp());
+            position = predicted
+                + (position - predicted)
+                    * (1.0 - (-delta / settings.clock_correction_seconds).exp());
         }
         if bpm.is_finite() && bpm > 0.0 {
             self.beats += (position - self.last_position).max(0.0) * bpm / 60.0;
@@ -275,6 +315,7 @@ fn advance_dancer(
     audio: SongAudio,
     mut dancers: Query<&mut OutlineDancer>,
     time: Res<Time<Real>>,
+    settings: Res<VisualSettings>,
 ) {
     let song = player.song_entity();
     let sampler_position = song.and_then(|entity| audio.position_seconds(entity));
@@ -286,7 +327,14 @@ fn advance_dancer(
     let bpm = player.tempo().map_or(120.0, |(bpm, _)| bpm);
     let playing = !player.is_paused() && sampler_position.is_some();
     for mut dancer in &mut dancers {
-        dancer.advance(song, position, bpm, time.delta_secs_f64(), playing);
+        dancer.advance_with(
+            song,
+            position,
+            bpm,
+            time.delta_secs_f64(),
+            playing,
+            &settings.dancer,
+        );
     }
 }
 
@@ -295,6 +343,7 @@ fn update_bass_flash(
     mut hits: MessageReader<MidiNoteEvent>,
     time: Res<Time<Real>>,
     mut flash: ResMut<BassFlash>,
+    settings: Res<VisualSettings>,
 ) {
     let song = player.song_entity();
     if flash.song != song {
@@ -305,8 +354,11 @@ fn update_bass_flash(
         flash.decay(time.delta_secs());
     }
     for note in hits.read() {
-        if Some(note.song) == song && note.kind == NoteKind::On && is_bass(note) {
-            flash.hit(note.velocity);
+        if Some(note.song) == song
+            && note.kind == NoteKind::On
+            && is_bass_with(note, settings.shapes.bass_cutoff)
+        {
+            flash.hit_with(note.velocity, &settings.dancer);
         }
     }
 }
@@ -316,26 +368,26 @@ fn draw_dancer(
     clip: Res<OutlineClip>,
     windows: Query<&Window, With<PrimaryWindow>>,
     dancers: Query<&OutlineDancer>,
-    settings: Res<DancerSettings>,
+    settings: Res<VisualSettings>,
     flash: Res<BassFlash>,
     palette: Res<ScenePalette>,
 ) {
     let Ok(window) = windows.single() else {
         return;
     };
-    let height = (window.height() * 0.72)
-        .min(window.width() * 0.86 / clip.aspect_ratio)
-        .max(MIN_DANCER_HEIGHT);
+    let height = (window.height() * settings.dancer.height_fraction)
+        .min(window.width() * settings.dancer.width_fraction / clip.aspect_ratio)
+        .max(settings.dancer.min_height);
     for dancer in &dancers {
         let (pose, next, alpha) = clip.frame_at(dancer.source_seconds(clip.source_bpm));
         // Reuse the linear conversion across all of the interior strokes too.
-        let color = flash.color(*palette).to_linear();
+        let color = flash.color_with(*palette, &settings).to_linear();
         gizmos.linestrip_2d(
             interpolate_path(&pose.outline_from, &pose.outline_to, alpha)
                 .map(|point| point * height),
             color,
         );
-        if settings.full_outline {
+        if settings.dancer.full_outline {
             // Advect both drawings with video motion and blend strokes that appear or
             // disappear under occlusion, rather than switching the details abruptly.
             for (path, forward) in pose.details.iter().zip(&pose.details_forward) {
@@ -357,6 +409,53 @@ fn draw_dancer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn dancer_settings_update_the_outline_without_restarting_the_pose_or_flash() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_gizmo_group::<DancerGizmos>();
+        let entity = app
+            .world_mut()
+            .spawn(OutlineDancer {
+                beats: 3.0,
+                ..default()
+            })
+            .id();
+        {
+            let mut s = app.world_mut().resource_mut::<VisualSettings>();
+            s.dancer.full_outline = true;
+            s.dancer.min_height = 500.0;
+            s.dancer_stroke_width = 6.0;
+        }
+        app.world_mut()
+            .run_system_once(apply_stroke_settings)
+            .unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<GizmoConfigStore>()
+                .config::<DancerGizmos>()
+                .0
+                .line
+                .width,
+            6.0
+        );
+        assert_eq!(app.world().get::<OutlineDancer>(entity).unwrap().beats, 3.0);
+        let mut flash = BassFlash::default();
+        flash.hit(127);
+        let mut settings = app.world().resource::<VisualSettings>().clone();
+        settings.dancer.flash_decay_seconds = 9.0;
+        settings.dancer.flash_headroom = 0.0;
+        let color = flash.color_with(ScenePalette::Neon, &settings).to_srgba();
+        assert!(
+            color.red.abs() < 0.00001
+                && (color.green - 229.0 / 255.0).abs() < 0.00001
+                && (color.blue - 1.0).abs() < 0.00001
+        );
+        flash.decay(0.23);
+        assert!((flash.strength - 0.36787945).abs() < 0.00001);
+    }
 
     fn clip() -> OutlineClip {
         OutlineClip::from_json(include_str!("../assets/animations/anime-dancing.json")).unwrap()
@@ -434,7 +533,7 @@ mod tests {
         flash.decay(2.0);
         let faded: Okhsl<f32> = convert(flash.color(ScenePalette::Neon));
         assert!((faded.lightness - base.lightness).abs() < 0.0001);
-        assert!(!DancerSettings::default().full_outline);
+        assert!(!DancerVisualSettings::default().full_outline);
     }
 
     #[test]

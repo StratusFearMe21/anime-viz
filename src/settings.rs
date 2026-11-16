@@ -15,6 +15,7 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
+    pub dancer: DancerVisualSettings,
     pub shapes: ShapeSettings,
     pub background: BackgroundSettings,
     pub triangle_stroke_width: f32,
@@ -33,6 +34,7 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
+            dancer: DancerVisualSettings::default(),
             shapes: ShapeSettings::default(),
             background: BackgroundSettings::default(),
             triangle_stroke_width: 2.5,
@@ -247,6 +249,36 @@ impl Default for ShapeSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DancerVisualSettings {
+    pub full_outline: bool,
+    pub min_height: f32,
+    pub height_fraction: f32,
+    pub width_fraction: f32,
+    pub flash_decay_seconds: f32,
+    pub flash_floor: f32,
+    pub flash_velocity_gain: f32,
+    pub flash_headroom: f32,
+    pub clock_correction_seconds: f64,
+    pub smoothing_frame_limit: f64,
+}
+impl Default for DancerVisualSettings {
+    fn default() -> Self {
+        Self {
+            full_outline: false,
+            min_height: 400.0,
+            height_fraction: 0.72,
+            width_fraction: 0.86,
+            flash_decay_seconds: 0.23,
+            flash_floor: 0.3,
+            flash_velocity_gain: 0.7,
+            flash_headroom: 0.8,
+            clock_correction_seconds: 0.08,
+            smoothing_frame_limit: 0.1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaserSettings {
     pub lightness_boost: f32,
     pub min_note_seconds: f64,
@@ -277,16 +309,24 @@ impl Default for LaserSettings {
 pub enum SettingsCategory {
     #[default]
     General,
+    Dancer,
     Shapes,
     Background,
     Lasers,
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 4] = [Self::General, Self::Shapes, Self::Background, Self::Lasers];
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Dancer,
+        Self::Shapes,
+        Self::Background,
+        Self::Lasers,
+    ];
     fn label(self) -> &'static str {
         match self {
             Self::General => "Playback and strokes",
+            Self::Dancer => "Dancer",
             Self::Shapes => "Note shapes",
             Self::Background => "Background",
             Self::Lasers => "Lasers",
@@ -526,6 +566,68 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     ui.small("Sizes and easing update live. Durations and bass classification apply to new animation phases.");
 }
 
+fn dancer_controls(ui: &mut egui::Ui, s: &mut DancerVisualSettings) {
+    number(ui, "Minimum height", &mut s.min_height, 0.0..=8192.0, " px");
+    number(
+        ui,
+        "Window height fraction",
+        &mut s.height_fraction,
+        0.0..=2.0,
+        "",
+    );
+    number(
+        ui,
+        "Window width fraction",
+        &mut s.width_fraction,
+        0.0..=2.0,
+        "",
+    );
+    number(
+        ui,
+        "Bass flash decay",
+        &mut s.flash_decay_seconds,
+        0.001..=60.0,
+        " s",
+    );
+    number(
+        ui,
+        "Bass flash minimum strength",
+        &mut s.flash_floor,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Bass flash velocity gain",
+        &mut s.flash_velocity_gain,
+        0.0..=4.0,
+        "",
+    );
+    number(
+        ui,
+        "Bass flash lightness headroom",
+        &mut s.flash_headroom,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Audio clock smoothing scale",
+        &mut s.clock_correction_seconds,
+        0.001..=10.0,
+        " s",
+    );
+    number(
+        ui,
+        "Direct catch-up frame threshold",
+        &mut s.smoothing_frame_limit,
+        0.001..=10.0,
+        " s",
+    );
+    ui.checkbox(&mut s.full_outline, "Full outline");
+    ui.small("Flash decay applies to new hits. Outline, fit and brightness update live.");
+}
+
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
     ui.small(
         "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
@@ -608,6 +710,7 @@ pub fn show_settings(
             egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
                 match panel.category {
                     SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Dancer => dancer_controls(ui, &mut settings.dancer),
                     SettingsCategory::Shapes => shapes_controls(ui, &mut settings.shapes),
                     SettingsCategory::Background => background_controls(ui, &mut settings.background),
                     SettingsCategory::General => {
@@ -659,6 +762,7 @@ pub fn show_settings(
                     let defaults = VisualSettings::default();
                     match panel.category {
                         SettingsCategory::Lasers => settings.lasers = defaults.lasers,
+                        SettingsCategory::Dancer => settings.dancer = defaults.dancer,
                         SettingsCategory::Shapes => settings.shapes = defaults.shapes,
                         SettingsCategory::Background => settings.background = defaults.background,
                         SettingsCategory::General => {
