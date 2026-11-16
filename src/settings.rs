@@ -15,6 +15,7 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
+    pub background: BackgroundSettings,
     pub triangle_stroke_width: f32,
     pub circle_stroke_width: f32,
     pub dancer_stroke_width: f32,
@@ -31,12 +32,44 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
+            background: BackgroundSettings::default(),
             triangle_stroke_width: 2.5,
             circle_stroke_width: 2.5,
             dancer_stroke_width: 2.5,
             circle_max_stroke_width: 14.0,
             circle_fade_start: 0.75,
             circle_fade_end: 0.95,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    Automatic,
+    Landscape,
+    Portrait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackgroundSettings {
+    pub attack_seconds: f64,
+    pub attack_fraction: f64,
+    pub lifetime_beats: f64,
+    pub lightness_baseline: f32,
+    pub reference_octave: f32,
+    pub layout: LayoutMode,
+    pub portrait_ratio: f32,
+}
+impl Default for BackgroundSettings {
+    fn default() -> Self {
+        Self {
+            attack_seconds: 0.02,
+            attack_fraction: 0.1,
+            lifetime_beats: 1.0,
+            lightness_baseline: 0.4,
+            reference_octave: 6.0,
+            layout: LayoutMode::Automatic,
+            portrait_ratio: 1.0,
         }
     }
 }
@@ -72,14 +105,16 @@ impl Default for LaserSettings {
 pub enum SettingsCategory {
     #[default]
     General,
+    Background,
     Lasers,
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 2] = [Self::General, Self::Lasers];
+    const ALL: [Self; 3] = [Self::General, Self::Background, Self::Lasers];
     fn label(self) -> &'static str {
         match self {
             Self::General => "Playback and strokes",
+            Self::Background => "Background",
             Self::Lasers => "Lasers",
         }
     }
@@ -119,6 +154,63 @@ fn number<N: egui::emath::Numeric>(
     if !value.to_f64().is_finite() {
         *value = previous;
     }
+}
+
+fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
+    ui.small("Appearance updates live. Envelope timing applies to new flashes.");
+    number(
+        ui,
+        "Peak lightness at reference octave",
+        &mut s.lightness_baseline,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Reference octave (one-based)",
+        &mut s.reference_octave,
+        1.0..=11.0,
+        "",
+    );
+    number(
+        ui,
+        "Attack duration",
+        &mut s.attack_seconds,
+        0.0..=60.0,
+        " s",
+    );
+    number(
+        ui,
+        "Maximum attack fraction of a beat",
+        &mut s.attack_fraction,
+        0.0..=0.99,
+        "",
+    );
+    number(
+        ui,
+        "Flash lifetime",
+        &mut s.lifetime_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    egui::ComboBox::from_label("Layout")
+        .selected_text(format!("{:?}", s.layout))
+        .show_ui(ui, |ui| {
+            for layout in [
+                LayoutMode::Automatic,
+                LayoutMode::Landscape,
+                LayoutMode::Portrait,
+            ] {
+                ui.selectable_value(&mut s.layout, layout, format!("{layout:?}"));
+            }
+        });
+    number(
+        ui,
+        "Automatic portrait height/width threshold",
+        &mut s.portrait_ratio,
+        0.01..=10.0,
+        "",
+    );
 }
 
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
@@ -203,6 +295,7 @@ pub fn show_settings(
             egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
                 match panel.category {
                     SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Background => background_controls(ui, &mut settings.background),
                     SettingsCategory::General => {
             ui.strong("Playback");
             ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
@@ -252,7 +345,10 @@ pub fn show_settings(
                     let defaults = VisualSettings::default();
                     match panel.category {
                         SettingsCategory::Lasers => settings.lasers = defaults.lasers,
-                        SettingsCategory::General => { let lasers = settings.lasers; *settings = defaults; settings.lasers = lasers; }
+                        SettingsCategory::Background => settings.background = defaults.background,
+                        SettingsCategory::General => { let lasers = settings.lasers;
+                            let background = settings.background; *settings = defaults; settings.lasers = lasers;
+                            settings.background = background; }
                     }
                 }
                 if ui.button("Reset all settings").clicked() { *settings = VisualSettings::default(); }

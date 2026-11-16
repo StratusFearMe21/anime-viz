@@ -16,7 +16,7 @@ use crate::{
     midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
     player::MusicPlayer,
     scene_theme::{ScenePalette, SceneThemeSystems},
-    settings::VisualSettings,
+    settings::{BackgroundSettings, LayoutMode, VisualSettings},
 };
 
 pub struct PitchBackgroundPlugin;
@@ -45,6 +45,7 @@ impl Plugin for PitchBackgroundPlugin {
 }
 
 const PITCH_CLASSES: usize = 12;
+#[cfg(test)]
 const ATTACK_SECONDS: f64 = 0.02;
 /// Starting OKHSL lightness at middle C, before octave scaling and scene bloom.
 const SEGMENT_LIGHTNESS_BASELINE: f32 = 0.4;
@@ -73,8 +74,12 @@ struct PitchLayout {
 }
 
 impl PitchLayout {
-    fn new(size: Vec2) -> Self {
-        let portrait = size.y > size.x;
+    fn with_settings(size: Vec2, settings: &BackgroundSettings) -> Self {
+        let portrait = match settings.layout {
+            LayoutMode::Automatic => size.y > size.x * settings.portrait_ratio,
+            LayoutMode::Portrait => true,
+            LayoutMode::Landscape => false,
+        };
         let (along, across) = if portrait {
             (size.y, size.x)
         } else {
@@ -217,7 +222,7 @@ impl PitchLaser {
     }
 
     fn dimensions_with(&self, size: Vec2, settings: &VisualSettings) -> Vec2 {
-        let layout = PitchLayout::new(size);
+        let layout = PitchLayout::with_settings(size, &settings.background);
         // Grow out of the source, then keep the original fixed bolt dimensions.
         let length = (self.head_along(layout.along) - self.origin_along(layout.along))
             .abs()
@@ -231,7 +236,7 @@ impl PitchLaser {
     }
 
     fn transform_with(&self, size: Vec2, settings: &VisualSettings) -> Transform {
-        let layout = PitchLayout::new(size);
+        let layout = PitchLayout::with_settings(size, &settings.background);
         let dimensions = self.dimensions_with(size, settings);
         let center = layout.point(
             self.head_along(layout.along) - self.direction.sign() * dimensions.x * 0.5,
@@ -259,7 +264,8 @@ impl PitchLaser {
         let dimensions = self.dimensions_with(size, settings);
         LaserMaterial {
             color: segment_color(
-                self.peak_lightness + settings.lasers.lightness_boost,
+                restyle_lightness(self.peak_lightness, &settings.background)
+                    + settings.lasers.lightness_boost,
                 palette,
             )
             .to_linear(),
@@ -282,6 +288,7 @@ struct PitchFlash {
     onset: f64,
     clock: f64,
     beat_seconds: f64,
+    attack_seconds: f64,
     initial_lightness: f32,
     peak_lightness: f32,
 }
@@ -292,13 +299,21 @@ impl PitchFlash {
         if age < 0.0 || age >= self.beat_seconds {
             return 0.0;
         }
-        let attack = ATTACK_SECONDS.min(self.beat_seconds * 0.1);
+        let attack = self.attack_seconds;
         if age < attack {
             self.initial_lightness
                 + (self.peak_lightness - self.initial_lightness) * smoothstep(age / attack)
         } else {
             self.peak_lightness * (1.0 - smoothstep((age - attack) / (self.beat_seconds - attack)))
         }
+    }
+
+    fn lightness_with(&self, clock: f64, settings: &BackgroundSettings) -> f32 {
+        Self {
+            peak_lightness: restyle_lightness(self.peak_lightness, settings),
+            ..*self
+        }
+        .lightness_at(clock)
     }
 
     fn advance(&mut self, playback: Option<&MidiPlayback>, delta: f64) {
@@ -326,6 +341,12 @@ fn smoothstep(value: f64) -> f32 {
 /// All twelve notes within an octave share a peak, including partial end octaves.
 fn octave_lightness(key: u8) -> f32 {
     (SEGMENT_LIGHTNESS_BASELINE * f32::from(key / 12 + 1) / 6.0).clamp(0.0, 1.0)
+}
+
+fn restyle_lightness(peak: f32, settings: &BackgroundSettings) -> f32 {
+    (peak * settings.lightness_baseline / SEGMENT_LIGHTNESS_BASELINE * 6.0
+        / settings.reference_octave)
+        .clamp(0.0, 1.0)
 }
 
 fn segment_color(lightness: f32, palette: ScenePalette) -> Color {
@@ -361,12 +382,22 @@ impl PitchFlashes {
             && playback.is_loudest_at(note.track, note.seconds)
     }
 
+    #[cfg(test)]
     fn trigger(&mut self, note: &MidiNoteEvent, playback: &MidiPlayback) {
+        self.trigger_with(note, playback, &BackgroundSettings::default());
+    }
+    fn trigger_with(
+        &mut self,
+        note: &MidiNoteEvent,
+        playback: &MidiPlayback,
+        settings: &BackgroundSettings,
+    ) {
         if !self.accepts_note(note, playback) {
             return;
         }
         // Capture this note's visual beat. Future BPM edits affect future hits.
-        let beat_seconds = note.seconds - note.approach_seconds;
+        let beat = note.seconds - note.approach_seconds;
+        let beat_seconds = beat * settings.lifetime_beats;
         let clock = playback.position_seconds().unwrap_or(note.seconds);
         if !beat_seconds.is_finite()
             || beat_seconds <= 0.0
@@ -384,12 +415,17 @@ impl PitchFlashes {
             hit.peak_lightness = hit.peak_lightness.max(peak_lightness);
             return;
         }
-        let initial_lightness = self.hits[pitch].map_or(0.0, |hit| hit.lightness_at(note.seconds));
+        let initial_lightness =
+            self.hits[pitch].map_or(0.0, |hit| hit.lightness_with(note.seconds, settings));
         self.hits[pitch] = Some(PitchFlash {
             song: note.song,
             onset: note.seconds,
             clock,
             beat_seconds,
+            attack_seconds: settings
+                .attack_seconds
+                .min(beat * settings.attack_fraction)
+                .min(beat_seconds * 0.99),
             initial_lightness,
             peak_lightness,
         });
@@ -507,7 +543,9 @@ fn update_flashes(
     mut notes: MessageReader<MidiNoteEvent>,
     time: Res<Time<Real>>,
     mut flashes: ResMut<PitchFlashes>,
+    settings: Option<Res<VisualSettings>>,
 ) {
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     flashes.sync_song(player.song_entity());
     for slot in &mut flashes.hits {
         if let Some(hit) = slot {
@@ -519,7 +557,7 @@ fn update_flashes(
     }
     for note in notes.read() {
         if let Ok(playback) = playbacks.get(note.song) {
-            flashes.trigger(note, playback);
+            flashes.trigger_with(note, playback, &settings.background);
         }
     }
 }
@@ -528,14 +566,21 @@ fn draw_background(
     windows: Query<&Window, With<PrimaryWindow>>,
     flashes: Res<PitchFlashes>,
     palette: Res<ScenePalette>,
+    settings: Option<Res<VisualSettings>>,
     mut strips: Query<(&BackgroundStrip, &mut Sprite, &mut Transform)>,
 ) {
     let Ok(window) = windows.single() else {
         return;
     };
-    let layout = PitchLayout::new(Vec2::new(window.width(), window.height()));
+    let settings = settings.as_deref().cloned().unwrap_or_default();
+    let layout = PitchLayout::with_settings(
+        Vec2::new(window.width(), window.height()),
+        &settings.background,
+    );
     for (strip, mut sprite, mut transform) in &mut strips {
-        let lightness = flashes.hits[strip.0].map_or(0.0, |hit| hit.lightness_at(hit.clock));
+        let lightness = flashes.hits[strip.0].map_or(0.0, |hit| {
+            hit.lightness_with(hit.clock, &settings.background)
+        });
         let color = segment_color(lightness, *palette);
         let size = Some(layout.strip_size());
         if sprite.color != color || sprite.custom_size != size {
@@ -638,6 +683,51 @@ mod tests {
                 .z,
             0.6
         );
+    }
+
+    #[test]
+    fn background_settings_restyle_frozen_flashes_and_preserve_their_envelope() {
+        use crate::settings::{LayoutMode, VisualSettings};
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>();
+        app.world_mut().spawn((
+            Window {
+                resolution: (1200, 600).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        let mut hits = flashes();
+        hits.trigger(&note(0.0, 60, 2), &playback());
+        hits.hits[0].as_mut().unwrap().clock = 0.25;
+        app.insert_resource(hits);
+        app.world_mut().run_system_once(setup_background).unwrap();
+        app.world_mut().run_system_once(draw_background).unwrap();
+        let strip = app
+            .world_mut()
+            .query::<(Entity, &BackgroundStrip)>()
+            .iter(app.world())
+            .find(|(_, strip)| strip.0 == 0)
+            .unwrap()
+            .0;
+        let before = app.world().get::<Sprite>(strip).unwrap().color;
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.background.lightness_baseline = 0.8;
+            settings.background.lifetime_beats = 4.0;
+            settings.background.attack_seconds = 0.2;
+            settings.background.layout = LayoutMode::Portrait;
+        }
+        app.world_mut().run_system_once(draw_background).unwrap();
+        assert_ne!(app.world().get::<Sprite>(strip).unwrap().color, before);
+        assert_eq!(
+            app.world().get::<Sprite>(strip).unwrap().custom_size,
+            Some(Vec2::new(1200.0, 50.0))
+        );
+        let hit = app.world().resource::<PitchFlashes>().hits[0].unwrap();
+        assert_eq!(hit.beat_seconds, 0.5);
+        assert_eq!(hit.lightness_at(0.5), 0.0);
     }
 
     fn playback() -> MidiPlayback {
@@ -878,6 +968,7 @@ mod tests {
             onset: 0.0,
             clock: 0.02,
             beat_seconds: 0.5,
+            attack_seconds: 0.02,
             initial_lightness: 0.0,
             peak_lightness: SEGMENT_LIGHTNESS_BASELINE,
         };
@@ -1677,6 +1768,7 @@ mod tests {
             };
             // Hold a real background sprite at its peak throughout the captures.
             flashes.hits[0] = Some(PitchFlash {
+                attack_seconds: 0.02,
                 song: Entity::PLACEHOLDER,
                 onset: 0.0,
                 clock: 0.02,
