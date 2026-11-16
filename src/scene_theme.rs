@@ -413,14 +413,19 @@ fn update_theme(
     time: Res<Time<Real>>,
     mut theme: ResMut<StageTheme>,
     mut palette: ResMut<ScenePalette>,
-    settings: Option<Res<VisualSettings>>,
+    configuration: (Option<Res<VisualSettings>>, Local<ScenePalette>),
 ) {
+    let (settings, mut previous_idle) = configuration;
     let settings = settings.as_deref().cloned().unwrap_or_default();
-    let mut next_palette = if theme.song.is_none() && player.song_entity().is_none() {
+    let mut next_palette = if theme.song.is_none()
+        && player.song_entity().is_none()
+        && *previous_idle != settings.palettes.idle_palette
+    {
         settings.palettes.idle_palette
     } else {
         *palette
     };
+    *previous_idle = settings.palettes.idle_palette;
     theme.sync_song_with(
         player.song_entity(),
         &mut next_palette,
@@ -593,6 +598,31 @@ fn draw_star(
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn idle_palette_edits_apply_without_overwriting_other_palette_changes() {
+        let mut app = App::new();
+        app.init_resource::<MusicPlayer>()
+            .init_resource::<StageTheme>()
+            .init_resource::<VisualSettings>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<ScenePalette>()
+            .add_message::<MidiSongStageEvent>()
+            .add_systems(Update, update_theme);
+        app.update();
+        *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Aurora;
+        app.update();
+        assert_eq!(
+            *app.world().resource::<ScenePalette>(),
+            ScenePalette::Aurora
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .palettes
+            .idle_palette = ScenePalette::Candy;
+        app.update();
+        assert_eq!(*app.world().resource::<ScenePalette>(), ScenePalette::Candy);
+    }
 
     #[test]
     fn transition_settings_change_star_geometry_but_keep_an_active_wipes_timing() {
