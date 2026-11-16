@@ -16,6 +16,7 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
+    pub transitions: TransitionSettings,
     pub palettes: PaletteSettings,
     pub dancer: DancerVisualSettings,
     pub shapes: ShapeSettings,
@@ -36,6 +37,7 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
+            transitions: TransitionSettings::default(),
             palettes: PaletteSettings::default(),
             dancer: DancerVisualSettings::default(),
             shapes: ShapeSettings::default(),
@@ -315,6 +317,40 @@ impl Default for PaletteSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionSettings {
+    pub wipe_beats: f64,
+    pub cover_fraction: f64,
+    pub inner_radius: f32,
+    pub fade_brightness: f32,
+    pub peak_brightness: f32,
+    pub hdr_boost_start: f32,
+    pub points: u32,
+    pub rotation_degrees: f32,
+    pub coverage_margin: f32,
+    pub growth_curve: MotionCurve,
+    pub fade_curve: MotionCurve,
+    pub brightness_curve: MotionCurve,
+}
+impl Default for TransitionSettings {
+    fn default() -> Self {
+        Self {
+            wipe_beats: 2.0,
+            cover_fraction: 0.55,
+            inner_radius: 0.45,
+            fade_brightness: 0.5,
+            peak_brightness: 4.0,
+            hdr_boost_start: 0.9,
+            points: 5,
+            rotation_degrees: 90.0,
+            coverage_margin: 64.0,
+            growth_curve: MotionCurve::CubicInOut,
+            fade_curve: MotionCurve::SmoothStep,
+            brightness_curve: MotionCurve::SmoothStep,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaserSettings {
     pub lightness_boost: f32,
     pub min_note_seconds: f64,
@@ -345,6 +381,7 @@ impl Default for LaserSettings {
 pub enum SettingsCategory {
     #[default]
     General,
+    Transitions,
     Palettes,
     Dancer,
     Shapes,
@@ -353,8 +390,9 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
+        Self::Transitions,
         Self::Palettes,
         Self::Dancer,
         Self::Shapes,
@@ -364,6 +402,7 @@ impl SettingsCategory {
     fn label(self) -> &'static str {
         match self {
             Self::General => "Playback and strokes",
+            Self::Transitions => "Transitions",
             Self::Palettes => "Palettes",
             Self::Dancer => "Dancer",
             Self::Shapes => "Note shapes",
@@ -752,6 +791,72 @@ fn palettes_controls(ui: &mut egui::Ui, s: &mut PaletteSettings) {
     }
 }
 
+fn transitions_controls(ui: &mut egui::Ui, s: &mut TransitionSettings) {
+    number(
+        ui,
+        "Wipe duration",
+        &mut s.wipe_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    number(
+        ui,
+        "Growth and fade-in fraction",
+        &mut s.cover_fraction,
+        0.01..=0.99,
+        "",
+    );
+    number(
+        ui,
+        "Star inner radius ratio",
+        &mut s.inner_radius,
+        0.01..=0.99,
+        "",
+    );
+    number(
+        ui,
+        "Transparent star brightness",
+        &mut s.fade_brightness,
+        0.0..=16.0,
+        " ×",
+    );
+    number(
+        ui,
+        "Peak HDR star brightness",
+        &mut s.peak_brightness,
+        0.0..=16.0,
+        " ×",
+    );
+    number(
+        ui,
+        "HDR boost opacity threshold",
+        &mut s.hdr_boost_start,
+        0.0..=0.999,
+        "",
+    );
+    number(ui, "Star points", &mut s.points, 3..=32, "");
+    number(
+        ui,
+        "Star rotation",
+        &mut s.rotation_degrees,
+        -360.0..=360.0,
+        "°",
+    );
+    number(
+        ui,
+        "Star coverage margin",
+        &mut s.coverage_margin,
+        0.0..=8192.0,
+        " px",
+    );
+    curve_control(ui, "Star growth easing", &mut s.growth_curve);
+    curve_control(ui, "Star opacity easing", &mut s.fade_curve);
+    curve_control(ui, "Star HDR boost easing", &mut s.brightness_curve);
+    ui.small(
+        "Duration and covering fraction apply when each wipe starts. Appearance updates live.",
+    );
+}
+
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
     ui.small(
         "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
@@ -834,6 +939,7 @@ pub fn show_settings(
             egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
                 match panel.category {
                     SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Transitions => transitions_controls(ui, &mut settings.transitions),
                     SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
                     SettingsCategory::Dancer => dancer_controls(ui, &mut settings.dancer),
                     SettingsCategory::Shapes => shapes_controls(ui, &mut settings.shapes),
@@ -887,6 +993,7 @@ pub fn show_settings(
                     let defaults = VisualSettings::default();
                     match panel.category {
                         SettingsCategory::Lasers => settings.lasers = defaults.lasers,
+                        SettingsCategory::Transitions => settings.transitions = defaults.transitions,
                         SettingsCategory::Palettes => settings.palettes = defaults.palettes,
                         SettingsCategory::Dancer => settings.dancer = defaults.dancer,
                         SettingsCategory::Shapes => settings.shapes = defaults.shapes,

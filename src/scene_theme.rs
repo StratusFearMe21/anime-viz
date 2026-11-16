@@ -15,16 +15,20 @@ use rand::{Rng, seq::SliceRandom};
 use crate::{
     midi_playback::{MidiPlayback, MidiPlaybackSystems, MidiSongStageEvent},
     player::MusicPlayer,
-    settings::{PaletteSettings, VisualSettings},
+    settings::{PaletteSettings, TransitionSettings, VisualSettings},
 };
 
 /// Total musical beats for the star's growth/fade-in and covering fade-out.
+#[cfg(test)]
 const STAR_WIPE_BEATS: f64 = 2.0;
+#[cfg(test)]
 const STAR_COVER_FRACTION: f64 = 0.55;
+#[cfg(test)]
 const STAR_INNER_RADIUS: f32 = 0.45;
+#[cfg(test)]
 const STAR_FADE_BRIGHTNESS: f32 = 0.5;
+#[cfg(test)]
 const STAR_BRIGHTNESS: f32 = 4.0;
-const STAR_HDR_BOOST_START: f32 = 0.9;
 /// Preferred minimum weighted Oklab distance between neighboring scene palettes.
 #[cfg(test)]
 const MIN_PALETTE_DISTANCE: f32 = 0.22;
@@ -235,7 +239,9 @@ impl Plugin for SceneThemePlugin {
 struct Wipe {
     start_seconds: f64,
     elapsed_beats: f64,
+    #[cfg(test)]
     color: LinearRgba,
+    timing: Option<(f64, f64)>,
     source: ScenePalette,
     target: ScenePalette,
     switched: bool,
@@ -321,14 +327,26 @@ impl StageTheme {
         self.wipes.push_back(Wipe {
             start_seconds: event.seconds,
             elapsed_beats: 0.0,
+            #[cfg(test)]
             color: source.wipe_tint_with(&PaletteSettings::default()),
+            timing: None,
             source,
             target: self.next_palette(source),
             switched: false,
         });
     }
 
+    #[cfg(test)]
     fn advance_to(&mut self, clock: f64, bpm: f64, palette: &mut ScenePalette) {
+        self.advance_with(clock, bpm, palette, &TransitionSettings::default());
+    }
+    fn advance_with(
+        &mut self,
+        clock: f64,
+        bpm: f64,
+        palette: &mut ScenePalette,
+        settings: &TransitionSettings,
+    ) {
         if !clock.is_finite() || !bpm.is_finite() || bpm <= 0.0 {
             return;
         }
@@ -343,14 +361,17 @@ impl StageTheme {
             let available_beats = (self.clock - cursor).max(0.0) * beats_per_second;
             #[cfg(test)]
             let available_beats = if self.preview { 0.0 } else { available_beats };
-            let remaining_beats = STAR_WIPE_BEATS - wipe.elapsed_beats;
+            let (duration, cover) = *wipe
+                .timing
+                .get_or_insert((settings.wipe_beats, settings.cover_fraction));
+            let remaining_beats = duration - wipe.elapsed_beats;
             let finished = available_beats >= remaining_beats;
             if finished {
-                wipe.elapsed_beats = STAR_WIPE_BEATS;
+                wipe.elapsed_beats = duration;
             } else {
                 wipe.elapsed_beats += available_beats;
             }
-            if !wipe.switched && wipe.elapsed_beats >= STAR_WIPE_BEATS * STAR_COVER_FRACTION {
+            if !wipe.switched && wipe.elapsed_beats >= duration * cover {
                 *palette = wipe.target;
                 wipe.switched = true;
             }
@@ -364,7 +385,7 @@ impl StageTheme {
 
     fn progress(&self) -> Option<f64> {
         let wipe = self.wipes.front()?;
-        let progress = wipe.elapsed_beats / STAR_WIPE_BEATS;
+        let progress = wipe.elapsed_beats / wipe.timing.map_or(2.0, |timing| timing.0);
         (progress > 0.0 && progress < 1.0).then_some(progress)
     }
 
@@ -377,6 +398,7 @@ impl StageTheme {
             start_seconds: self.clock,
             elapsed_beats: progress * STAR_WIPE_BEATS,
             color: palette.wipe_tint_with(&PaletteSettings::default()),
+            timing: Some((2.0, 0.55)),
             source: palette,
             target: self.next_palette(palette),
             switched: false,
@@ -414,7 +436,7 @@ fn update_theme(
         theme.clock + time.delta_secs_f64()
     };
     let bpm = player.tempo().map_or(120.0, |(bpm, _)| bpm);
-    theme.advance_to(clock, bpm, &mut next_palette);
+    theme.advance_with(clock, bpm, &mut next_palette, &settings.transitions);
     if next_palette != *palette {
         *palette = next_palette;
     }
@@ -423,19 +445,26 @@ fn update_theme(
 #[derive(Component)]
 struct StarWipe;
 
+#[cfg(test)]
 fn star_mesh() -> Mesh {
+    star_mesh_with(&TransitionSettings::default())
+}
+
+fn star_mesh_with(settings: &TransitionSettings) -> Mesh {
     let mut positions = vec![[0.0, 0.0, 0.0]];
-    for index in 0..10 {
-        let angle = std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::TAU / 10.0;
+    let vertices = settings.points * 2;
+    for index in 0..vertices {
+        let angle = settings.rotation_degrees.to_radians()
+            + index as f32 * std::f32::consts::TAU / vertices as f32;
         let radius = if index % 2 == 0 {
             1.0
         } else {
-            STAR_INNER_RADIUS
+            settings.inner_radius
         };
         positions.push([radius * angle.cos(), radius * angle.sin(), 0.0]);
     }
-    let indices = (0..10u32)
-        .flat_map(|index| [0, index + 1, (index + 1) % 10 + 1])
+    let indices = (0..vertices)
+        .flat_map(|index| [0, index + 1, (index + 1) % vertices + 1])
         .collect();
     Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -449,11 +478,13 @@ fn setup_star(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    settings: Option<Res<VisualSettings>>,
 ) {
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     commands.spawn((
         Name::new("Song stage star wipe"),
         StarWipe,
-        Mesh2d(meshes.add(star_mesh())),
+        Mesh2d(meshes.add(star_mesh_with(&settings.transitions))),
         MeshMaterial2d(materials.add(ColorMaterial {
             color: Color::NONE,
             ..default()
@@ -464,24 +495,38 @@ fn setup_star(
     ));
 }
 
+#[cfg(test)]
 fn wipe_style(progress: f64, size: Vec2) -> (f32, f32) {
-    let maximum = (size.length() * 0.5 + 64.0) / STAR_INNER_RADIUS;
-    let radius = EasingCurve::new(0.0, maximum, EaseFunction::CubicInOut)
-        .sample_clamped((progress / STAR_COVER_FRACTION) as f32);
-    let fade_in = EaseFunction::SmoothStep.sample_clamped((progress / STAR_COVER_FRACTION) as f32);
+    wipe_style_with(progress, size, &TransitionSettings::default(), 0.55)
+}
+fn wipe_style_with(
+    progress: f64,
+    size: Vec2,
+    settings: &TransitionSettings,
+    cover: f64,
+) -> (f32, f32) {
+    let maximum = (size.length() * 0.5 + settings.coverage_margin) / settings.inner_radius;
+    let radius = maximum * settings.growth_curve.sample((progress / cover) as f32);
+    let fade_in = settings.fade_curve.sample((progress / cover) as f32);
     let fade_out = 1.0
-        - EaseFunction::SmoothStep.sample_clamped(
-            ((progress - STAR_COVER_FRACTION) / (1.0 - STAR_COVER_FRACTION)) as f32,
-        );
+        - settings
+            .fade_curve
+            .sample(((progress - cover) / (1.0 - cover)) as f32);
     (radius, fade_in * fade_out)
 }
 
+#[cfg(test)]
 fn wipe_color(color: LinearRgba, opacity: f32) -> Color {
+    wipe_color_with(color, opacity, &TransitionSettings::default())
+}
+fn wipe_color_with(color: LinearRgba, opacity: f32, settings: &TransitionSettings) -> Color {
     // Leave headroom for additive bloom during the visible fade, adding HDR
     // glow near full opacity. Scale the captured color in linear RGB.
-    let boost = EaseFunction::SmoothStep
-        .sample_clamped((opacity - STAR_HDR_BOOST_START) / (1.0 - STAR_HDR_BOOST_START));
-    let brightness = STAR_FADE_BRIGHTNESS + (STAR_BRIGHTNESS - STAR_FADE_BRIGHTNESS) * boost;
+    let boost = settings
+        .brightness_curve
+        .sample((opacity - settings.hdr_boost_start) / (1.0 - settings.hdr_boost_start));
+    let brightness =
+        settings.fade_brightness + (settings.peak_brightness - settings.fade_brightness) * boost;
     Color::linear_rgba(
         color.red * brightness,
         color.green * brightness,
@@ -498,26 +543,48 @@ fn draw_star(
             &mut Transform,
             &mut Visibility,
             &MeshMaterial2d<ColorMaterial>,
+            &Mesh2d,
         ),
         With<StarWipe>,
     >,
     mut materials: ResMut<Assets<ColorMaterial>>,
     settings: Option<Res<VisualSettings>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut previous_mesh: Local<Option<(u32, f32, f32)>>,
 ) {
     let settings = settings.as_deref().cloned().unwrap_or_default();
     let Ok(window) = windows.single() else {
         return;
     };
-    for (mut transform, mut visibility, material) in &mut stars {
+    let mesh_style = (
+        settings.transitions.points,
+        settings.transitions.inner_radius,
+        settings.transitions.rotation_degrees,
+    );
+    let rebuild = *previous_mesh != Some(mesh_style);
+    *previous_mesh = Some(mesh_style);
+    for (mut transform, mut visibility, material, mesh) in &mut stars {
+        if rebuild && let Some(mut asset) = meshes.get_mut(&mesh.0) {
+            *asset = star_mesh_with(&settings.transitions);
+        }
         let Some((progress, wipe)) = theme.progress().zip(theme.wipes.front()) else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
-        let (radius, opacity) = wipe_style(progress, Vec2::new(window.width(), window.height()));
+        let (radius, opacity) = wipe_style_with(
+            progress,
+            Vec2::new(window.width(), window.height()),
+            &settings.transitions,
+            wipe.timing.map_or(0.55, |t| t.1),
+        );
         transform.scale = Vec3::new(radius, radius, 1.0);
         *visibility = Visibility::Inherited;
         if let Some(mut material) = materials.get_mut(&material.0) {
-            material.color = wipe_color(wipe.source.wipe_tint_with(&settings.palettes), opacity);
+            material.color = wipe_color_with(
+                wipe.source.wipe_tint_with(&settings.palettes),
+                opacity,
+                &settings.transitions,
+            );
         }
     }
 }
@@ -526,6 +593,24 @@ fn draw_star(
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn transition_settings_change_star_geometry_but_keep_an_active_wipes_timing() {
+        let mut settings = crate::settings::VisualSettings::default();
+        let (mut theme, mut palette) = song_theme();
+        theme.stage(&event(0.0, "intro"), palette);
+        theme.stage(&event(0.0, "verse"), palette);
+        theme.advance_with(0.25, 120.0, &mut palette, &settings.transitions);
+        let before = theme.progress().unwrap();
+        settings.transitions.wipe_beats = 20.0;
+        settings.transitions.cover_fraction = 0.9;
+        settings.transitions.points = 7;
+        assert_eq!(star_mesh_with(&settings.transitions).count_vertices(), 15);
+        theme.advance_with(0.25, 120.0, &mut palette, &settings.transitions);
+        assert_eq!(theme.progress(), Some(before));
+        theme.advance_with(1.01, 120.0, &mut palette, &settings.transitions);
+        assert!(theme.wipes.is_empty());
+    }
 
     fn song_theme() -> (StageTheme, ScenePalette) {
         let mut theme = StageTheme::default();
