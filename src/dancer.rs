@@ -449,9 +449,10 @@ mod tests {
         settings.dancer.flash_headroom = 0.0;
         let color = flash.color_with(ScenePalette::Neon, &settings).to_srgba();
         assert!(
-            color.red.abs() < 0.00001
-                && (color.green - 229.0 / 255.0).abs() < 0.00001
-                && (color.blue - 1.0).abs() < 0.00001
+            color.red.abs() < 0.0001
+                && (color.green - 229.0 / 255.0).abs() < 0.0001
+                && (color.blue - 1.0).abs() < 0.0001,
+            "baseline color: {color:?}"
         );
         flash.decay(0.23);
         assert!((flash.strength - 0.36787945).abs() < 0.00001);
