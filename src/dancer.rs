@@ -55,7 +55,8 @@ struct DancerGizmos;
 #[derive(Resource)]
 struct BassFlash {
     song: Option<Entity>,
-    strength: f32,
+    envelope: f32,
+    velocity: u8,
     decay_seconds: f32,
 }
 
@@ -63,7 +64,8 @@ impl Default for BassFlash {
     fn default() -> Self {
         Self {
             song: None,
-            strength: 0.0,
+            envelope: 0.0,
+            velocity: 0,
             decay_seconds: 0.23,
         }
     }
@@ -71,7 +73,7 @@ impl Default for BassFlash {
 
 impl BassFlash {
     fn decay(&mut self, seconds: f32) {
-        self.strength *= (-seconds / self.decay_seconds).exp();
+        self.envelope *= (-seconds / self.decay_seconds).exp();
     }
 
     #[cfg(test)]
@@ -82,8 +84,13 @@ impl BassFlash {
         let strength = (settings.flash_floor
             + settings.flash_velocity_gain * f32::from(velocity) / 127.0)
             .clamp(0.0, 1.0);
-        if strength >= self.strength {
-            self.strength = strength;
+        let current = self.envelope
+            * (settings.flash_floor
+                + settings.flash_velocity_gain * f32::from(self.velocity) / 127.0)
+                .clamp(0.0, 1.0);
+        if strength >= current {
+            self.envelope = 1.0;
+            self.velocity = velocity;
             self.decay_seconds = settings.flash_decay_seconds;
         }
     }
@@ -96,7 +103,11 @@ impl BassFlash {
         let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_with(&settings.palettes));
         // Preserve the palette's complete baseline color. Bright palettes still
         // have headroom to flash without a hard cap dimming their resting pose.
-        color.lightness += (1.0 - color.lightness) * self.strength * settings.dancer.flash_headroom;
+        let strength = self.envelope
+            * (settings.dancer.flash_floor
+                + settings.dancer.flash_velocity_gain * f32::from(self.velocity) / 127.0)
+                .clamp(0.0, 1.0);
+        color.lightness += (1.0 - color.lightness) * strength * settings.dancer.flash_headroom;
         let rgb: Srgb<f32> = Srgb::from_color(color);
         Color::srgb(rgb.red, rgb.green, rgb.blue)
     }
@@ -348,7 +359,7 @@ fn update_bass_flash(
     let song = player.song_entity();
     if flash.song != song {
         flash.song = song;
-        flash.strength = 0.0;
+        flash.envelope = 0.0;
     }
     if !player.is_paused() {
         flash.decay(time.delta_secs());
@@ -454,8 +465,15 @@ mod tests {
                 && (color.blue - 1.0).abs() < 0.0001,
             "baseline color: {color:?}"
         );
+        settings.dancer.flash_headroom = 0.8;
+        settings.dancer.flash_floor = 0.0;
+        settings.dancer.flash_velocity_gain = 0.0;
+        assert_eq!(
+            flash.color_with(ScenePalette::Neon, &settings).to_srgba(),
+            color
+        );
         flash.decay(0.23);
-        assert!((flash.strength - 0.36787945).abs() < 0.00001);
+        assert!((flash.envelope - 0.36787945).abs() < 0.00001);
     }
 
     fn clip() -> OutlineClip {
