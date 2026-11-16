@@ -443,7 +443,7 @@ impl Default for LaserSettings {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
     #[default]
     General,
@@ -459,17 +459,17 @@ pub enum SettingsCategory {
 impl SettingsCategory {
     const ALL: [Self; 8] = [
         Self::General,
-        Self::Rendering,
-        Self::Transitions,
-        Self::Palettes,
-        Self::Dancer,
-        Self::Shapes,
         Self::Background,
         Self::Lasers,
+        Self::Shapes,
+        Self::Dancer,
+        Self::Palettes,
+        Self::Transitions,
+        Self::Rendering,
     ];
     fn label(self) -> &'static str {
         match self {
-            Self::General => "Playback and strokes",
+            Self::General => "Playback",
             Self::Rendering => "Rendering",
             Self::Transitions => "Transitions",
             Self::Palettes => "Palettes",
@@ -1099,6 +1099,71 @@ pub fn show_settings(
 ) {
     show_settings_with_capabilities(context, panel, settings, &RenderingCapabilities::default());
 }
+fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
+    number(
+        ui,
+        "Triangle / diamond stroke",
+        &mut s.triangle_stroke_width,
+        0.5..=20.0,
+        " px",
+    );
+    number(
+        ui,
+        "Circle / drum stroke",
+        &mut s.circle_stroke_width,
+        0.5..=20.0,
+        " px",
+    );
+    s.circle_max_stroke_width = s.circle_max_stroke_width.max(s.circle_stroke_width);
+    number(
+        ui,
+        "Circle / drum maximum stroke",
+        &mut s.circle_max_stroke_width,
+        s.circle_stroke_width..=40.0,
+        " px",
+    );
+    ui.add(
+        egui::Slider::new(&mut s.circle_fade_start, 0.0..=s.circle_fade_end - 0.05)
+            .text("Fade begins")
+            .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+    );
+    ui.add(
+        egui::Slider::new(&mut s.circle_fade_end, s.circle_fade_start + 0.05..=1.0)
+            .text("Fade gone by")
+            .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+    );
+    ui.small("Fade fractions follow the nearest edge, accounting for stroke width. Minimum radius and edge contact can extend the fade.");
+}
+
+impl VisualSettings {
+    fn reset_category(&mut self, category: SettingsCategory) {
+        let defaults = Self::default();
+        match category {
+            SettingsCategory::General => self.start_songs_paused = defaults.start_songs_paused,
+            SettingsCategory::Background => self.background = defaults.background,
+            SettingsCategory::Lasers => self.lasers = defaults.lasers,
+            SettingsCategory::Shapes => {
+                self.shapes = defaults.shapes;
+                self.triangle_stroke_width = defaults.triangle_stroke_width;
+                self.circle_stroke_width = defaults.circle_stroke_width;
+                self.circle_max_stroke_width = defaults.circle_max_stroke_width;
+                self.circle_fade_start = defaults.circle_fade_start;
+                self.circle_fade_end = defaults.circle_fade_end;
+            }
+            SettingsCategory::Dancer => {
+                self.dancer = defaults.dancer;
+                self.dancer_stroke_width = defaults.dancer_stroke_width;
+            }
+            SettingsCategory::Palettes => self.palettes = defaults.palettes,
+            SettingsCategory::Transitions => self.transitions = defaults.transitions,
+            SettingsCategory::Rendering => {
+                self.rendering = defaults.rendering;
+                self.bloom_amount = defaults.bloom_amount;
+            }
+        }
+    }
+}
+
 fn show_settings_with_capabilities(
     context: &egui::Context,
     panel: &mut SettingsPanel,
@@ -1110,6 +1175,7 @@ fn show_settings_with_capabilities(
         .resizable(true)
         .default_width(660.0)
         .default_height(520.0)
+        .min_size(egui::vec2(480.0, 300.0))
         .show(context, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for category in SettingsCategory::ALL {
@@ -1117,84 +1183,145 @@ fn show_settings_with_capabilities(
                 }
             });
             ui.separator();
-            egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
-                match panel.category {
-                    SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
-                    SettingsCategory::Rendering => rendering_controls(ui, &mut settings.rendering, capabilities),
-                    SettingsCategory::Transitions => transitions_controls(ui, &mut settings.transitions),
-                    SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
-                    SettingsCategory::Dancer => dancer_controls(ui, &mut settings.dancer),
-                    SettingsCategory::Shapes => shapes_controls(ui, &mut settings.shapes),
-                    SettingsCategory::Background => background_controls(ui, &mut settings.background),
+            egui::ScrollArea::vertical()
+                .id_salt(panel.category)
+                .max_height((ui.available_height() - 45.0).max(120.0))
+                .show(ui, |ui| match panel.category {
                     SettingsCategory::General => {
-            ui.strong("Playback");
-            ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
-            ui.small("Applies to the next song loaded. Press Space to play or pause.");
-            ui.separator();
-            ui.strong("Bloom");
-            let mut bloom = settings.bloom_amount * 100.0;
-            ui.add(egui::Slider::new(&mut bloom, 0.0..=100.0).text("Amount").suffix("%"));
-            settings.bloom_amount = bloom / 100.0;
-            ui.small("Glow around the outlines and note shapes. Set to 0% to disable.");
-            ui.separator();
-            ui.strong("Stroke widths");
-            egui::Grid::new("stroke_widths").spacing([20.0, 10.0]).show(ui, |ui| {
-                ui.label("Triangles / diamonds");
-                ui.add(egui::DragValue::new(&mut settings.triangle_stroke_width)
-                    .range(0.5..=20.0).speed(0.1).suffix(" px"));
-                ui.end_row();
-                ui.label("Circles / drums");
-                ui.add(egui::DragValue::new(&mut settings.circle_stroke_width)
-                    .range(0.5..=20.0).speed(0.1).suffix(" px"));
-                ui.end_row();
-                ui.label("Girl outline");
-                ui.add(egui::DragValue::new(&mut settings.dancer_stroke_width)
-                    .range(0.5..=20.0).speed(0.1).suffix(" px"));
-                ui.end_row();
-                settings.circle_max_stroke_width = settings.circle_max_stroke_width.max(settings.circle_stroke_width);
-                ui.label("Circle / drum max");
-                ui.add(egui::DragValue::new(&mut settings.circle_max_stroke_width)
-                    .range(settings.circle_stroke_width..=40.0).speed(0.1).suffix(" px"));
-                ui.end_row();
-            });
-            ui.separator();
-            ui.strong("Circle / drum fade");
-            let mut start = settings.circle_fade_start * 100.0;
-            let mut end = settings.circle_fade_end * 100.0;
-            ui.add(egui::Slider::new(&mut start, 0.0..=end - 5.0).text("Begins").suffix("%"));
-            ui.add(egui::Slider::new(&mut end, start + 5.0..=100.0).text("Gone by").suffix("%"));
-            settings.circle_fade_start = start / 100.0;
-            settings.circle_fade_end = end / 100.0;
-            ui.small(format!("Distance to the nearest screen edge, including stroke margin. Rings stay visible until their radius reaches {:.0} px and the nearest edge.", crate::visualizer::BASS_MIN_DESPAWN_RADIUS));
+                        ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
+                        ui.small("Applies to the next song loaded. Press Space to play or pause.");
                     }
-                }
-            });
+                    SettingsCategory::Background => {
+                        background_controls(ui, &mut settings.background)
+                    }
+                    SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Shapes => {
+                        shape_stroke_controls(ui, settings);
+                        ui.separator();
+                        shapes_controls(ui, &mut settings.shapes);
+                    }
+                    SettingsCategory::Dancer => {
+                        number(
+                            ui,
+                            "Outline stroke width",
+                            &mut settings.dancer_stroke_width,
+                            0.5..=20.0,
+                            " px",
+                        );
+                        dancer_controls(ui, &mut settings.dancer);
+                    }
+                    SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
+                    SettingsCategory::Transitions => {
+                        transitions_controls(ui, &mut settings.transitions)
+                    }
+                    SettingsCategory::Rendering => {
+                        ui.add(
+                            egui::Slider::new(&mut settings.bloom_amount, 0.0..=1.0)
+                                .text("Bloom amount")
+                                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                        );
+                        rendering_controls(ui, &mut settings.rendering, capabilities);
+                    }
+                });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Reset category").clicked() {
-                    let defaults = VisualSettings::default();
-                    match panel.category {
-                        SettingsCategory::Lasers => settings.lasers = defaults.lasers,
-                        SettingsCategory::Rendering => settings.rendering = defaults.rendering,
-                        SettingsCategory::Transitions => settings.transitions = defaults.transitions,
-                        SettingsCategory::Palettes => settings.palettes = defaults.palettes,
-                        SettingsCategory::Dancer => settings.dancer = defaults.dancer,
-                        SettingsCategory::Shapes => settings.shapes = defaults.shapes,
-                        SettingsCategory::Background => settings.background = defaults.background,
-                        SettingsCategory::General => {
-                            settings.start_songs_paused = defaults.start_songs_paused;
-                            settings.bloom_amount = defaults.bloom_amount;
-                            settings.triangle_stroke_width = defaults.triangle_stroke_width;
-                            settings.circle_stroke_width = defaults.circle_stroke_width;
-                            settings.dancer_stroke_width = defaults.dancer_stroke_width;
-                            settings.circle_max_stroke_width = defaults.circle_max_stroke_width;
-                            settings.circle_fade_start = defaults.circle_fade_start;
-                            settings.circle_fade_end = defaults.circle_fade_end;
-                        }
-                    }
+                    settings.reset_category(panel.category);
                 }
-                if ui.button("Reset all settings").clicked() { *settings = VisualSettings::default(); }
+                if ui.button("Reset all settings").clicked() {
+                    *settings = VisualSettings::default();
+                }
                 ui.small("Session only");
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(
+        ctx: &egui::Context,
+        panel: &mut SettingsPanel,
+        settings: &mut VisualSettings,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            events,
+            ..default()
+        });
+        show_settings(ctx, panel, settings);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        output
+    }
+    fn text_position(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, wanted)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, text))
+            .unwrap_or_else(|| panic!("missing visible control {text}"))
+    }
+    fn click(
+        ctx: &egui::Context,
+        panel: &mut SettingsPanel,
+        settings: &mut VisualSettings,
+        pos: egui::Pos2,
+    ) {
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                panel,
+                settings,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn category_reset_restores_shape_controls_and_keeps_other_categories() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut panel = SettingsPanel {
+            open: true,
+            category: SettingsCategory::Shapes,
+        };
+        let mut settings = VisualSettings {
+            triangle_stroke_width: 7.0,
+            ..default()
+        };
+        settings.lasers.length = 120.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, &mut settings, vec![]);
+        }
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "Reset category"),
+        );
+        assert_eq!(settings.triangle_stroke_width, 2.5);
+        assert_eq!(settings.lasers.length, 120.0);
+    }
 }

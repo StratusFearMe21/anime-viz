@@ -213,7 +213,10 @@ fn toolbar(
                 }
             });
             ui.separator();
-            ui.checkbox(&mut settings.values.dancer.full_outline, "Full outline");
+            let mut full_outline = settings.values.dancer.full_outline;
+            if ui.checkbox(&mut full_outline, "Full outline").changed() {
+                settings.values.dancer.full_outline = full_outline;
+            }
             if ui.button("Settings").clicked() {
                 settings.panel.open = !settings.panel.open;
             }

@@ -306,7 +306,9 @@ fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<Gizm
     if !settings.is_changed() {
         return;
     }
-    configs.config_mut::<DancerGizmos>().0.line.width = settings.dancer_stroke_width;
+    if configs.config::<DancerGizmos>().0.line.width != settings.dancer_stroke_width {
+        configs.config_mut::<DancerGizmos>().0.line.width = settings.dancer_stroke_width;
+    }
 }
 
 fn advance_dancer(

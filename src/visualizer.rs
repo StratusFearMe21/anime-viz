@@ -208,7 +208,10 @@ fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<Gizm
     if !settings.is_changed() {
         return;
     }
-    configs.config_mut::<DefaultGizmoConfigGroup>().0.line.width = settings.triangle_stroke_width;
+    if configs.config::<DefaultGizmoConfigGroup>().0.line.width != settings.triangle_stroke_width {
+        configs.config_mut::<DefaultGizmoConfigGroup>().0.line.width =
+            settings.triangle_stroke_width;
+    }
 }
 
 fn apply_palette(
@@ -223,11 +226,14 @@ fn apply_palette(
     }
     let settings = settings.as_deref().cloned().unwrap_or_default();
     for (mut shape, blend) in &mut shapes {
-        shape.color = palette.note_color_with(
+        let color = palette.note_color_with(
             blend.value(&settings),
             shape.note.velocity,
             &settings.palettes,
         );
+        if shape.color != color {
+            shape.color = color;
+        }
     }
     for (pulse, gizmo, blend) in &rings {
         let rgb = palette
