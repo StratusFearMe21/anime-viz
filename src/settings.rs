@@ -810,11 +810,12 @@ fn color_editor(ui: &mut egui::Ui, label: &str, color: &mut [u8; 3]) {
                 egui::TextEdit::singleline(&mut hex)
                     .id(id)
                     .desired_width(75.0)
-                    .char_limit(6),
+                    .char_limit(7),
             );
+            let digits = hex.strip_prefix('#').unwrap_or(&hex);
             if response.changed()
-                && hex.len() == 6
-                && let Ok(rgb) = u32::from_str_radix(&hex, 16)
+                && digits.len() == 6
+                && let Ok(rgb) = u32::from_str_radix(digits, 16)
             {
                 *color = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
             }
@@ -1380,6 +1381,60 @@ mod tests {
         }
         let output = frame(&ctx, &mut panel, &mut settings, vec![]);
         assert!(output.shapes.iter().any(|s| shows_threshold(&s.shape)));
+    }
+
+    #[test]
+    fn palette_hex_input_accepts_pasted_colors_with_a_hash_prefix() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut panel = SettingsPanel {
+            open: true,
+            category: SettingsCategory::Palettes,
+        };
+        let mut settings = VisualSettings::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, &mut settings, vec![]);
+        }
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "Aurora"),
+        );
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "5CFFD1"),
+        );
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut panel,
+                &mut settings,
+                vec![egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+        }
+        frame(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            vec![egui::Event::Text("#112233".into())],
+        );
+        assert_eq!(settings.palettes.colors[1][0], [17, 34, 51]);
     }
 
     #[test]

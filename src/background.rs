@@ -355,26 +355,28 @@ fn segment_color(lightness: f32, palette: ScenePalette) -> Color {
     segment_color_with(lightness, palette, &VisualSettings::default())
 }
 fn segment_color_with(lightness: f32, palette: ScenePalette, settings: &VisualSettings) -> Color {
-    let [r, g, b] = settings.rendering.background_color;
-    let background = Color::srgb_u8(r, g, b);
     if lightness <= 0.0 {
-        return background;
+        return Color::BLACK;
     }
     let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_with(&settings.palettes));
     color.lightness = lightness.clamp(0.0, 1.0);
     let rgb: Srgb<f32> = Srgb::from_color(color);
-    let flash = Color::srgb(rgb.red, rgb.green, rgb.blue);
+    Color::srgb(rgb.red, rgb.green, rgb.blue)
+}
+
+fn strip_color(lightness: f32, palette: ScenePalette, settings: &VisualSettings) -> Color {
+    let flash = segment_color_with(lightness, palette, settings);
+    let [r, g, b] = settings.rendering.background_color;
     if [r, g, b] == [0, 0, 0] {
-        flash
-    } else {
-        let base = background.to_linear();
-        let hit = flash.to_linear();
-        Color::linear_rgb(
-            base.red + hit.red,
-            base.green + hit.green,
-            base.blue + hit.blue,
-        )
+        return flash;
     }
+    let base = Color::srgb_u8(r, g, b).to_linear();
+    let hit = flash.to_linear();
+    Color::linear_rgb(
+        base.red + hit.red,
+        base.green + hit.green,
+        base.blue + hit.blue,
+    )
 }
 
 #[derive(Resource, Default)]
@@ -599,7 +601,7 @@ fn draw_background(
         let lightness = flashes.hits[strip.0].map_or(0.0, |hit| {
             hit.lightness_with(hit.clock, &settings.background)
         });
-        let color = segment_color_with(lightness, *palette, &settings);
+        let color = strip_color(lightness, *palette, &settings);
         let size = Some(layout.strip_size());
         if sprite.color != color || sprite.custom_size != size {
             sprite.color = color;
@@ -700,6 +702,26 @@ mod tests {
                 .geometry
                 .z,
             0.6
+        );
+        let original_color = app
+            .world()
+            .resource::<Assets<LaserMaterial>>()
+            .get(material)
+            .unwrap()
+            .color;
+        let handle = material.clone();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .rendering
+            .background_color = [255, 0, 0];
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<LaserMaterial>>()
+                .get(&handle)
+                .unwrap()
+                .color,
+            original_color
         );
     }
 
@@ -1683,13 +1705,44 @@ mod tests {
                 smoke.started.elapsed() < Duration::from_secs(60),
                 "GPU capture timed out"
             );
-            if smoke.phase == 16 {
+            if smoke.phase == 23 {
                 exit.write(AppExit::Success);
                 return;
             }
             settings.bloom_amount = [
                 0.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0,
-            ][smoke.phase];
+            ]
+            .get(smoke.phase)
+            .copied()
+            .unwrap_or(0.0);
+            if (16..=17).contains(&smoke.phase) {
+                settings.rendering.msaa = Msaa::Off;
+                settings.rendering.parallel_schedules = true;
+                settings.rendering.tonemapping = if smoke.phase == 17 {
+                    bevy::core_pipeline::tonemapping::Tonemapping::Reinhard
+                } else {
+                    bevy::core_pipeline::tonemapping::Tonemapping::None
+                };
+            } else if smoke.phase == 18 {
+                settings.rendering.msaa = Msaa::Sample4;
+                settings.rendering.background_color = [24, 8, 16];
+                settings.rendering.tonemapping =
+                    bevy::core_pipeline::tonemapping::Tonemapping::None;
+            } else if smoke.phase >= 19 {
+                settings.rendering = crate::settings::RenderingSettings::default();
+            }
+            if smoke.phase >= 20 {
+                let category = match smoke.phase {
+                    20 => crate::settings::SettingsCategory::Lasers,
+                    21 => crate::settings::SettingsCategory::Palettes,
+                    _ => crate::settings::SettingsCategory::Rendering,
+                };
+                commands.queue(move |world: &mut World| {
+                    let mut panel = world.resource_mut::<crate::settings::SettingsPanel>();
+                    panel.open = true;
+                    panel.category = category;
+                });
+            }
             if (4..9).contains(&smoke.phase) {
                 theme.preview_wipe(
                     ScenePalette::Neon,
@@ -1698,8 +1751,8 @@ mod tests {
             }
             let resize = match smoke.phase {
                 3 => Some(Vec2::new(720.0, 480.0)),
-                10 | 15 => Some(Vec2::new(960.0, 600.0)),
-                12 => Some(Vec2::new(480.0, 720.0)),
+                10 | 15 | 19 => Some(Vec2::new(960.0, 600.0)),
+                12 | 18 => Some(Vec2::new(480.0, 720.0)),
                 13 => Some(Vec2::new(600.0, 960.0)),
                 _ => None,
             };
@@ -1845,7 +1898,16 @@ mod tests {
                 .bloom_amount = 0.0;
             assert!(app.run().is_success());
             let samples = samples.lock().unwrap();
-            assert_eq!(samples.len(), 16);
+            assert_eq!(samples.len(), 23);
+            assert!(
+                samples[17].primary.green < samples[16].primary.green,
+                "tone mapping should change the displayed scene"
+            );
+            let expected_background = Color::srgb_u8(24, 8, 16).to_srgba();
+            assert!((samples[18].last_pitch.red - expected_background.red).abs() < 0.005);
+            assert!((samples[18].last_pitch.green - expected_background.green).abs() < 0.005);
+            assert!((samples[19].primary.green - samples[15].primary.green).abs() < 0.005);
+
             for index in [9, 10, 12, 13, 15] {
                 let sample = &samples[index];
                 assert_eq!(

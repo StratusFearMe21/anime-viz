@@ -43,7 +43,8 @@ impl Plugin for VisualizerPlugin {
 #[cfg(test)]
 const BASS_EXPANSION_BEATS: f64 = 6.3;
 /// Minimum centerline radius in logical pixels before bass/drum shapes can fade out.
-pub(crate) const BASS_MIN_DESPAWN_RADIUS: f32 = 300.0;
+#[cfg(test)]
+const BASS_MIN_DESPAWN_RADIUS: f32 = 300.0;
 #[cfg(test)]
 const STROKE_REACTION_BEATS: f64 = 2.2;
 #[cfg(test)]

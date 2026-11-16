@@ -103,9 +103,7 @@ impl RegionPitchRanges {
             .0
             .partition_point(|region| region.seconds <= seconds)
             .saturating_sub(1);
-        let Some((low, high)) = self.0.get(index).and_then(|region| region.bounds) else {
-            return None;
-        };
+        let (low, high) = self.0.get(index).and_then(|region| region.bounds)?;
         if low == high {
             return None;
         }

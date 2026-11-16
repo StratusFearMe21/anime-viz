@@ -16,8 +16,6 @@ use crate::{
     visualizer::is_bass_with,
 };
 
-/// Minimum dancer height in logical pixels, even when the window is smaller.
-
 pub struct DancerPlugin;
 
 impl Plugin for DancerPlugin {
