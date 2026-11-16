@@ -510,7 +510,16 @@ fn wipe_style_with(
     settings: &TransitionSettings,
     cover: f64,
 ) -> (f32, f32) {
-    let maximum = (size.length() * 0.5 + settings.coverage_margin) / settings.inner_radius;
+    // Shallow points can have an edge closer to the center than an inner vertex.
+    // Keep the original radius at the default ratio, and cover the edge too.
+    let angle = std::f32::consts::PI / settings.points as f32;
+    let inner = settings.inner_radius;
+    let boundary = if inner > angle.cos() {
+        inner * angle.sin() / Vec2::new(1.0 - inner * angle.cos(), inner * angle.sin()).length()
+    } else {
+        inner
+    };
+    let maximum = (size.length() * 0.5 + settings.coverage_margin) / boundary;
     let radius = maximum * settings.growth_curve.sample((progress / cover) as f32);
     let fade_in = settings.fade_curve.sample((progress / cover) as f32);
     let fade_out = 1.0
@@ -640,6 +649,34 @@ mod tests {
         assert_eq!(theme.progress(), Some(before));
         theme.advance_with(1.01, 120.0, &mut palette, &settings.transitions);
         assert!(theme.wipes.is_empty());
+    }
+
+    #[test]
+    fn shallow_star_points_still_cover_the_viewport_at_the_palette_switch() {
+        let settings = TransitionSettings {
+            points: 3,
+            inner_radius: 0.99,
+            coverage_margin: 0.0,
+            ..default()
+        };
+        let size = Vec2::new(2000.0, 500.0);
+        let (radius, _) = wipe_style_with(0.55, size, &settings, 0.55);
+        let mesh = star_mesh_with(&settings);
+        let bevy::mesh::VertexAttributeValues::Float32x3(vertices) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+        else {
+            panic!("expected positions")
+        };
+        let polygon = &vertices[1..];
+        let nearest_boundary = (0..polygon.len())
+            .map(|i| {
+                let a = Vec2::new(polygon[i][0], polygon[i][1]);
+                let b = polygon[(i + 1) % polygon.len()];
+                let edge = Vec2::new(b[0], b[1]) - a;
+                (a + edge * (-a.dot(edge) / edge.length_squared()).clamp(0.0, 1.0)).length()
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(radius * nearest_boundary >= size.length() * 0.5 - 0.001);
     }
 
     fn song_theme() -> (StageTheme, ScenePalette) {

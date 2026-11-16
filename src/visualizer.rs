@@ -12,7 +12,7 @@ use crate::{
     midi_playback::{MidiNoteApproachEvent, MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
     player::MusicPlayer,
     scene_theme::{ScenePalette, SceneThemeSystems},
-    settings::{ShapeSettings, VisualSettings},
+    settings::{MotionCurve, ShapeSettings, VisualSettings},
 };
 
 pub struct VisualizerPlugin;
@@ -49,9 +49,6 @@ const BASS_MIN_DESPAWN_RADIUS: f32 = 300.0;
 const STROKE_REACTION_BEATS: f64 = 2.2;
 #[cfg(test)]
 const DIAMOND_EXPANSION_BEATS: f64 = 3.4;
-/// Shared outward motion for diamonds, bass circles and drum polygons.
-#[cfg(test)]
-const EXPANSION_CURVE: EaseFunction = EaseFunction::CircularOut;
 
 #[cfg(test)]
 pub(crate) fn is_bass(note: &MidiNoteEvent) -> bool {
@@ -452,24 +449,32 @@ fn flight_position(edge: Vec2, clock: f64, launch: f64, onset: f64) -> Vec2 {
     edge * remaining
 }
 
-#[cfg(test)]
-fn diamond_limit(size: Vec2) -> f32 {
-    (size.x + size.y) * 0.5 + 24.0
+fn diamond_limit_with(size: Vec2, settings: &ShapeSettings) -> f32 {
+    ((size.x + size.y) * settings.diamond_end_factor + settings.diamond_margin)
+        .max(settings.diamond_start_radius)
 }
 
-#[cfg(test)]
-fn diamond_radius(age_beats: f64, size: Vec2) -> f32 {
-    expansion_radius(
-        age_beats,
-        DIAMOND_EXPANSION_BEATS,
-        16.0,
-        diamond_limit(size),
+fn diamond_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSettings) -> f32 {
+    expansion_radius_with(
+        age,
+        duration,
+        settings.diamond_start_radius,
+        diamond_limit_with(size, settings),
+        settings.expansion_curve,
     )
 }
 
+fn expansion_radius_with(age: f64, duration: f64, start: f32, end: f32, curve: MotionCurve) -> f32 {
+    start.lerp(end, curve.sample((age / duration) as f32))
+}
+
 #[cfg(test)]
-fn expansion_radius(age: f64, duration: f64, start: f32, end: f32) -> f32 {
-    EasingCurve::new(start, end, EXPANSION_CURVE).sample_clamped((age / duration) as f32)
+fn diamond_limit(size: Vec2) -> f32 {
+    diamond_limit_with(size, &ShapeSettings::default())
+}
+#[cfg(test)]
+fn diamond_radius(age: f64, size: Vec2) -> f32 {
+    diamond_radius_with(age, size, 3.4, &ShapeSettings::default())
 }
 
 fn animate_geometry(
@@ -525,15 +530,7 @@ fn animate_geometry(
                 commands.entity(entity).try_despawn();
                 continue;
             }
-            let end = (size.x + size.y) * settings.shapes.diamond_end_factor
-                + settings.shapes.diamond_margin;
-            let radius = settings.shapes.diamond_start_radius.lerp(
-                end,
-                settings
-                    .shapes
-                    .expansion_curve
-                    .sample((age / duration) as f32),
-            );
+            let radius = diamond_radius_with(age, size, duration, &settings.shapes);
             transform.translation = Vec3::ZERO;
             transform.rotation = Quat::IDENTITY;
             transform.scale = Vec3::splat(radius);
@@ -565,18 +562,7 @@ fn animate_bass(
         let song = pulse.note.song;
         advance_clock(&mut pulse.clock, song, &players, time.delta_secs_f64());
         let age = age_beats(&pulse.note, pulse.clock);
-        let start = size.min_element() * settings.shapes.bass_start_fraction;
-        let end = (size.length() * settings.shapes.bass_end_factor)
-            .max(settings.shapes.min_despawn_radius)
-            .max(size.min_element() * 0.5)
-            .max(start);
-        let radius = start.lerp(
-            end,
-            settings
-                .shapes
-                .expansion_curve
-                .sample((age / timing.0) as f32),
-        );
+        let radius = bass_radius_with(age, size, timing.0, &settings.shapes);
         let opacity = bass_opacity(radius, size, &settings);
         if opacity <= 0.0 {
             commands.entity(entity).try_despawn();
@@ -634,12 +620,18 @@ fn animate_bass(
     }
 }
 
+fn bass_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSettings) -> f32 {
+    let start = size.min_element() * settings.bass_start_fraction;
+    let end = (size.length() * settings.bass_end_factor)
+        .max(settings.min_despawn_radius)
+        .max(size.min_element() * 0.5)
+        .max(start);
+    expansion_radius_with(age, duration, start, end, settings.expansion_curve)
+}
+
 #[cfg(test)]
-fn bass_radius(age_beats: f64, size: Vec2) -> f32 {
-    let start = size.min_element() * 0.095;
-    // Small windows must still allow the ring to reach its minimum retirement radius.
-    let end = (size.length() * 0.5).max(BASS_MIN_DESPAWN_RADIUS);
-    expansion_radius(age_beats, BASS_EXPANSION_BEATS, start, end)
+fn bass_radius(age: f64, size: Vec2) -> f32 {
+    bass_radius_with(age, size, 6.3, &ShapeSettings::default())
 }
 
 fn bass_opacity(radius: f32, size: Vec2, settings: &VisualSettings) -> f32 {
