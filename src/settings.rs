@@ -1,4 +1,8 @@
 use crate::scene_theme::ScenePalette;
+use bevy::{
+    core_pipeline::tonemapping::Tonemapping, post_process::bloom::BloomCompositeMode,
+    window::PresentMode, winit::UpdateMode,
+};
 use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy_egui::egui;
 
@@ -7,7 +11,8 @@ pub struct VisualSettingsPlugin;
 impl Plugin for VisualSettingsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VisualSettings>()
-            .init_resource::<SettingsPanel>();
+            .init_resource::<SettingsPanel>()
+            .init_resource::<RenderingCapabilities>();
     }
 }
 
@@ -16,6 +21,7 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
+    pub rendering: RenderingSettings,
     pub transitions: TransitionSettings,
     pub palettes: PaletteSettings,
     pub dancer: DancerVisualSettings,
@@ -37,6 +43,7 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
+            rendering: RenderingSettings::default(),
             transitions: TransitionSettings::default(),
             palettes: PaletteSettings::default(),
             dancer: DancerVisualSettings::default(),
@@ -350,6 +357,65 @@ impl Default for TransitionSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedrawPolicy {
+    Continuous,
+    Reactive,
+}
+impl RedrawPolicy {
+    pub fn mode(self, milliseconds: f64) -> UpdateMode {
+        match self {
+            Self::Continuous => UpdateMode::Continuous,
+            Self::Reactive => {
+                UpdateMode::reactive(std::time::Duration::from_secs_f64(milliseconds * 0.001))
+            }
+        }
+    }
+}
+#[derive(Resource, Clone)]
+pub struct RenderingCapabilities {
+    pub msaa: Vec<Msaa>,
+}
+impl Default for RenderingCapabilities {
+    fn default() -> Self {
+        Self {
+            msaa: vec![Msaa::Off, Msaa::Sample4],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderingSettings {
+    pub bloom_threshold: f32,
+    pub low_frequency_boost: f32,
+    pub bloom_mode: BloomCompositeMode,
+    pub msaa: Msaa,
+    pub tonemapping: Tonemapping,
+    pub background_color: [u8; 3],
+    pub present_mode: PresentMode,
+    pub focused_updates: RedrawPolicy,
+    pub unfocused_updates: RedrawPolicy,
+    pub reactive_interval_ms: f64,
+    pub parallel_schedules: bool,
+}
+impl Default for RenderingSettings {
+    fn default() -> Self {
+        Self {
+            bloom_threshold: 0.0001,
+            low_frequency_boost: 0.0,
+            bloom_mode: BloomCompositeMode::Additive,
+            msaa: Msaa::Sample4,
+            tonemapping: Tonemapping::None,
+            background_color: [0, 0, 0],
+            present_mode: PresentMode::AutoNoVsync,
+            focused_updates: RedrawPolicy::Continuous,
+            unfocused_updates: RedrawPolicy::Continuous,
+            reactive_interval_ms: 1000.0 / 60.0,
+            parallel_schedules: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaserSettings {
     pub lightness_boost: f32,
@@ -381,6 +447,7 @@ impl Default for LaserSettings {
 pub enum SettingsCategory {
     #[default]
     General,
+    Rendering,
     Transitions,
     Palettes,
     Dancer,
@@ -390,8 +457,9 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::General,
+        Self::Rendering,
         Self::Transitions,
         Self::Palettes,
         Self::Dancer,
@@ -402,6 +470,7 @@ impl SettingsCategory {
     fn label(self) -> &'static str {
         match self {
             Self::General => "Playback and strokes",
+            Self::Rendering => "Rendering",
             Self::Transitions => "Transitions",
             Self::Palettes => "Palettes",
             Self::Dancer => "Dancer",
@@ -422,6 +491,15 @@ pub struct SettingsPanel {
 pub struct SettingsUi<'w> {
     pub panel: ResMut<'w, SettingsPanel>,
     pub values: ResMut<'w, VisualSettings>,
+    pub capabilities: Res<'w, RenderingCapabilities>,
+}
+
+impl SettingsUi<'_> {
+    pub fn show(&mut self, context: &egui::Context) {
+        let mut values = self.values.clone();
+        show_settings_with_capabilities(context, &mut self.panel, &mut values, &self.capabilities);
+        self.values.set_if_neq(values);
+    }
 }
 
 fn number<N: egui::emath::Numeric>(
@@ -857,6 +935,100 @@ fn transitions_controls(ui: &mut egui::Ui, s: &mut TransitionSettings) {
     );
 }
 
+fn rendering_controls(
+    ui: &mut egui::Ui,
+    s: &mut RenderingSettings,
+    capabilities: &RenderingCapabilities,
+) {
+    number(
+        ui,
+        "Bloom threshold",
+        &mut s.bloom_threshold,
+        0.0..=16.0,
+        "",
+    );
+    number(
+        ui,
+        "Bloom low-frequency boost",
+        &mut s.low_frequency_boost,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Reactive redraw interval",
+        &mut s.reactive_interval_ms,
+        1.0..=1000.0,
+        " ms",
+    );
+    color_editor(ui, "Background color", &mut s.background_color);
+    egui::ComboBox::from_label("Bloom compositing")
+        .selected_text(format!("{:?}", s.bloom_mode))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.bloom_mode, BloomCompositeMode::Additive, "Additive");
+            ui.selectable_value(
+                &mut s.bloom_mode,
+                BloomCompositeMode::EnergyConserving,
+                "Energy conserving",
+            );
+        });
+    egui::ComboBox::from_label("Antialiasing")
+        .selected_text(format!("{}×", s.msaa.samples()))
+        .show_ui(ui, |ui| {
+            for &mode in &capabilities.msaa {
+                ui.selectable_value(
+                    &mut s.msaa,
+                    mode,
+                    if mode == Msaa::Off {
+                        "Off".into()
+                    } else {
+                        format!("{}× MSAA", mode.samples())
+                    },
+                );
+            }
+        });
+    egui::ComboBox::from_label("Tone mapping")
+        .selected_text(format!("{:?}", s.tonemapping))
+        .show_ui(ui, |ui| {
+            for mode in [
+                Tonemapping::None,
+                Tonemapping::Reinhard,
+                Tonemapping::ReinhardLuminance,
+                Tonemapping::AcesFitted,
+                Tonemapping::AgX,
+                Tonemapping::SomewhatBoringDisplayTransform,
+                Tonemapping::TonyMcMapface,
+                Tonemapping::BlenderFilmic,
+                Tonemapping::KhronosPbrNeutral,
+            ] {
+                ui.selectable_value(&mut s.tonemapping, mode, format!("{mode:?}"));
+            }
+        });
+    egui::ComboBox::from_label("Presentation")
+        .selected_text(if s.present_mode == PresentMode::AutoNoVsync {
+            "Uncapped"
+        } else {
+            "VSync"
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.present_mode, PresentMode::AutoNoVsync, "Uncapped");
+            ui.selectable_value(&mut s.present_mode, PresentMode::AutoVsync, "VSync");
+        });
+    for (label, mode) in [
+        ("Focused redraw", &mut s.focused_updates),
+        ("Unfocused redraw", &mut s.unfocused_updates),
+    ] {
+        egui::ComboBox::from_label(label)
+            .selected_text(format!("{mode:?}"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(mode, RedrawPolicy::Continuous, "Continuous");
+                ui.selectable_value(mode, RedrawPolicy::Reactive, "Reactive");
+            });
+    }
+    ui.small("Reactive redraws wait for the interval or input. Audio keeps playing.");
+    ui.checkbox(&mut s.parallel_schedules, "Parallel frame scheduling");
+}
+
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
     ui.small(
         "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
@@ -919,10 +1091,19 @@ fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
     );
 }
 
+#[cfg(test)]
 pub fn show_settings(
     context: &egui::Context,
     panel: &mut SettingsPanel,
     settings: &mut VisualSettings,
+) {
+    show_settings_with_capabilities(context, panel, settings, &RenderingCapabilities::default());
+}
+fn show_settings_with_capabilities(
+    context: &egui::Context,
+    panel: &mut SettingsPanel,
+    settings: &mut VisualSettings,
+    capabilities: &RenderingCapabilities,
 ) {
     egui::Window::new("Settings")
         .open(&mut panel.open)
@@ -939,6 +1120,7 @@ pub fn show_settings(
             egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
                 match panel.category {
                     SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Rendering => rendering_controls(ui, &mut settings.rendering, capabilities),
                     SettingsCategory::Transitions => transitions_controls(ui, &mut settings.transitions),
                     SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
                     SettingsCategory::Dancer => dancer_controls(ui, &mut settings.dancer),
@@ -993,6 +1175,7 @@ pub fn show_settings(
                     let defaults = VisualSettings::default();
                     match panel.category {
                         SettingsCategory::Lasers => settings.lasers = defaults.lasers,
+                        SettingsCategory::Rendering => settings.rendering = defaults.rendering,
                         SettingsCategory::Transitions => settings.transitions = defaults.transitions,
                         SettingsCategory::Palettes => settings.palettes = defaults.palettes,
                         SettingsCategory::Dancer => settings.dancer = defaults.dancer,

@@ -355,13 +355,26 @@ fn segment_color(lightness: f32, palette: ScenePalette) -> Color {
     segment_color_with(lightness, palette, &VisualSettings::default())
 }
 fn segment_color_with(lightness: f32, palette: ScenePalette, settings: &VisualSettings) -> Color {
+    let [r, g, b] = settings.rendering.background_color;
+    let background = Color::srgb_u8(r, g, b);
     if lightness <= 0.0 {
-        return Color::BLACK;
+        return background;
     }
     let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_with(&settings.palettes));
     color.lightness = lightness.clamp(0.0, 1.0);
     let rgb: Srgb<f32> = Srgb::from_color(color);
-    Color::srgb(rgb.red, rgb.green, rgb.blue)
+    let flash = Color::srgb(rgb.red, rgb.green, rgb.blue);
+    if [r, g, b] == [0, 0, 0] {
+        flash
+    } else {
+        let base = background.to_linear();
+        let hit = flash.to_linear();
+        Color::linear_rgb(
+            base.red + hit.red,
+            base.green + hit.green,
+            base.blue + hit.blue,
+        )
+    }
 }
 
 #[derive(Resource, Default)]

@@ -6,7 +6,7 @@ use bevy::{
         visibility::RenderLayers,
     },
     core_pipeline::tonemapping::Tonemapping,
-    post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
+    post_process::bloom::{Bloom, BloomPrefilter},
     prelude::*,
     render::{
         RenderApp,
@@ -20,13 +20,18 @@ use bevy::{
 };
 use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 
-use crate::settings::VisualSettings;
+use crate::settings::{RenderingCapabilities, RenderingSettings, VisualSettings};
+use bevy::{
+    core_pipeline::core_2d::CORE_2D_DEPTH_FORMAT, render::renderer::RenderAdapter,
+    winit::WinitSettings,
+};
 
 pub struct SceneBloomPlugin;
 
 impl Plugin for SceneBloomPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_cameras)
+        app.init_resource::<RenderingCapabilities>()
+            .add_systems(Startup, (detect_capabilities, setup_cameras).chain())
             .add_systems(Update, apply_bloom_amount);
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -73,19 +78,47 @@ fn clear_window_surfaces(
     }
 }
 
+fn detect_capabilities(
+    adapter: Option<Res<RenderAdapter>>,
+    mut capabilities: ResMut<RenderingCapabilities>,
+) {
+    if let Some(adapter) = adapter {
+        let color = adapter
+            .get_texture_format_features(bevy::render::render_resource::TextureFormat::Rgba16Float)
+            .flags;
+        let depth = adapter
+            .get_texture_format_features(CORE_2D_DEPTH_FORMAT)
+            .flags;
+        capabilities.msaa = [Msaa::Off, Msaa::Sample2, Msaa::Sample4, Msaa::Sample8]
+            .into_iter()
+            .filter(|mode| {
+                color.sample_count_supported(mode.samples())
+                    && depth.sample_count_supported(mode.samples())
+            })
+            .collect();
+    }
+}
+
+#[derive(Component)]
+struct SceneCamera;
+
 #[derive(Component)]
 struct SceneBloom;
 
-fn bloom(amount: f32) -> Bloom {
+fn bloom(amount: f32, settings: &RenderingSettings) -> Bloom {
     Bloom {
         intensity: amount,
         // Add glow without dimming the original strokes. A near-zero threshold
         // includes dim note strokes as well as bright colors.
-        composite_mode: BloomCompositeMode::Additive,
-        low_frequency_boost: 0.0,
+        composite_mode: settings.bloom_mode,
+        low_frequency_boost: if amount > 0.0 {
+            settings.low_frequency_boost
+        } else {
+            0.0
+        },
         // Remove bloom's minimum sampling floor so empty pixels stay exactly dark.
         prefilter: BloomPrefilter {
-            threshold: 0.0001,
+            threshold: settings.bloom_threshold,
             ..default()
         },
         ..default()
@@ -103,9 +136,10 @@ fn setup_cameras(
     commands.spawn((
         Name::new("Background and dancer camera"),
         Camera2d,
+        SceneCamera,
         Hdr,
         CompositingSpace::Linear,
-        Msaa::Sample4,
+        settings.rendering.msaa,
         Camera {
             order: -2,
             output_mode: CameraOutputMode::Skip,
@@ -119,9 +153,10 @@ fn setup_cameras(
     commands.spawn((
         Name::new("Note artwork camera"),
         Camera2d,
+        SceneCamera,
         Hdr,
         CompositingSpace::Linear,
-        Msaa::Sample4,
+        settings.rendering.msaa,
         Tonemapping::None,
         Camera {
             order: -1,
@@ -142,9 +177,10 @@ fn setup_cameras(
     commands.spawn((
         Name::new("Bloomed scene and toolbar camera"),
         Camera2d,
+        SceneCamera,
         Hdr,
         CompositingSpace::Linear,
-        Msaa::Sample4,
+        settings.rendering.msaa,
         Tonemapping::None,
         Camera {
             msaa_writeback: MsaaWriteback::Off,
@@ -156,7 +192,7 @@ fn setup_cameras(
             ..default()
         },
         RenderLayers::layer(3),
-        bloom(settings.bloom_amount),
+        bloom(settings.bloom_amount, &settings.rendering),
         SceneBloom,
         PrimaryEguiContext,
         IsDefaultUiCamera,
@@ -165,12 +201,53 @@ fn setup_cameras(
 
 fn apply_bloom_amount(
     settings: Res<VisualSettings>,
-    mut cameras: Query<&mut Bloom, With<SceneBloom>>,
+    mut cameras: Query<(&mut Msaa, &mut Tonemapping, Option<&mut Bloom>), With<SceneCamera>>,
+    mut clear_color: Option<ResMut<ClearColor>>,
+    mut windows: Query<&mut Window>,
+    mut winit: Option<ResMut<WinitSettings>>,
+    capabilities: Option<Res<RenderingCapabilities>>,
+    mut previous: Local<Option<(RenderingSettings, f32)>>,
 ) {
-    if settings.is_changed() {
-        for mut bloom in &mut cameras {
-            bloom.intensity = settings.bloom_amount;
+    let render = settings.rendering;
+    let next = (render, settings.bloom_amount);
+    if *previous == Some(next) {
+        return;
+    }
+    *previous = Some(next);
+    let msaa = if capabilities
+        .as_ref()
+        .is_none_or(|caps| caps.msaa.contains(&render.msaa))
+    {
+        render.msaa
+    } else {
+        Msaa::Sample4
+    };
+    for (mut camera_msaa, mut tone, camera_bloom) in &mut cameras {
+        camera_msaa.set_if_neq(msaa);
+        tone.set_if_neq(if camera_bloom.is_some() {
+            render.tonemapping
+        } else {
+            Tonemapping::None
+        });
+        if let Some(mut current) = camera_bloom {
+            *current = bloom(settings.bloom_amount, &render);
         }
+    }
+    if let Some(clear_color) = &mut clear_color {
+        clear_color.0 = Color::srgb_u8(
+            render.background_color[0],
+            render.background_color[1],
+            render.background_color[2],
+        );
+    }
+    for mut window in &mut windows {
+        if window.present_mode != render.present_mode {
+            window.present_mode = render.present_mode;
+        }
+    }
+    if let Some(winit) = &mut winit {
+        winit.focused_mode = render.focused_updates.mode(render.reactive_interval_ms);
+        winit.unfocused_mode = render.unfocused_updates.mode(render.reactive_interval_ms);
     }
 }
 
@@ -178,6 +255,50 @@ fn apply_bloom_amount(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::post_process::bloom::BloomCompositeMode;
+
+    #[test]
+    fn rendering_settings_update_all_cameras_together_and_keep_bloom_zero_dark() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<EguiGlobalSettings>()
+            .init_resource::<ClearColor>();
+        app.world_mut().run_system_once(setup_cameras).unwrap();
+        {
+            let mut s = app.world_mut().resource_mut::<VisualSettings>();
+            s.rendering.msaa = Msaa::Off;
+            s.rendering.tonemapping = Tonemapping::Reinhard;
+            s.rendering.bloom_threshold = 0.25;
+            s.rendering.low_frequency_boost = 0.5;
+            s.rendering.background_color = [12, 34, 56];
+            s.bloom_amount = 0.0;
+        }
+        app.world_mut().run_system_once(apply_bloom_amount).unwrap();
+        for (msaa, tone, bloom) in app
+            .world_mut()
+            .query::<(&Msaa, &Tonemapping, Option<&Bloom>)>()
+            .iter(app.world())
+        {
+            assert_eq!(*msaa, Msaa::Off);
+            assert_eq!(
+                *tone,
+                if bloom.is_some() {
+                    Tonemapping::Reinhard
+                } else {
+                    Tonemapping::None
+                }
+            );
+            if let Some(bloom) = bloom {
+                assert_eq!(bloom.intensity, 0.0);
+                assert_eq!(bloom.low_frequency_boost, 0.0);
+                assert_eq!(bloom.prefilter.threshold, 0.25);
+            }
+        }
+        assert_eq!(
+            app.world().resource::<ClearColor>().0,
+            Color::srgb_u8(12, 34, 56)
+        );
+    }
 
     #[test]
     fn whole_scene_shares_hdr_and_blooms_once_before_the_ui_with_live_control() {

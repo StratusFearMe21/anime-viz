@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use bevy::{
     asset::UnapprovedPathMode,
     ecs::{
-        schedule::{ScheduleLabel, SingleThreadedExecutor},
+        schedule::{
+            MultiThreadedExecutor, Schedule, ScheduleLabel, Schedules, SingleThreadedExecutor,
+        },
         system::NonSendMarker,
     },
     prelude::*,
-    render::{Render, RenderApp},
+    render::{Extract, ExtractSchedule, Render, RenderApp},
     window::{PresentMode, PrimaryWindow, WindowMode},
     winit::{WINIT_WINDOWS, WinitSettings},
 };
@@ -36,7 +38,7 @@ use dancer::DancerPlugin;
 use midi_playback::{MidiNoteEntity, MidiPlayback, MidiPlaybackPlugin};
 use player::{MusicPlayer, MusicPlayerPlugin};
 use scene_theme::SceneThemePlugin;
-use settings::{SettingsUi, VisualSettingsPlugin, show_settings};
+use settings::{SettingsUi, VisualSettings, VisualSettingsPlugin};
 use visualizer::VisualizerPlugin;
 
 #[derive(Parser, Debug)]
@@ -113,15 +115,55 @@ fn configure_frame_schedules(app: &mut App) {
     // This small scene has short, mostly ordered systems. Dispatching each to
     // workers costs more than the parallelism saves. Keep the render thread,
     // audio thread and asynchronous loading pools independent as before.
+    app.add_systems(First, apply_main_executor);
     for label in [PreUpdate.intern(), Update.intern(), PostUpdate.intern()] {
         app.edit_schedule(label, |schedule| {
             schedule.set_executor(SingleThreadedExecutor::new());
         });
     }
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+        render_app.add_systems(ExtractSchedule, apply_render_executor);
         render_app.edit_schedule(Render, |schedule| {
             schedule.set_executor(SingleThreadedExecutor::new());
         });
+    }
+}
+
+fn set_frame_executor(schedule: &mut Schedule, parallel: bool) {
+    if parallel {
+        schedule.set_executor(MultiThreadedExecutor::new());
+    } else {
+        schedule.set_executor(SingleThreadedExecutor::new());
+    }
+}
+fn apply_main_executor(world: &mut World, mut previous: Local<bool>) {
+    let parallel = world
+        .resource::<VisualSettings>()
+        .rendering
+        .parallel_schedules;
+    if *previous == parallel {
+        return;
+    }
+    *previous = parallel;
+    let mut schedules = world.resource_mut::<Schedules>();
+    for label in [PreUpdate.intern(), Update.intern(), PostUpdate.intern()] {
+        if let Some(schedule) = schedules.get_mut(label) {
+            set_frame_executor(schedule, parallel);
+        }
+    }
+}
+fn apply_render_executor(
+    mut schedules: ResMut<Schedules>,
+    settings: Extract<Res<VisualSettings>>,
+    mut previous: Local<bool>,
+) {
+    let parallel = settings.rendering.parallel_schedules;
+    if *previous == parallel {
+        return;
+    }
+    *previous = parallel;
+    if let Some(schedule) = schedules.get_mut(Render) {
+        set_frame_executor(schedule, parallel);
     }
 }
 
@@ -206,7 +248,7 @@ fn toolbar(
                     ui.small("BPM");
                     if ui.add(egui::DragValue::new(&mut bpm)
                         .speed(0.1).range(20.0..=400.0).max_decimals(1))
-                        .on_hover_text("Read from the companion MIDI; tempos below 100 BPM are doubled for visuals. Adjust to control triangle travel time and dance speed. Note timestamps stay unchanged.")
+                        .on_hover_text("Read from the companion MIDI; tempos at or below 100 BPM are doubled for visuals. Adjust to control triangle travel time and dance speed. Note timestamps stay unchanged.")
                         .changed() {
                         player.set_visual_bpm(bpm);
                         if let Some(song) = player.song_entity()
@@ -222,9 +264,7 @@ fn toolbar(
 
     // egui takes mutable values even when no control changes. Only notify the
     // rendering systems when the user actually edits a setting.
-    let mut values = settings.values.clone();
-    show_settings(context, &mut settings.panel, &mut values);
-    settings.values.set_if_neq(values);
+    settings.show(context);
 
     Ok(())
 }

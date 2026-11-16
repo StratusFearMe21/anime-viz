@@ -609,6 +609,7 @@ impl MidiSequence {
         }
     }
 
+    #[cfg(test)]
     pub fn pitch_blend_at(&self, seconds: f64, key: u8) -> f32 {
         self.pitch_blend_option_at(seconds, key).unwrap_or(0.5)
     }
