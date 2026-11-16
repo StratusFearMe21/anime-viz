@@ -24,6 +24,8 @@ const STAR_INNER_RADIUS: f32 = 0.45;
 const STAR_FADE_BRIGHTNESS: f32 = 0.5;
 const STAR_BRIGHTNESS: f32 = 4.0;
 const STAR_HDR_BOOST_START: f32 = 0.9;
+/// Preferred minimum weighted Oklab distance between neighboring scene palettes.
+const MIN_PALETTE_DISTANCE: f32 = 0.22;
 
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScenePalette {
@@ -76,6 +78,24 @@ impl ScenePalette {
         })
     }
 
+    /// Compare matching color roles, prioritizing the background/dancer color.
+    fn perceptual_distance(self, other: Self) -> f32 {
+        self.colors()
+            .into_iter()
+            .zip(other.colors())
+            .zip([0.5, 0.25, 0.25])
+            .map(|((first, second), weight)| {
+                let first: Oklab<f32> = Oklab::from_color(first);
+                let second: Oklab<f32> = Oklab::from_color(second);
+                weight
+                    * ((first.l - second.l).powi(2)
+                        + (first.a - second.a).powi(2)
+                        + (first.b - second.b).powi(2))
+            })
+            .sum::<f32>()
+            .sqrt()
+    }
+
     pub fn primary_srgb(self) -> Srgb<f32> {
         self.colors()[0]
     }
@@ -96,6 +116,54 @@ impl ScenePalette {
         let gain = f32::from(velocity.min(127)) / 127.0;
         Color::linear_rgb(rgb.red * gain, rgb.green * gain, rgb.blue * gain)
     }
+}
+
+const PALETTE_COUNT: usize = ScenePalette::ALL.len();
+
+fn shuffled_palettes(minimum: f32, rng: &mut impl Rng) -> [ScenePalette; PALETTE_COUNT] {
+    let distances: [[f32; PALETTE_COUNT]; PALETTE_COUNT] = std::array::from_fn(|first| {
+        std::array::from_fn(|second| {
+            ScenePalette::ALL[first].perceptual_distance(ScenePalette::ALL[second])
+        })
+    });
+    let mut order: [usize; PALETTE_COUNT] = std::array::from_fn(|index| index);
+    order.shuffle(rng);
+    let mut minimum = minimum;
+    while !arrange_palette_cycle(&mut order, &distances, 1, minimum) {
+        // If future palette/threshold edits make the target impossible, use the
+        // largest feasible separation below it instead of retrying indefinitely.
+        minimum = distances
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&distance| distance < minimum)
+            .max_by(f32::total_cmp)
+            .unwrap_or(0.0);
+    }
+    order.map(|index| ScenePalette::ALL[index])
+}
+
+fn arrange_palette_cycle(
+    order: &mut [usize],
+    distances: &[[f32; PALETTE_COUNT]; PALETTE_COUNT],
+    slot: usize,
+    minimum: f32,
+) -> bool {
+    // Search in shuffled order, keeping the randomly selected starting palette.
+    for next in slot..order.len() {
+        let candidate = order[next];
+        if distances[order[slot - 1]][candidate] < minimum
+            || (slot + 1 == order.len() && distances[candidate][order[0]] < minimum)
+        {
+            continue;
+        }
+        order.swap(slot, next);
+        if slot + 1 == order.len() || arrange_palette_cycle(order, distances, slot + 1, minimum) {
+            return true;
+        }
+        order.swap(slot, next);
+    }
+    false
 }
 
 pub struct SceneThemePlugin;
@@ -160,7 +228,7 @@ impl StageTheme {
                 song: Some(song),
                 ..default()
             };
-            self.palette_order.shuffle(rng);
+            self.palette_order = shuffled_palettes(MIN_PALETTE_DISTANCE, rng);
             *palette = self.palette_order[0];
         }
     }
@@ -448,6 +516,88 @@ mod tests {
                     .filter(|&&value| value == expected)
                     .count(),
                 1
+            );
+        }
+    }
+
+    #[test]
+    fn perceptual_distance_separates_similar_color_trios_from_distinct_palettes() {
+        for (first, second) in [
+            (ScenePalette::Aurora, ScenePalette::Jewel),
+            (ScenePalette::Aurora, ScenePalette::Tropical),
+            (ScenePalette::Tropical, ScenePalette::Jewel),
+            (ScenePalette::Candy, ScenePalette::Cosmic),
+            (ScenePalette::Arcade, ScenePalette::FlameAndIce),
+        ] {
+            assert!(
+                first.perceptual_distance(second) < MIN_PALETTE_DISTANCE,
+                "similar pair should be avoided: {first:?}, {second:?}"
+            );
+        }
+        for (first, second) in [
+            (ScenePalette::Neon, ScenePalette::Arcade),
+            (ScenePalette::Tropical, ScenePalette::Candy),
+            (ScenePalette::Electric, ScenePalette::Sunset),
+        ] {
+            assert!(
+                first.perceptual_distance(second) >= MIN_PALETTE_DISTANCE,
+                "distinct pair should be allowed: {first:?}, {second:?}"
+            );
+        }
+        for palette in ScenePalette::ALL {
+            assert_eq!(palette.perceptual_distance(palette), 0.0);
+        }
+    }
+
+    #[test]
+    fn shuffled_cycles_avoid_similar_neighbors_including_the_wrap_and_stay_random() {
+        let mut distinct_cycles = Vec::new();
+        let mut starts = [false; PALETTE_COUNT];
+        for seed in 0..128 {
+            let order = shuffled_palettes(MIN_PALETTE_DISTANCE, &mut StdRng::seed_from_u64(seed));
+            for (index, palette) in ScenePalette::ALL.into_iter().enumerate() {
+                assert_eq!(order.iter().filter(|&&entry| entry == palette).count(), 1);
+                if order[0] == palette {
+                    starts[index] = true;
+                }
+            }
+            for index in 0..order.len() {
+                let first = order[index];
+                let second = order[(index + 1) % order.len()];
+                assert!(
+                    first.perceptual_distance(second) >= MIN_PALETTE_DISTANCE,
+                    "seed {seed}: {first:?} followed by {second:?}"
+                );
+            }
+            // Normalize rotations to verify that randomness changes the cycle,
+            // rather than merely choosing a different start in one fixed order.
+            let mut normalized = order;
+            let start = normalized
+                .iter()
+                .position(|&palette| palette == ScenePalette::Neon)
+                .unwrap();
+            normalized.rotate_left(start);
+            if !distinct_cycles.contains(&normalized) {
+                distinct_cycles.push(normalized);
+            }
+        }
+        assert!(starts.into_iter().all(|seen| seen));
+        assert!(distinct_cycles.len() > 1);
+        let first = shuffled_palettes(MIN_PALETTE_DISTANCE, &mut StdRng::seed_from_u64(42));
+        let repeated = shuffled_palettes(MIN_PALETTE_DISTANCE, &mut StdRng::seed_from_u64(42));
+        assert_eq!(first, repeated);
+    }
+
+    #[test]
+    fn impossible_palette_threshold_falls_back_to_a_feasible_separated_cycle() {
+        let order = shuffled_palettes(1.0, &mut StdRng::seed_from_u64(42));
+        for palette in ScenePalette::ALL {
+            assert_eq!(order.iter().filter(|&&entry| entry == palette).count(), 1);
+        }
+        for index in 0..order.len() {
+            assert!(
+                order[index].perceptual_distance(order[(index + 1) % order.len()])
+                    >= MIN_PALETTE_DISTANCE
             );
         }
     }

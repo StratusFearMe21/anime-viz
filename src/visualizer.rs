@@ -903,7 +903,7 @@ mod tests {
                 Vec2::splat(200.0),
                 Vec2::new(1600.0, 1200.0),
             ] {
-                let fade_end = 400.0_f32.max(size.min_element() * 0.5);
+                let fade_end = BASS_MIN_DESPAWN_RADIUS.max(size.min_element() * 0.5);
                 assert!(bass_opacity(fade_end - 1.0, size, &settings) > 0.0);
                 assert_eq!(bass_opacity(fade_end, size, &settings), 0.0);
                 assert_eq!(bass_opacity(fade_end + 1.0, size, &settings), 0.0);
@@ -959,9 +959,9 @@ mod tests {
                     },
                 ))
                 .id();
-            let minimum_radius = 400.0_f32.max(size.min_element() * 0.5);
+            let minimum_radius = BASS_MIN_DESPAWN_RADIUS.max(size.min_element() * 0.5);
             // Follow actual entities and uploaded alpha across the entire lifetime,
-            // including after the audio ends and in windows smaller than 400 px.
+            // including after audio ends and in windows smaller than the minimum radius.
             let mut last_radius = 0.0;
             for _ in 0..=1000 {
                 app.world_mut().run_system_once(animate_bass).unwrap();

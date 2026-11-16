@@ -326,8 +326,11 @@ uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_s
 
 The idle scene shows the dancer against the black background.
 
-The black background has 12 equal vertical regions ordered left to right as
-**C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**. There are no divider lines.
+The black background has 12 equal pitch regions ordered
+**C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**. Landscape and square windows use
+vertical strips ordered left to right. When the window is taller than it is wide,
+the strips become horizontal, with C at the bottom and B at the top. Resizing
+switches the layout immediately. There are no divider lines.
 When a note starts on a currently dominant melodic track (selected by the latest
 simultaneous `loudest` MIDI markers), its pitch class (`MIDI key % 12`) flashes in
 the palette's first color across the matching region. Octave controls the flash's starting **OKHSL
@@ -353,23 +356,27 @@ clears them. MIDI without `loudest` markers and audio-only songs leave the
 background black. Reprocess older companions to add the markers. The background
 stays behind the dancer and notes, shares the scene bloom, and resizes with the window.
 
-Each qualifying note emits a short horizontal laser from the middle of its
-vertical region at a random Y position within the note. The first six regions
-(**C, C♯, D, D♯, E, F**) shoot right; the last six
-(**F♯, G, G♯, A, A♯, B**) shoot left, in every octave. Each laser keeps its chosen
-height while traveling. Its bright head and fading tail travel across the screen;
+Each qualifying note emits a short laser from the middle of its pitch region.
+In landscape, the first six regions (**C, C♯, D, D♯, E, F**) shoot right and the
+last six (**F♯, G, G♯, A, A♯, B**) shoot left, with a random Y position per laser.
+In portrait, the bottom six regions shoot up and the top six shoot down, with a
+random X position per laser. Each laser retains its relative position within the
+strip while traveling. Its bright head and fading tail travel across the screen;
 the head reaches the chosen screen edge at the note's matching MIDI note-off.
 The laser retains the note's palette hue and saturation, with added OKHSL
 lightness above its octave-dependent peak. `SEGMENT_LASER_LIGHTNESS_BOOST` in
 `src/background.rs` controls the addition (default `0.2`, clamped at full lightness).
 `SEGMENT_LASER_DURATION_SCALE` scales the MIDI duration (default `1.0`).
-`SEGMENT_LASER_LENGTH_FRACTION` sets the maximum length to 72% of a note strip's
-width; `SEGMENT_LASER_THICKNESS_FRACTION` sets thickness to 1% of its height.
-Active lasers scale along with the strips when the screen is resized, preserving
-their relative height and travel progress. Visual BPM edits do not change travel time. Repeated and
-simultaneous notes create independent lasers with their own matching releases.
+Only notes strictly longer than `SEGMENT_LASER_MIN_NOTE_SECONDS` (default
+`0.05` seconds) emit a laser. This threshold uses the original MIDI note duration,
+independently of the travel-duration scale.
+`SEGMENT_LASER_LENGTH` sets the maximum bolt length to 72 logical pixels;
+`SEGMENT_LASER_WIDTH` sets thickness to 6 logical pixels. Lasers keep this fixed
+size as the screen is resized. Active lasers reposition and turn with the layout,
+preserving their relative spawn position and note-duration progress. Visual BPM edits do not change travel time.
+Repeated and simultaneous notes create independent lasers with their own matching releases.
 Notes with no valid matching release skip the laser. Lasers freeze with playback,
-finish after playback ends, clear for a new song, resize with the viewport, and
+finish after playback ends, clear for a new song, adapt to the viewport, and
 share the scene bloom.
 
 Each bass note (MIDI keys below 48 / C3) launches a circle from
@@ -381,7 +388,7 @@ the MIDI before playback. Each drum polygon gets its own random rotation about
 the center when spawned and keeps that orientation as it expands.
 
 Circles and drum polygons expand outward and smoothly fade to transparent only
-after reaching both a minimum radius of **400 logical pixels** and the nearest
+after reaching both the configured minimum radius and the nearest
 screen edge. `BASS_MIN_DESPAWN_RADIUS` in
 [`src/visualizer.rs`](src/visualizer.rs) sets that minimum, keeping rings visible
 in very wide or short windows. Every additional bass/drum note briefly thickens
@@ -450,6 +457,10 @@ An open Settings panel also hides during fullscreen and returns afterward.
 
 Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. The final diamonds and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
 
+Replaying or replacing a song starts its visuals from the beginning. MIDI and
+dancer updates wait for the audio sampler to acknowledge the new playback, so a
+reused sampler's previous playhead cannot skip notes or delay the new animation.
+
 Pausing freezes the note shapes, background flashes, scene transitions and dancer,
 including the dancer's bass brightness effect. Resuming continues from the same
 playhead without replaying MIDI events. A pause during the visual lead-in also
@@ -459,6 +470,13 @@ Every successfully loaded song shuffles these ten palettes and starts with the
 first palette in its shuffled order. Stage transitions visit each palette once
 before repeating that order for the rest of the song. Loading or replaying a
 song creates a fresh shuffle; pausing and resuming keep the current order.
+The shuffle keeps visually similar palettes apart, including the transition
+from the last palette back to the first. It compares the three matching color
+roles in Oklab, weighting the background/dancer color at 50% and each note color
+at 25%. `MIN_PALETTE_DISTANCE` in `src/scene_theme.rs` controls the minimum
+separation (default `0.22`). Every palette still appears once per cycle. If
+future palette or threshold edits make that separation impossible, the shuffle
+uses the largest feasible distance below the target.
 
 | Palette | Background / dancer | Low-pitch endpoint | High-pitch endpoint |
 | --- | --- | --- | --- |
@@ -525,7 +543,7 @@ diamonds, circles / drum polygons and the girl outline. The circle maximum contr
 bass hit can make an expanding circle or drum polygon. Circle fade **Begins** and **Gone by** values
 are preferred percentages of the distance to the nearest screen edge, including
 a margin for the widest stroke. Defaults are 75% and 95%; the fade is extended
-until the radius reaches both 400 logical pixels and the nearest edge.
+until the radius reaches both `BASS_MIN_DESPAWN_RADIUS` and the nearest edge.
 Changes apply live to active visuals; **Reset to defaults** restores these controls. Settings last for the app session.
 
 **Settings → Bloom → Amount** adjusts the glow across the entire scene: the
@@ -550,7 +568,9 @@ captures bloom at 0%, 50% and 100%, resizes it, and closes automatically. It che
 that glow spreads beyond a background region, the star grows to cover the
 scene, and the palette changes from Neon to Aurora while the toolbar stays crisp.
 It also checks independent lasers shooting from the two center strips in opposite
-directions at distinct heights, their octave lightness, proportional laser resizing, and laser bloom:
+directions at distinct positions, their octave lightness, fixed laser size
+through resizing, and bloom. It switches to portrait to check C at the bottom, B at the
+top, up/down lasers, and then returns to landscape:
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly test --offline --features "bevy/dynamic_linking bevy/debug" background::tests::gpu::scene_bloom_includes_segments_keeps_toolbar_crisp_and_survives_resize -- --ignored --exact --nocapture

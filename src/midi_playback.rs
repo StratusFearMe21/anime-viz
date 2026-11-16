@@ -3,14 +3,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use bevy::prelude::*;
-use bevy_seedling::{
-    pool::Sampler,
-    prelude::{Audio, AudioTime},
-};
+use bevy_seedling::prelude::{Audio, AudioTime};
 
 use crate::{
     midi::{DRUM_CHANNEL, MidiSequence, NoteKind, SongStage, TimedNote},
-    player::MusicPlayerSystems,
+    player::{MusicPlayerSystems, SongAudio},
 };
 
 pub struct MidiPlaybackPlugin;
@@ -264,23 +261,20 @@ pub struct MidiNoteEntity {
 }
 
 fn dispatch_notes(
-    mut players: Query<(Entity, Option<&Sampler>, &mut MidiPlayback)>,
+    mut players: Query<(Entity, &mut MidiPlayback)>,
+    audio: SongAudio,
     audio_time: Option<Res<Time<Audio>>>,
     mut events: MessageWriter<MidiNoteEvent>,
     mut approaches: MessageWriter<MidiNoteApproachEvent>,
     mut stages: MessageWriter<MidiSongStageEvent>,
 ) {
-    for (song, sampler, mut playback) in &mut players {
+    for (song, mut playback) in &mut players {
         if playback.paused {
             continue;
         }
-        let sampler_position = sampler
-            .filter(|sampler| sampler.is_playing())
-            .and_then(|sampler| sampler.try_playhead_seconds())
-            .map(|position| position.0);
         playback.update_clock(
             audio_time.as_ref().map(|time| time.now().0),
-            sampler_position,
+            audio.position_seconds(song),
         );
         let Some(position) = playback.position_seconds() else {
             continue;

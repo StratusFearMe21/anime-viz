@@ -48,24 +48,70 @@ const ATTACK_SECONDS: f64 = 0.02;
 const SEGMENT_LIGHTNESS_BASELINE: f32 = 0.4;
 /// Added OKHSL lightness above the triggering note's octave-dependent peak.
 const SEGMENT_LASER_LIGHTNESS_BOOST: f32 = 0.2;
+/// MIDI notes must be strictly longer than this duration to spawn a laser.
+const SEGMENT_LASER_MIN_NOTE_SECONDS: f64 = 0.1;
 /// Fraction/multiple of the MIDI note's duration used for travel to the screen edge.
 const SEGMENT_LASER_DURATION_SCALE: f64 = 1.0;
-/// Maximum bolt length as a fraction of its pitch strip's width.
-const SEGMENT_LASER_LENGTH_FRACTION: f32 = 0.72;
-/// Bolt thickness as a fraction of its pitch strip's height.
-const SEGMENT_LASER_THICKNESS_FRACTION: f32 = 0.01;
+/// Maximum bolt length in logical pixels, independent of the viewport size.
+const SEGMENT_LASER_LENGTH: f32 = 75.0;
+/// Bolt thickness in logical pixels, independent of the viewport size.
+const SEGMENT_LASER_WIDTH: f32 = 10.0;
 
+/// Pitch order follows the longer viewport axis, retaining landscape at a tie.
+#[derive(Clone, Copy)]
+struct PitchLayout {
+    portrait: bool,
+    along: f32,
+    across: f32,
+}
+
+impl PitchLayout {
+    fn new(size: Vec2) -> Self {
+        let portrait = size.y > size.x;
+        let (along, across) = if portrait {
+            (size.y, size.x)
+        } else {
+            (size.x, size.y)
+        };
+        Self {
+            portrait,
+            along,
+            across,
+        }
+    }
+
+    fn point(self, along: f32, across: f32) -> Vec2 {
+        if self.portrait {
+            Vec2::new(across, along)
+        } else {
+            Vec2::new(along, across)
+        }
+    }
+
+    fn strip_size(self) -> Vec2 {
+        self.point(self.along / PITCH_CLASSES as f32, self.across)
+    }
+
+    fn strip_center(self, pitch: usize) -> Vec2 {
+        self.point(
+            ((pitch as f32 + 0.5) / PITCH_CLASSES as f32 - 0.5) * self.along,
+            0.0,
+        )
+    }
+}
+
+/// Increasing pitch is right in landscape and up in portrait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaserDirection {
-    Left,
-    Right,
+    Decreasing,
+    Increasing,
 }
 
 impl LaserDirection {
     fn sign(self) -> f32 {
         match self {
-            Self::Left => -1.0,
-            Self::Right => 1.0,
+            Self::Decreasing => -1.0,
+            Self::Increasing => 1.0,
         }
     }
 }
@@ -101,16 +147,19 @@ struct PitchLaser {
     duration_seconds: f64,
     peak_lightness: f32,
     direction: LaserDirection,
-    /// Relative vertical position inside the source strip, sampled once at spawn.
-    height_fraction: f32,
+    /// Relative position across the source strip, sampled once at spawn.
+    cross_fraction: f32,
 }
 
 impl PitchLaser {
     fn new(note: &MidiNoteEvent, playback: &MidiPlayback) -> Option<Self> {
-        let duration_seconds = (note.end_seconds? - note.seconds) * SEGMENT_LASER_DURATION_SCALE;
+        let end_seconds = note.end_seconds?;
+        let duration_seconds = (end_seconds - note.seconds) * SEGMENT_LASER_DURATION_SCALE;
         let clock = playback.position_seconds().unwrap_or(note.seconds);
         if !duration_seconds.is_finite()
             || duration_seconds <= 0.0
+            // Use the original MIDI interval, independently of the travel scale.
+            || end_seconds <= note.seconds + SEGMENT_LASER_MIN_NOTE_SECONDS
             || clock < note.seconds
             || clock >= note.seconds + duration_seconds
         {
@@ -125,11 +174,11 @@ impl PitchLaser {
             duration_seconds,
             peak_lightness: octave_lightness(note.key),
             direction: if pitch < PITCH_CLASSES / 2 {
-                LaserDirection::Right
+                LaserDirection::Increasing
             } else {
-                LaserDirection::Left
+                LaserDirection::Decreasing
             },
-            height_fraction: rand::random::<f32>(),
+            cross_fraction: rand::random::<f32>(),
         })
     }
 
@@ -141,38 +190,36 @@ impl PitchLaser {
         advance_clock(&mut self.clock, playback, delta);
     }
 
-    fn origin_x(&self, width: f32) -> f32 {
+    fn origin_along(&self, width: f32) -> f32 {
         ((self.pitch as f32 + 0.5) / PITCH_CLASSES as f32 - 0.5) * width
     }
 
-    fn head_x(&self, width: f32) -> f32 {
-        let start = self.origin_x(width);
+    fn head_along(&self, width: f32) -> f32 {
+        let start = self.origin_along(width);
         let edge = self.direction.sign() * width * 0.5;
         start + (edge - start) * self.progress().clamp(0.0, 1.0)
     }
 
     fn dimensions(&self, size: Vec2) -> Vec2 {
-        let maximum_length = size.x / PITCH_CLASSES as f32 * SEGMENT_LASER_LENGTH_FRACTION;
-        // Grow out of the source, keeping even the initial tiny quad relative to
-        // the note so resizing scales every phase of an existing bolt.
-        let length = (self.head_x(size.x) - self.origin_x(size.x))
+        let layout = PitchLayout::new(size);
+        // Grow out of the source, then keep the original fixed bolt dimensions.
+        let length = (self.head_along(layout.along) - self.origin_along(layout.along))
             .abs()
-            .clamp(maximum_length * 0.00001, maximum_length);
-        Vec2::new(length, size.y * SEGMENT_LASER_THICKNESS_FRACTION)
+            .clamp(0.001, SEGMENT_LASER_LENGTH);
+        Vec2::new(length, SEGMENT_LASER_WIDTH)
     }
 
     fn transform(&self, size: Vec2) -> Transform {
+        let layout = PitchLayout::new(size);
         let dimensions = self.dimensions(size);
+        let center = layout.point(
+            self.head_along(layout.along) - self.direction.sign() * dimensions.x * 0.5,
+            (self.cross_fraction - 0.5) * (layout.across - dimensions.y).max(0.0),
+        );
+        let heading = layout.point(self.direction.sign(), 0.0);
         Transform {
-            translation: Vec3::new(
-                self.head_x(size.x) - self.direction.sign() * dimensions.x * 0.5,
-                (self.height_fraction - 0.5) * (size.y - dimensions.y).max(0.0),
-                1.0,
-            ),
-            rotation: Quat::from_rotation_z(match self.direction {
-                LaserDirection::Left => std::f32::consts::PI,
-                LaserDirection::Right => 0.0,
-            }),
+            translation: center.extend(1.0),
+            rotation: Quat::from_rotation_z(heading.to_angle()),
             scale: dimensions.extend(1.0),
         }
     }
@@ -435,20 +482,16 @@ fn draw_background(
     let Ok(window) = windows.single() else {
         return;
     };
-    let width = window.width() / PITCH_CLASSES as f32;
+    let layout = PitchLayout::new(Vec2::new(window.width(), window.height()));
     for (strip, mut sprite, mut transform) in &mut strips {
         let lightness = flashes.hits[strip.0].map_or(0.0, |hit| hit.lightness_at(hit.clock));
         let color = segment_color(lightness, *palette);
-        let size = Some(Vec2::new(width, window.height()));
+        let size = Some(layout.strip_size());
         if sprite.color != color || sprite.custom_size != size {
             sprite.color = color;
             sprite.custom_size = size;
         }
-        let translation = Vec3::new(
-            -window.width() * 0.5 + (strip.0 as f32 + 0.5) * width,
-            0.0,
-            0.0,
-        );
+        let translation = layout.strip_center(strip.0).extend(0.0);
         if transform.translation != translation {
             transform.translation = translation;
         }
@@ -704,9 +747,13 @@ mod tests {
         };
         app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit);
         app.world_mut().run_system_once(setup_background).unwrap();
-        for (size, expected_width) in [
-            (Vec2::new(1200.0, 600.0), 100.0),
-            (Vec2::new(2400.0, 900.0), 200.0),
+        for size in [
+            Vec2::new(1200.0, 600.0),
+            Vec2::new(2400.0, 900.0),
+            Vec2::new(600.0, 1200.0),
+            Vec2::new(900.0, 2400.0),
+            Vec2::splat(900.0),
+            Vec2::new(1200.0, 600.0),
         ] {
             app.world_mut()
                 .get_mut::<Window>(window)
@@ -719,10 +766,25 @@ mod tests {
             assert_eq!(query.iter(world).count(), 12);
             for (strip, sprite, transform, layers) in query.iter(world) {
                 assert_eq!(*layers, RenderLayers::layer(2));
-                assert_eq!(sprite.custom_size, Some(Vec2::new(expected_width, size.y)));
-                assert_eq!(
-                    transform.translation.x,
-                    -size.x * 0.5 + (strip.0 as f32 + 0.5) * expected_width
+                let (expected_size, expected_center) = if size.y > size.x {
+                    let height = size.y / PITCH_CLASSES as f32;
+                    (
+                        Vec2::new(size.x, height),
+                        Vec2::new(0.0, -size.y * 0.5 + (strip.0 as f32 + 0.5) * height),
+                    )
+                } else {
+                    let width = size.x / PITCH_CLASSES as f32;
+                    (
+                        Vec2::new(width, size.y),
+                        Vec2::new(-size.x * 0.5 + (strip.0 as f32 + 0.5) * width, 0.0),
+                    )
+                };
+                assert_eq!(sprite.custom_size, Some(expected_size));
+                assert!(
+                    (transform.translation.truncate() - expected_center)
+                        .abs()
+                        .max_element()
+                        < 0.001
                 );
                 if strip.0 == 0 {
                     let rgb = sprite.color.to_srgba();
@@ -748,7 +810,13 @@ mod tests {
 
     #[test]
     fn laser_reaches_its_chosen_screen_edge_at_note_off_independently_of_visual_bpm() {
-        for duration in [0.15, 0.5, 1.0, 3.0] {
+        for duration in [
+            SEGMENT_LASER_MIN_NOTE_SECONDS + 0.000001,
+            0.15,
+            0.5,
+            1.0,
+            3.0,
+        ] {
             for beat in [0.25, 1.0] {
                 let mut laser = PitchLaser::new(
                     &MidiNoteEvent {
@@ -759,34 +827,36 @@ mod tests {
                     &playback(),
                 )
                 .unwrap();
-                laser.height_fraction = 0.5;
+                laser.cross_fraction = 0.5;
                 for pitch in 0..PITCH_CLASSES {
                     laser.pitch = pitch;
-                    for direction in [LaserDirection::Left, LaserDirection::Right] {
+                    for direction in [LaserDirection::Decreasing, LaserDirection::Increasing] {
                         laser.direction = direction;
-                        for size in [Vec2::new(1200.0, 600.0), Vec2::new(2400.0, 900.0)] {
-                            let origin = -size.x * 0.5
-                                + (pitch as f32 + 0.5) * size.x / PITCH_CLASSES as f32;
-                            let edge = direction.sign() * size.x * 0.5;
+                        for size in [
+                            Vec2::new(1200.0, 600.0),
+                            Vec2::new(2400.0, 900.0),
+                            Vec2::new(600.0, 1200.0),
+                            Vec2::splat(900.0),
+                        ] {
+                            let (span, axis) = if size.y > size.x {
+                                (size.y, Vec2::Y)
+                            } else {
+                                (size.x, Vec2::X)
+                            };
+                            let origin =
+                                -span * 0.5 + (pitch as f32 + 0.5) * span / PITCH_CLASSES as f32;
+                            let edge = direction.sign() * span * 0.5;
                             for progress in [0.0, 0.25, 0.5, 1.0] {
                                 laser.clock = duration * SEGMENT_LASER_DURATION_SCALE * progress;
                                 let transform = laser.transform(size);
                                 let head = transform.transform_point(Vec3::X * 0.5);
-                                assert!(
-                                    (head.x - (origin + (edge - origin) * progress as f32)).abs()
-                                        < 0.001
-                                );
-                                assert!(head.y.abs() < 0.001);
+                                let expected = axis * (origin + (edge - origin) * progress as f32);
+                                assert!((head.truncate() - expected).abs().max_element() < 0.001);
                                 assert!(
                                     transform.scale.x > 0.0
-                                        && transform.scale.x
-                                            <= size.x / PITCH_CLASSES as f32
-                                                * SEGMENT_LASER_LENGTH_FRACTION
+                                        && transform.scale.x <= SEGMENT_LASER_LENGTH
                                 );
-                                assert_eq!(
-                                    transform.scale.y,
-                                    size.y * SEGMENT_LASER_THICKNESS_FRACTION
-                                );
+                                assert_eq!(transform.scale.y, SEGMENT_LASER_WIDTH);
                             }
                         }
                     }
@@ -803,6 +873,8 @@ mod tests {
             None,
             Some(0.0),
             Some(-1.0),
+            Some(SEGMENT_LASER_MIN_NOTE_SECONDS * 0.5),
+            Some(SEGMENT_LASER_MIN_NOTE_SECONDS),
             Some(f64::NAN),
             Some(f64::INFINITY),
         ] {
@@ -817,38 +889,83 @@ mod tests {
                 .is_none()
             );
         }
-    }
-
-    #[test]
-    fn first_six_pitch_classes_shoot_right_and_last_six_shoot_left_in_every_octave() {
-        for key in 0..=127 {
-            let laser = PitchLaser::new(&note(0.0, key, 2), &playback()).unwrap();
-            let expected = match key % 12 {
-                0..=5 => LaserDirection::Right,
-                6..=11 => LaserDirection::Left,
-                _ => unreachable!(),
-            };
-            assert_eq!(laser.direction, expected, "MIDI key {key}");
+        for onset in [0.0, 1.0, 1000.0] {
+            for (duration, expected) in [
+                (SEGMENT_LASER_MIN_NOTE_SECONDS * 0.5, false),
+                (SEGMENT_LASER_MIN_NOTE_SECONDS, false),
+                (SEGMENT_LASER_MIN_NOTE_SECONDS + 0.000001, true),
+            ] {
+                let hit = MidiNoteEvent {
+                    end_seconds: Some(onset + duration),
+                    ..note(onset, 60, 2)
+                };
+                assert_eq!(
+                    PitchLaser::new(&hit, &playback()).is_some(),
+                    expected,
+                    "onset={onset}, duration={duration}"
+                );
+            }
         }
     }
 
     #[test]
-    fn laser_keeps_its_chosen_height_within_the_note_while_traveling_and_resizing() {
+    fn pitch_halves_shoot_right_left_or_up_down_with_the_current_orientation() {
+        for key in 0..=127 {
+            let laser = PitchLaser::new(&note(0.0, key, 2), &playback()).unwrap();
+            let positive = key % 12 < 6;
+            assert_eq!(
+                laser.direction,
+                if positive {
+                    LaserDirection::Increasing
+                } else {
+                    LaserDirection::Decreasing
+                }
+            );
+            for size in [
+                Vec2::new(1200.0, 600.0),
+                Vec2::new(600.0, 1200.0),
+                Vec2::splat(600.0),
+            ] {
+                let axis = if size.y > size.x { Vec3::Y } else { Vec3::X };
+                let expected = axis * if positive { 1.0 } else { -1.0 };
+                let heading = laser.transform(size).rotation * Vec3::X;
+                assert!(
+                    (heading - expected).abs().max_element() < 0.00001,
+                    "MIDI key {key}, {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn laser_keeps_its_random_cross_position_through_resizes_and_orientation_changes() {
         let mut laser = PitchLaser::new(&note(0.0, 60, 2), &playback()).unwrap();
-        assert!((0.0..1.0).contains(&laser.height_fraction));
+        assert!((0.0..1.0).contains(&laser.cross_fraction));
         for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            laser.height_fraction = fraction;
-            for size in [Vec2::new(1200.0, 600.0), Vec2::new(2400.0, 900.0)] {
-                let limit = size.y * (1.0 - SEGMENT_LASER_THICKNESS_FRACTION) * 0.5;
-                for direction in [LaserDirection::Left, LaserDirection::Right] {
+            laser.cross_fraction = fraction;
+            for size in [
+                Vec2::new(1200.0, 600.0),
+                Vec2::new(2400.0, 900.0),
+                Vec2::new(600.0, 1200.0),
+                Vec2::splat(900.0),
+            ] {
+                let across = if size.y > size.x { size.x } else { size.y };
+                let limit = (across - SEGMENT_LASER_WIDTH).max(0.0) * 0.5;
+                for direction in [LaserDirection::Decreasing, LaserDirection::Increasing] {
                     laser.direction = direction;
                     for progress in [0.0, 0.25, 0.5, 1.0] {
                         laser.clock = laser.duration_seconds * progress;
                         let transform = laser.transform(size);
                         let head = transform.transform_point(Vec3::X * 0.5);
-                        assert!((head.y - (fraction * 2.0 - 1.0) * limit).abs() < 0.001);
-                        assert!(transform.translation.y.abs() <= limit);
-                        assert_eq!(laser.height_fraction, fraction);
+                        let position = if size.y > size.x { head.x } else { head.y };
+                        let center = if size.y > size.x {
+                            transform.translation.x
+                        } else {
+                            transform.translation.y
+                        };
+                        assert!((position - (fraction * 2.0 - 1.0) * limit).abs() < 0.001);
+                        assert!(center.abs() <= limit);
+                        assert_eq!(laser.cross_fraction, fraction);
                     }
                 }
             }
@@ -856,40 +973,40 @@ mod tests {
     }
 
     #[test]
-    fn resizing_scales_laser_length_and_thickness_with_each_note_dimension() {
+    fn resizing_keeps_fixed_laser_dimensions_while_adapting_its_position_and_heading() {
         let mut laser = PitchLaser::new(&note(0.0, 60, 2), &playback()).unwrap();
-        laser.height_fraction = 0.75;
-        let original_size = Vec2::new(1200.0, 600.0);
-        for progress in [0.0, 0.01, 0.5, 1.0] {
-            laser.clock = laser.duration_seconds * progress;
-            let original = laser.transform(original_size);
-            for scale in [
-                Vec2::new(2.0, 1.0),
-                Vec2::new(1.0, 2.0),
-                Vec2::splat(2.0),
-                Vec2::splat(0.5),
-                Vec2::new(0.1, 5.0),
-            ] {
-                let size = original_size * scale;
-                let transform = laser.transform(size);
-                let material = laser.material(size, ScenePalette::Neon);
-                assert!(
-                    (transform.scale.truncate() - original.scale.truncate() * scale)
-                        .abs()
-                        .max_element()
-                        < 0.001
-                );
-                assert!(
-                    (transform.translation.truncate() - original.translation.truncate() * scale)
-                        .abs()
-                        .max_element()
-                        < 0.001
-                );
-                assert_eq!(material.geometry.xy(), transform.scale.truncate());
-                assert_eq!(laser.height_fraction, 0.75);
-                assert_eq!(laser.direction, LaserDirection::Right);
-                assert!((laser.progress() as f64 - progress).abs() < 0.000001);
-            }
+        laser.cross_fraction = 0.75;
+        laser.clock = laser.duration_seconds * 0.5;
+        for size in [
+            Vec2::new(1200.0, 600.0),
+            Vec2::new(2400.0, 600.0),
+            Vec2::splat(1200.0),
+            Vec2::new(600.0, 300.0),
+            Vec2::new(600.0, 1200.0),
+            Vec2::new(120.0, 3000.0),
+            Vec2::new(1200.0, 600.0),
+        ] {
+            let transform = laser.transform(size);
+            let material = laser.material(size, ScenePalette::Neon);
+            assert_eq!(
+                transform.scale,
+                Vec3::new(SEGMENT_LASER_LENGTH, SEGMENT_LASER_WIDTH, 1.0)
+            );
+            assert_eq!(material.geometry.xy(), transform.scale.truncate());
+            let (span, across, axis) = if size.y > size.x {
+                (size.y, size.x, Vec2::Y)
+            } else {
+                (size.x, size.y, Vec2::X)
+            };
+            let origin = -span * 0.5 + span / 24.0;
+            let expected_tip = origin + (span * 0.5 - origin) * 0.5;
+            let tip = transform.transform_point(Vec3::X * 0.5).truncate();
+            assert!((tip.dot(axis) - expected_tip).abs() < 0.001);
+            let expected_cross = 0.25 * (across - SEGMENT_LASER_WIDTH);
+            assert!((tip.dot(Vec2::ONE - axis) - expected_cross).abs() < 0.001);
+            assert_eq!(laser.cross_fraction, 0.75);
+            assert_eq!(laser.direction, LaserDirection::Increasing);
+            assert_eq!(laser.progress(), 0.5);
         }
     }
 
@@ -950,6 +1067,14 @@ mod tests {
         app.world_mut().write_message(hit(0.0, 84));
         for rejected in [
             MidiNoteEvent {
+                end_seconds: Some(SEGMENT_LASER_MIN_NOTE_SECONDS * 0.5),
+                ..hit(0.0, 60)
+            },
+            MidiNoteEvent {
+                end_seconds: Some(SEGMENT_LASER_MIN_NOTE_SECONDS),
+                ..hit(0.0, 60)
+            },
+            MidiNoteEvent {
                 kind: NoteKind::Off,
                 ..hit(0.0, 60)
             },
@@ -975,7 +1100,7 @@ mod tests {
             .iter()
             .map(|entity| {
                 let laser = app.world().get::<PitchLaser>(*entity).unwrap();
-                (laser.direction, laser.height_fraction)
+                (laser.direction, laser.cross_fraction)
             })
             .collect();
         for entity in &first {
@@ -997,7 +1122,7 @@ mod tests {
         for (entity, (direction, height)) in first.iter().zip(directions) {
             let laser = app.world().get::<PitchLaser>(*entity).unwrap();
             assert_eq!(laser.direction, direction);
-            assert_eq!(laser.height_fraction, height);
+            assert_eq!(laser.cross_fraction, height);
         }
         let world = app.world_mut();
         let lasers: Vec<_> = world
@@ -1013,11 +1138,10 @@ mod tests {
         for (laser, material, transform, layers) in &lasers {
             assert_eq!(laser.pitch, 0);
             assert_eq!(**layers, RenderLayers::layer(2));
-            let expected_height =
-                (laser.height_fraction - 0.5) * 600.0 * (1.0 - SEGMENT_LASER_THICKNESS_FRACTION);
+            let expected_height = (laser.cross_fraction - 0.5) * (600.0 - SEGMENT_LASER_WIDTH);
             assert!((transform.translation.y - expected_height).abs() < 0.001);
             assert_eq!(transform.translation.z, 1.0);
-            assert_eq!(transform.scale.y, 600.0 * SEGMENT_LASER_THICKNESS_FRACTION);
+            assert_eq!(transform.scale.y, SEGMENT_LASER_WIDTH);
             let tip = transform.transform_point(Vec3::X * 0.5);
             let edge = laser.direction.sign() * 600.0;
             let expected_tip = -550.0 + (edge + 550.0) * laser.progress();
@@ -1116,11 +1240,13 @@ mod tests {
         #[derive(Debug)]
         struct Sample {
             size: UVec2,
+            scale: f32,
             edge_glow: f32,
             toolbar: Srgba,
             center: Srgba,
             corner: Srgba,
             primary: Srgba,
+            last_pitch: Srgba,
             artwork_magenta_minimum: f32,
             laser_pixels: [Srgba; 2],
             laser_glow: f32,
@@ -1134,27 +1260,64 @@ mod tests {
             phase: usize,
             frames: u32,
             pending: bool,
-            resized: bool,
+            last_resize_phase: usize,
             lasers_spawned: bool,
             started: Instant,
             changed: Instant,
         }
 
-        fn laser_probe(size: UVec2, direction: LaserDirection) -> UVec2 {
-            let (pitch, edge, height_fraction) = match direction {
-                LaserDirection::Left => (6, 0.0, 0.25),
-                LaserDirection::Right => (5, size.x as f32, 0.75),
+        fn laser_probe(size: UVec2, scale: f32, direction: LaserDirection) -> UVec2 {
+            let portrait = size.y > size.x;
+            let (span, across) = if portrait {
+                (size.y as f32, size.x as f32)
+            } else {
+                (size.x as f32, size.y as f32)
             };
-            let origin = (pitch as f32 + 0.5) / PITCH_CLASSES as f32 * size.x as f32;
-            let x = origin + (edge - origin) * 0.8
-                - direction.sign() * size.x as f32 / PITCH_CLASSES as f32
-                    * SEGMENT_LASER_LENGTH_FRACTION
-                    * 0.25;
-            let y = size.y as f32 * 0.5
-                - (height_fraction - 0.5)
-                    * size.y as f32
-                    * (1.0 - SEGMENT_LASER_THICKNESS_FRACTION);
-            UVec2::new(x.round() as u32, y.round() as u32)
+            let (pitch, cross_fraction) = match direction {
+                LaserDirection::Decreasing => (6, 0.25),
+                LaserDirection::Increasing => (5, 0.75),
+            };
+            let origin = ((pitch as f32 + 0.5) / PITCH_CLASSES as f32 - 0.5) * span;
+            let edge = direction.sign() * span * 0.5;
+            let along = origin + (edge - origin) * 0.8
+                - direction.sign() * SEGMENT_LASER_LENGTH * scale * 0.25;
+            let cross = (cross_fraction - 0.5) * (across - SEGMENT_LASER_WIDTH * scale).max(0.0);
+            let world = if portrait {
+                Vec2::new(cross, along)
+            } else {
+                Vec2::new(along, cross)
+            };
+            UVec2::new(
+                (size.x as f32 * 0.5 + world.x).round() as u32,
+                (size.y as f32 * 0.5 - world.y).round() as u32,
+            )
+        }
+
+        fn laser_extent(image: &Image, size: UVec2, scale: f32) -> UVec2 {
+            let probe = laser_probe(size, scale, LaserDirection::Increasing);
+            let bright = |x, y| {
+                let rgb = image.get_color_at(x, y).unwrap().to_srgba();
+                // Reject the neutral toolbar if the laser points upward.
+                rgb.green > 0.05 && rgb.green > rgb.red * 1.5
+            };
+            let (length, thickness) = if size.y > size.x {
+                let length = (0..size.y / 4).filter(|&y| bright(probe.x, y)).count();
+                let margin = (SEGMENT_LASER_WIDTH * scale * 2.0).ceil() as u32;
+                let thickness = (probe.x.saturating_sub(margin)..(probe.x + margin).min(size.x))
+                    .filter(|&x| bright(x, probe.y))
+                    .count();
+                (length, thickness)
+            } else {
+                let length = (size.x * 3 / 4..size.x)
+                    .filter(|&x| bright(x, probe.y))
+                    .count();
+                let margin = (SEGMENT_LASER_WIDTH * scale * 2.0).ceil() as u32;
+                let thickness = (probe.y.saturating_sub(margin)..(probe.y + margin).min(size.y))
+                    .filter(|&y| bright(probe.x, y))
+                    .count();
+                (length, thickness)
+            };
+            UVec2::new(length as u32, thickness as u32)
         }
 
         fn capture(
@@ -1163,10 +1326,30 @@ mod tests {
             windows: Query<&Window, With<PrimaryWindow>>,
         ) {
             let size = event.image.size();
+            let scale = windows.single().unwrap().scale_factor();
             // Probe just OUTSIDE the first region, far from any artwork.
             // Bloom must spread its color into this otherwise black pixel.
-            let x = (size.x as f32 / 12.0).ceil() as u32 + 4;
-            let edge = event.image.get_color_at(x, size.y / 8).unwrap().to_srgba();
+            let (edge_probe, primary_probe, last_probe) = if size.y > size.x {
+                (
+                    UVec2::new(
+                        size.x / 8,
+                        size.y - (size.y as f32 / 12.0).ceil() as u32 - 4,
+                    ),
+                    UVec2::new(size.x / 8, size.y - size.y / 24),
+                    UVec2::new(size.x / 8, size.y / 24),
+                )
+            } else {
+                (
+                    UVec2::new((size.x as f32 / 12.0).ceil() as u32 + 4, size.y / 8),
+                    UVec2::new(size.x / 24, size.y / 8),
+                    UVec2::new(size.x - size.x / 24, size.y / 8),
+                )
+            };
+            let edge = event
+                .image
+                .get_color_at(edge_probe.x, edge_probe.y)
+                .unwrap()
+                .to_srgba();
             let edge_glow = edge.red.max(edge.green).max(edge.blue);
             let toolbar = event.image.get_color_at(3, 3).unwrap().to_srgba();
             // Sample an area around the center so a fully covering star must
@@ -1181,44 +1364,37 @@ mod tests {
             }
             smoke.samples.lock().unwrap().push(Sample {
                 size,
+                scale,
                 edge_glow,
                 toolbar,
                 artwork_magenta_minimum,
-                laser_pixels: [LaserDirection::Left, LaserDirection::Right].map(|direction| {
-                    let probe = laser_probe(size, direction);
-                    event
+                laser_pixels: [LaserDirection::Decreasing, LaserDirection::Increasing].map(
+                    |direction| {
+                        let probe = laser_probe(size, scale, direction);
+                        event
+                            .image
+                            .get_color_at(probe.x, probe.y)
+                            .unwrap()
+                            .to_srgba()
+                    },
+                ),
+                laser_glow: {
+                    let mut probe = laser_probe(size, scale, LaserDirection::Decreasing);
+                    let offset = ((SEGMENT_LASER_WIDTH * 0.5 + 4.0) * scale).ceil() as u32;
+                    if size.y > size.x {
+                        probe.x += offset;
+                    } else {
+                        probe.y += offset;
+                    }
+                    let rgb = event
                         .image
                         .get_color_at(probe.x, probe.y)
                         .unwrap()
-                        .to_srgba()
-                }),
-                laser_glow: {
-                    let scale = windows.single().unwrap().scale_factor();
-                    let probe = laser_probe(size, LaserDirection::Left);
-                    let x = probe.x;
-                    let y = probe.y
-                        + (size.y as f32 * SEGMENT_LASER_THICKNESS_FRACTION * 0.5 + 4.0 * scale)
-                            .ceil() as u32;
-                    let rgb = event.image.get_color_at(x, y).unwrap().to_srgba();
+                        .to_srgba();
                     rgb.red.max(rgb.green).max(rgb.blue)
                 },
                 laser_extent: if smoke.phase >= 9 {
-                    // Count the rendered rightward bolt on black, away from
-                    // artwork/UI, so a fixed-pixel implementation fails resize.
-                    let probe = laser_probe(size, LaserDirection::Right);
-                    let bright = |x, y| {
-                        let rgb = event.image.get_color_at(x, y).unwrap().to_srgba();
-                        rgb.red.max(rgb.green).max(rgb.blue) > 0.05
-                    };
-                    let width = (size.x * 3 / 4..size.x)
-                        .filter(|&x| bright(x, probe.y))
-                        .count() as u32;
-                    let margin =
-                        (size.y as f32 * SEGMENT_LASER_THICKNESS_FRACTION * 2.0).ceil() as u32;
-                    let height = (probe.y.saturating_sub(margin)..(probe.y + margin).min(size.y))
-                        .filter(|&y| bright(probe.x, y))
-                        .count() as u32;
-                    UVec2::new(width, height)
+                    laser_extent(&event.image, size, scale)
                 } else {
                     UVec2::ZERO
                 },
@@ -1234,7 +1410,12 @@ mod tests {
                     .to_srgba(),
                 primary: event
                     .image
-                    .get_color_at(size.x / 24, size.y / 8)
+                    .get_color_at(primary_probe.x, primary_probe.y)
+                    .unwrap()
+                    .to_srgba(),
+                last_pitch: event
+                    .image
+                    .get_color_at(last_probe.x, last_probe.y)
                     .unwrap()
                     .to_srgba(),
             });
@@ -1257,33 +1438,46 @@ mod tests {
                 smoke.started.elapsed() < Duration::from_secs(60),
                 "GPU capture timed out"
             );
-            if smoke.phase == 12 {
+            if smoke.phase == 16 {
                 exit.write(AppExit::Success);
                 return;
             }
-            settings.bloom_amount =
-                [0.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.5][smoke.phase];
+            settings.bloom_amount = [
+                0.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0,
+            ][smoke.phase];
             if (4..9).contains(&smoke.phase) {
                 theme.preview_wipe(
                     ScenePalette::Neon,
                     [0.08, 0.25, 0.55, 0.775, 1.0][smoke.phase - 4],
                 );
             }
-            if smoke.phase == 3 && !smoke.resized {
+            let resize = match smoke.phase {
+                3 => Some(Vec2::new(720.0, 480.0)),
+                10 | 15 => Some(Vec2::new(960.0, 600.0)),
+                12 => Some(Vec2::new(480.0, 720.0)),
+                13 => Some(Vec2::new(600.0, 960.0)),
+                _ => None,
+            };
+            if let Some(size) = resize
+                && smoke.last_resize_phase != smoke.phase
+            {
                 let mut window = windows.single_mut().unwrap();
-                window.resize_constraints = constraints(720.0, 480.0);
-                window.resolution.set(720.0, 480.0);
-                smoke.resized = true;
+                window.resize_constraints = constraints(size.x, size.y);
+                window.resolution.set(size.x, size.y);
+                smoke.last_resize_phase = smoke.phase;
             }
             if smoke.phase == 9 && !smoke.lasers_spawned {
                 let (mesh, mut materials) = laser_assets;
-                for (direction, key) in [(LaserDirection::Left, 66), (LaserDirection::Right, 41)] {
+                for (direction, key) in [
+                    (LaserDirection::Decreasing, 66),
+                    (LaserDirection::Increasing, 41),
+                ] {
                     let laser = PitchLaser {
                         pitch: usize::from(key % PITCH_CLASSES as u8),
                         direction,
-                        height_fraction: match direction {
-                            LaserDirection::Left => 0.25,
-                            LaserDirection::Right => 0.75,
+                        cross_fraction: match direction {
+                            LaserDirection::Decreasing => 0.25,
+                            LaserDirection::Increasing => 0.75,
                         },
                         song: Entity::PLACEHOLDER,
                         onset: 0.0,
@@ -1301,12 +1495,6 @@ mod tests {
                     ));
                 }
                 smoke.lasers_spawned = true;
-            }
-            if smoke.phase == 10 && smoke.resized {
-                let mut window = windows.single_mut().unwrap();
-                window.resize_constraints = constraints(960.0, 600.0);
-                window.resolution.set(960.0, 600.0);
-                smoke.resized = false;
             }
             smoke.frames += 1;
             let delay = match smoke.phase {
@@ -1370,7 +1558,7 @@ mod tests {
                     phase: 0,
                     frames: 0,
                     pending: false,
-                    resized: false,
+                    last_resize_phase: 0,
                     lasers_spawned: false,
                     started: now,
                     changed: now,
@@ -1411,8 +1599,9 @@ mod tests {
                 .bloom_amount = 0.0;
             assert!(app.run().is_success());
             let samples = samples.lock().unwrap();
-            assert_eq!(samples.len(), 12);
-            for sample in &samples[9..11] {
+            assert_eq!(samples.len(), 16);
+            for index in [9, 10, 12, 13, 15] {
+                let sample = &samples[index];
                 assert_eq!(
                     sample.edge_glow, 0.0,
                     "unexpected glow far from the lasers: {sample:?}"
@@ -1435,17 +1624,42 @@ mod tests {
                     );
                 }
             }
-            assert_ne!(samples[9].size, samples[10].size);
-            let resize_scale = samples[10].size.as_vec2() / samples[9].size.as_vec2();
-            let expected_extent = samples[9].laser_extent.as_vec2() * resize_scale;
-            let actual_extent = samples[10].laser_extent.as_vec2();
+            for (before, after) in [(9, 10), (10, 12), (12, 13), (10, 15)] {
+                let dpi_scale = samples[after].scale / samples[before].scale;
+                let expected = samples[before].laser_extent.as_vec2() * dpi_scale;
+                let actual = samples[after].laser_extent.as_vec2();
+                assert!(
+                    (actual - expected).abs().max_element() <= 2.0,
+                    "laser dimensions must stay fixed through resizing and orientation changes: {:?} -> {:?}, expected {expected:?}",
+                    samples[before],
+                    samples[after]
+                );
+            }
+            for index in [12, 13] {
+                let sample = &samples[index];
+                assert!(
+                    sample.size.y > sample.size.x,
+                    "expected portrait: {sample:?}"
+                );
+                let expected =
+                    segment_color(SEGMENT_LIGHTNESS_BASELINE, ScenePalette::Aurora).to_srgba();
+                assert!(
+                    (sample.primary.red - expected.red).abs() < 0.005
+                        && (sample.primary.green - expected.green).abs() < 0.005
+                        && (sample.primary.blue - expected.blue).abs() < 0.005,
+                    "C must flash at the bottom in portrait: {sample:?}"
+                );
+                assert_eq!(
+                    sample.last_pitch,
+                    Color::BLACK.to_srgba(),
+                    "B must remain black at the top: {sample:?}"
+                );
+            }
+            assert!(samples[15].size.x > samples[15].size.y);
             assert!(
-                (actual_extent - expected_extent).abs().max_element() <= 2.0,
-                "laser dimensions must scale with the note strips: {:?} -> {:?}, expected {expected_extent:?}",
-                samples[9],
-                samples[10]
+                samples[11].laser_glow > 0.0 && samples[14].laser_glow > 0.0,
+                "lasers must feed bloom in both orientations"
             );
-            assert!(samples[11].laser_glow > 0.0, "lasers must feed scene bloom");
             assert_eq!(samples[0].edge_glow, 0.0);
             assert!(
                 samples[1].edge_glow > samples[0].edge_glow,

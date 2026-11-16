@@ -2,12 +2,16 @@ use std::path::{Path, PathBuf};
 
 use bevy::{
     asset::LoadState,
+    ecs::system::SystemParam,
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use bevy_egui::input::EguiWantsInput;
-use bevy_seedling::prelude::{
-    Audio, AudioSample, AudioTime, DurationSeconds, PlaybackSettings, SamplePlayer,
+use bevy_seedling::{
+    firewheel::nodes::sampler::{PlaybackState, SamplerState},
+    node::AudioState,
+    pool::Sampler,
+    prelude::{Audio, AudioSample, AudioTime, DurationSeconds, PlaybackSettings, SamplePlayer},
 };
 
 use crate::{
@@ -67,6 +71,30 @@ struct CurrentSong {
 
 #[derive(Component)]
 struct Song;
+
+/// Read a playhead only after the audio thread acknowledges this song's playback.
+#[derive(SystemParam)]
+pub struct SongAudio<'w, 's> {
+    players: Query<'w, 's, (&'static Sampler, &'static PlaybackSettings)>,
+    samplers: Query<'w, 's, &'static AudioState<SamplerState>>,
+}
+
+impl SongAudio<'_, '_> {
+    pub fn position_seconds(&self, song: Entity) -> Option<f64> {
+        let (sampler, settings) = self.players.get(song).ok()?;
+        if !*settings.play {
+            return None;
+        }
+        let state = &self.samplers.get(sampler.sampler()).ok()?.0;
+        let (status, playback_id) = state.playback_state_and_id();
+        // A pooled sampler can still report the previous song until its next audio block.
+        // Consuming that playhead would skip this song's MIDI and freeze the dancer.
+        if status != PlaybackState::Playing || playback_id != settings.play.id() {
+            return None;
+        }
+        sampler.try_playhead_seconds().map(|position| position.0)
+    }
+}
 
 impl MusicPlayer {
     pub fn song_entity(&self) -> Option<Entity> {
@@ -853,6 +881,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a working native audio device"]
+    fn native_audio_replay_starts_midi_from_zero_with_a_reused_sampler() {
+        let fixture = Fixture::new();
+        let path = fixture.wav("native replay.wav", &vec![0; 48_000 * 5]);
+        fs::write(path.with_extension("mid"), b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0").unwrap();
+        let mut app = fixture.app();
+        app.insert_resource(bevy_seedling::prelude::DefaultPoolSize(1..=1))
+            .add_plugins((
+                bevy::transform::TransformPlugin,
+                bevy_seedling::SeedlingPlugins,
+                crate::midi_playback::MidiPlaybackPlugin,
+            ));
+        app.finish();
+        app.cleanup();
+
+        let wait_for_position = |app: &mut App, minimum: f64| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                app.update();
+                let entity = current_entity(app);
+                if let Some(position) = app
+                    .world()
+                    .get::<MidiPlayback>(entity)
+                    .unwrap()
+                    .position_seconds()
+                    && position >= minimum
+                {
+                    break position;
+                }
+                assert!(Instant::now() < deadline, "audio did not start");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        select(&mut app, Some(path.clone()));
+        wait_for_position(&mut app, 0.75);
+        let first = current_entity(&app);
+        let sampler = app.world().get::<Sampler>(first).unwrap().sampler();
+        select(&mut app, Some(path));
+        let replay = current_entity(&app);
+        assert_ne!(first, replay);
+        assert_eq!(
+            app.world().get::<Sampler>(replay).unwrap().sampler(),
+            sampler
+        );
+        let position = wait_for_position(&mut app, 0.02);
+        assert!(
+            position < 0.3,
+            "replay inherited a stale playhead: {position}"
+        );
+        let mut notes = app
+            .world_mut()
+            .query::<&crate::midi_playback::MidiNoteEntity>();
+        assert_eq!(notes.iter(app.world()).count(), 1);
+    }
+
+    #[test]
     fn audio_only_songs_use_fallback_bpm_without_analysis() {
         let fixture = Fixture::new();
         let mut app = fixture.app();
@@ -966,6 +1051,132 @@ mod tests {
         assert!(app.world().get_entity(first).is_err());
         assert!(app.world().get::<SamplePlayer>(second).is_some());
         assert!(app.world().resource::<MusicPlayer>().error.is_none());
+    }
+
+    #[test]
+    fn replay_ignores_the_pooled_samplers_previous_playhead_until_acknowledged() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy_seedling::{
+            firewheel::{
+                StreamInfo,
+                node::{AudioNode, AudioNodeInfoInner, ConstructProcessorContext, NodeID},
+                nodes::sampler::{PlayFrom, SamplerConfig, SamplerNode},
+            },
+            pool::SamplerOf,
+        };
+
+        // Construct the real processor's shared state without a native audio device.
+        // Reusing that state reproduces the period before the next audio block arrives.
+        let report = |state: Option<SamplerState>, settings: &PlaybackSettings, seconds| {
+            let node = SamplerNode {
+                play: settings.play,
+                play_from: PlayFrom::Seconds(seconds),
+                ..default()
+            };
+            let config = SamplerConfig::default();
+            let mut info: AudioNodeInfoInner = node.info(&config).unwrap().into();
+            if let Some(state) = state {
+                info.custom_state = Some(Box::new(state));
+            }
+            let stream = StreamInfo {
+                sample_rate: NonZeroU32::new(48_000).unwrap(),
+                ..default()
+            };
+            let processor = node
+                .construct_processor(
+                    &config,
+                    ConstructProcessorContext::new(
+                        NodeID::DANGLING,
+                        &stream,
+                        &mut info.custom_state,
+                    ),
+                )
+                .unwrap();
+            drop(processor);
+            info.custom_state
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<SamplerState>()
+                .unwrap()
+                .clone()
+        };
+        let position = |app: &mut App| {
+            app.world_mut()
+                .run_system_once(|player: Res<MusicPlayer>, audio: SongAudio| {
+                    audio.position_seconds(player.song_entity().unwrap())
+                })
+                .unwrap()
+        };
+
+        for with_midi in [false, true] {
+            let fixture = Fixture::new();
+            let mut app = fixture.app();
+            app.insert_resource(SampleRate::new(NonZeroU32::new(48_000).unwrap()))
+                .init_resource::<Time<Audio>>()
+                .add_plugins(crate::midi_playback::MidiPlaybackPlugin);
+            let path = fixture.song("replay.wav");
+            select(&mut app, Some(path.clone()));
+            let first = current_entity(&app);
+            let old_settings = app.world().get::<PlaybackSettings>(first).unwrap().clone();
+            let state = report(None, &old_settings, 30.0);
+            let sampler = app
+                .world_mut()
+                .spawn((AudioState(state.clone()), SamplerOf(first)))
+                .id();
+            assert_eq!(position(&mut app), Some(30.0));
+
+            if with_midi {
+                fs::write(path.with_extension("mid"), b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0").unwrap();
+            }
+            select(&mut app, Some(path));
+            let replay = current_entity(&app);
+            assert_ne!(first, replay);
+            app.world_mut()
+                .entity_mut(sampler)
+                .insert(SamplerOf(replay));
+            app.update();
+            assert_eq!(position(&mut app), None);
+            if with_midi {
+                let mut playback = app.world_mut().get_mut::<MidiPlayback>(replay).unwrap();
+                assert_eq!(playback.position_seconds(), Some(-0.5));
+                playback.schedule_start(0.0); // Finish the replay's own lead-in.
+            }
+            app.update();
+            assert_eq!(position(&mut app), None); // Still the old playback ID.
+            assert!(
+                app.world()
+                    .resource::<Messages<crate::midi_playback::MidiNoteEvent>>()
+                    .is_empty()
+            );
+            if with_midi {
+                assert!(
+                    app.world()
+                        .get::<MidiPlayback>(replay)
+                        .unwrap()
+                        .position_seconds()
+                        .unwrap()
+                        < 0.0
+                );
+            }
+
+            let new_settings = app.world().get::<PlaybackSettings>(replay).unwrap().clone();
+            report(Some(state), &new_settings, 0.02);
+            app.update();
+            assert_eq!(position(&mut app), Some(0.02));
+            if with_midi {
+                assert_eq!(
+                    app.world()
+                        .get::<MidiPlayback>(replay)
+                        .unwrap()
+                        .position_seconds(),
+                    Some(0.02)
+                );
+                let mut notes = app
+                    .world_mut()
+                    .query::<&crate::midi_playback::MidiNoteEntity>();
+                assert_eq!(notes.iter(app.world()).count(), 1);
+            }
+        }
     }
 
     #[test]

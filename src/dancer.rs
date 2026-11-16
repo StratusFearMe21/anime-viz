@@ -4,14 +4,13 @@ use bevy::{
     camera::visibility::RenderLayers, gizmos::config::GizmoConfigGroup, prelude::*,
     window::PrimaryWindow,
 };
-use bevy_seedling::pool::Sampler;
 use palette::{FromColor, Okhsl, Srgb};
 use serde::Deserialize;
 
 use crate::{
     midi::NoteKind,
     midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
-    player::MusicPlayer,
+    player::{MusicPlayer, SongAudio},
     scene_theme::{ScenePalette, SceneThemeSystems},
     settings::VisualSettings,
     visualizer::is_bass,
@@ -272,28 +271,20 @@ fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<Gizm
 
 fn advance_dancer(
     player: Res<MusicPlayer>,
-    clocks: Query<(Option<&MidiPlayback>, Option<&Sampler>)>,
+    clocks: Query<&MidiPlayback>,
+    audio: SongAudio,
     mut dancers: Query<&mut OutlineDancer>,
     time: Res<Time<Real>>,
 ) {
     let song = player.song_entity();
+    let sampler_position = song.and_then(|entity| audio.position_seconds(entity));
     let position = song
         .and_then(|entity| clocks.get(entity).ok())
-        .and_then(|(midi, sampler)| {
-            // MIDI-backed playback includes a pre-roll; otherwise read audio directly.
-            midi.and_then(MidiPlayback::position_seconds).or_else(|| {
-                sampler
-                    .filter(|sampler| sampler.is_playing())
-                    .and_then(|sampler| sampler.try_playhead_seconds())
-                    .map(|time| time.0)
-            })
-        });
+        .and_then(MidiPlayback::position_seconds)
+        // MIDI-backed playback includes a pre-roll; otherwise read audio directly.
+        .or(sampler_position);
     let bpm = player.tempo().map_or(120.0, |(bpm, _)| bpm);
-    let playing = !player.is_paused()
-        && song
-            .and_then(|entity| clocks.get(entity).ok())
-            .and_then(|(_, sampler)| sampler)
-            .is_some_and(Sampler::is_playing);
+    let playing = !player.is_paused() && sampler_position.is_some();
     for mut dancer in &mut dancers {
         dancer.advance(song, position, bpm, time.delta_secs_f64(), playing);
     }

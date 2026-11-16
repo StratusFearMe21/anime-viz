@@ -247,7 +247,11 @@ These clocks have different jobs; preserve that distinction:
    seconds using a detected or manually entered BPM.
 3. Seedling's actual sampler playhead drives event dispatch and animation. Use
    `Sampler::try_playhead_seconds()` while playing, not wall-clock time since a
-   user clicked Play. The audio clock also schedules visual preroll.
+   user clicked Play. Verify the sampler state's playback ID matches the song's
+   `PlaybackSettings::play.id()` before consuming a playhead: pooled samplers can
+   briefly report the previous song until the audio thread acknowledges replacement.
+   Apply this check to MIDI dispatch and the dancer, including audio-only songs.
+   The audio clock also schedules visual preroll.
 
 `tools/estimate_bpm.py` uses Essentia `TempoCNN` with the official
 `deeptemp-k16-3.pb`, majority aggregation, and `lastPatchMode="repeat"` to retain
@@ -326,7 +330,10 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 - The normal background is black. There is no persistent idle center circle;
   circles appear only for melodic bass note bursts.
 - `PitchBackgroundPlugin` owns 12 persistent solid sprites on render layer 2,
-  with equal-width vertical regions from C to B (chromatic order, key modulo 12).
+  with equal-width vertical regions from C to B in landscape/square windows.
+  When height > width, use equal-height horizontal regions, C at the bottom and
+  B at the top. `PitchLayout` is shared by background strips and lasers, with
+  pitch order/travel along the longer viewport axis. Use strict > for portrait.
   Do not draw divider lines or pitch labels. On a dominant melodic track's
   NoteOn, flash that region in the current palette's first color.
   Octave sets the starting/peak OKHSL lightness,
@@ -352,22 +359,27 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   the first HDR scene pass, behind the dancer/notes and included in scene bloom.
   Each qualifying NoteOn also creates an independent `PitchLaser` entity and
   material, even for simultaneous/unison notes. Pitch classes 0–5 (C through F)
-  shoot right; 6–11 (F♯ through B) shoot left, regardless of octave. Sample a
-  random relative Y position within the pitch strip once per laser.
-  Keep the chosen height throughout travel, allowing half the bolt thickness at
-  each vertical edge. Its head starts at the strip's horizontal center and moves
-  linearly to the chosen screen edge by its matching MIDI note-off, scaled by
+  shoot right in landscape and up in portrait; 6–11 (F♯ through B) shoot left
+  in landscape and down in portrait, regardless of octave. Store the direction
+  relative to pitch order, remapping active lasers as orientation changes.
+  Sample a random position across the strip once per laser: Y in landscape,
+  X in portrait. Keep that relative position throughout travel, allowing half the
+  bolt thickness at each cross edge. Its head starts at the strip's center along
+  pitch order and moves linearly to the chosen screen edge by its matching MIDI note-off, scaled by
   `SEGMENT_LASER_DURATION_SCALE` (default 1.0), independently of visual BPM.
-  Grow a trailing bolt up to `SEGMENT_LASER_LENGTH_FRACTION` (0.72) of the
-  strip's width with `SEGMENT_LASER_THICKNESS_FRACTION` (0.01) of its height as
-  thickness. Resize both dimensions with the strips, including existing lasers;
-  preserve their sampled height, direction and note-duration phase. The embedded
-  `src/background_laser.wgsl`
-  shader antialiases elliptical caps and fades the tail; rotate leftward bolts by
-  PI. Elliptical caps retain full thickness in tall, narrow viewports.
+  Grow a trailing bolt up to `SEGMENT_LASER_LENGTH` (72 logical pixels) with
+  `SEGMENT_LASER_WIDTH` (6 logical pixels) thickness. Keep these dimensions fixed
+  across resizing and orientation changes, including existing lasers. Reposition
+  and rotate with the layout, preserving relative spawn position, direction and
+  note-duration phase. The embedded `src/background_laser.wgsl` shader
+  antialiases elliptical caps and fades the tail; rotate each bolt to its current
+  world heading (right/left or up/down). Elliptical caps retain full thickness in
+  tall, narrow viewports.
   Draw on layer 2 above the strips, behind the dancer and included in scene bloom.
   `SEGMENT_LASER_LIGHTNESS_BOOST` adds OKHSL lightness (default 0.2, clamped to 1)
-  to that note's octave peak while retaining palette hue/saturation. Skip lasers
+  to that note's octave peak while retaining palette hue/saturation. Require an
+  original MIDI note duration strictly longer than `SEGMENT_LASER_MIN_NOTE_SECONDS`
+  (default 0.05 seconds), independently of the travel-duration scale. Skip lasers
   for missing, nonfinite or nonpositive durations. Later notes must not reset,
   replace, redirect or recolor older lasers to their octave. Follow sampler
   position, pause, finish after completion, reset on replacement and recompute
@@ -376,7 +388,14 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   Electric, Sunset, Arcade, Tropical, Jewel, Candy, Cosmic, and Flame & ice.
   Each newly loaded song entity shuffles all ten once, starts at the shuffled
   list's first palette, and cycles through every palette before repeating that
-  order. Replaying a file reshuffles; pause/resume, canceled/failed loads, and
+  order. Constrain every cyclic adjacency, including last-to-first, using
+  `MIN_PALETTE_DISTANCE` (0.22) in `src/scene_theme.rs`. Use weighted RMS Oklab
+  distance across matching color roles: 50% primary, 25% low note, 25% high note.
+  Randomize indices once, then backtrack to find a valid cycle while retaining
+  the random starting palette. If future edits make the target infeasible,
+  lower it through the actual pair distances to the largest feasible threshold;
+  never drop palettes or retry random shuffles indefinitely. Replaying a file
+  reshuffles; pause/resume, canceled/failed loads, and
   natural completion do not. Audio-only songs shuffle too. Idle before the first
   song uses Neon. README lists the exact sRGB hex values. The original two-color
   palettes are removed. Background regions use the first color's hue and
@@ -441,7 +460,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 - Fade uses smoothstep between the configured nearest-edge fractions, accounting
   for maximum half-stroke plus a small margin. Extend the fade end until the
   centerline radius reaches both the nearest edge and `BASS_MIN_DESPAWN_RADIUS`
-  (400 logical pixels in `src/visualizer.rs`). Despawn only once opacity is zero;
+  (in logical pixels, defined in `src/visualizer.rs`). Despawn only once opacity is zero;
   retaining an invisible entity does not satisfy the minimum visibility radius.
   Small windows must still allow expansion to reach this radius. Settings default
   to 75%–95%, with the minimum radius and edge contact taking priority.
@@ -682,8 +701,9 @@ The ignored Linux native test
 opens a verification window, measures actual background glow at 0%/50%/100%,
 checks toolbar pixels, resizing, growing/full-cover star and the change from
 Neon to Aurora, plus independent lasers in opposite directions at distinct
-heights with distinct octave lightness, measured proportional laser resizing and
-bloom, then closes. Run it with the required
+positions with distinct octave lightness, measured fixed laser dimensions through resizing,
+portrait C-bottom/B-top strips and up/down lasers, then returns to landscape.
+It checks bloom in both orientations and closes. Run it with the required
 nightly flags/features and `-- --ignored --exact --nocapture`; it requires a
 display and GPU. Screenshots go to a temporary `oscili-bloom-smoke-*` directory
 unless `OSCILI_RENDER_SMOKE_DIR` is set.
@@ -707,6 +727,9 @@ for performance comparisons of the unmodified song. Run with the required nightl
 The ignored `player::tests::native_audio_and_midi_pause_and_resume_from_the_same_playhead`
 test uses a generated silent WAV/MIDI pair and a real Seedling audio device to
 verify paused loading, pausing during lead-in, and sampler/MIDI resume positions.
+The ignored `player::tests::native_audio_replay_starts_midi_from_zero_with_a_reused_sampler`
+test forces a single-sampler pool and verifies replay starts at zero without
+consuming the previous song's playhead or skipping its opening MIDI note.
 Run it with the required nightly flags/features and `-- --ignored --exact
 --nocapture`; it requires a working native audio device.
 
