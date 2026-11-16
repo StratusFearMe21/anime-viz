@@ -29,13 +29,15 @@ user-facing documentation. Keep both documents aligned when changing behavior.
 - Development code uses optimization level 1; dependencies use level 3. Initial
   Bevy builds are slow and disk-heavy. Do not routinely clean `target`; the prior
   request to clean it was part of initial environment setup.
-- The native app uses `WinitSettings::continuous()` and `AutoNoVsync`, including
+- The native app defaults to `WinitSettings::continuous()` and `AutoNoVsync`, including
   when unfocused. Preserve the platform presentation fallback. All visuals are
   2D, so `PbrPlugin` is disabled at runtime to skip unused 3D rendering systems;
-  retain the explicitly required Cargo features. The startup adapter log is the
+  retain the explicitly required Cargo features. Rendering settings can change
+  presentation and focused/unfocused redraw policies for the session.
+  The startup adapter log is the
   source of truth for GPU selection. On hybrid Linux machines, an inherited
   `MESA_VK_DEVICE_SELECT` can force integrated graphics.
-- `configure_frame_schedules` selects Bevy's `SingleThreadedExecutor` for
+- `configure_frame_schedules` defaults to Bevy's `SingleThreadedExecutor` for
   `PreUpdate`, `Update`, `PostUpdate`, and `Render` preparation. The short systems
   in this scene benefit from avoiding worker dispatch overhead. This does not
   disable the separate pipelined render thread, audio thread, async task pools,
@@ -43,6 +45,8 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   Retain system ordering and deferred-command visibility. Rebenchmark this
   choice if the scene grows substantially; the playback benchmark can restore
   the former executors with `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1`.
+  Settings can switch parallel scheduling too: change main schedules in `First`
+  and the render schedule during extraction, while those schedules are idle.
 
 Run from the workspace root:
 
@@ -214,7 +218,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 - Space toggles pause/resume for the current song in `MusicPlayerSystems`, even
   in fullscreen; ignore it while egui wants keyboard input. A held key toggles
   only once. Keep the song entity and held MIDI notes while paused. The status
-  displays `Paused`. The session-only `VisualSettings::start_songs_paused` toggle
+  displays `Paused`. The session-only `VisualSettings.start_songs_paused` toggle
   defaults to false and applies when the next song finishes loading, including
   audio-only songs; editing it does not pause or resume the current song.
 - Companion lookup tries `.mid`, `.midi`, `.MID`, then `.MIDI` in the song's
@@ -240,8 +244,8 @@ These clocks have different jobs; preserve that distinction:
    tempo map. Parallel tracks share timing; sequential tracks concatenate;
    SMPTE is supported. Zero-velocity NoteOn becomes NoteOff.
 2. The first explicit **MIDI BPM** determines visual beat length, triangle lead
-   time, and dancer speed. At runtime, double it once if below 100 BPM; values
-   at or above 100 BPM stay unchanged. `process` embeds the Essentia estimate into
+   time, and dancer speed. At runtime, double it once if at or below 100 BPM;
+   values above 100 BPM stay unchanged. `process` embeds the Essentia estimate into
    the merged companion. The merger converts notes/markers from their original
    seconds to the detected-tempo clock; never merely replace a Tempo event or rescale note
    seconds using a detected or manually entered BPM.
@@ -279,8 +283,9 @@ placement runs supported kernels on the registered CUDA device. The JSON reports
 
 `MidiSequence::bpm` records the unmodified first explicit Tempo meta event; notes
 retain the original tempo map/SMPTE timing in seconds. The player doubles MIDI BPM
-below 100 once when selecting the runtime visual tempo, without changing the MIDI file,
-processing output, or note/marker timestamps. No explicit tempo, absent MIDI, or
+at or below 100 once when selecting the runtime visual tempo (100 becomes 200 BPM),
+without changing the MIDI file, processing output, or note/marker timestamps.
+No explicit tempo, absent MIDI, or
 invalid MIDI uses 120 BPM for visuals; audio-only songs still dance. The toolbar
 permits manual 20–400 BPM without doubling manual entries, and displays the
 effective visual BPM with `MIDI tempo`, `fallback`, or `manual`.
@@ -327,20 +332,23 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 
 ## Geometric visuals and colors
 
-- The normal background is black. There is no persistent idle center circle;
+- The background defaults to black and is editable in Settings. There is no persistent idle center circle;
   circles appear only for melodic bass note bursts.
 - `PitchBackgroundPlugin` owns 12 persistent solid sprites on render layer 2,
   with equal-width vertical regions from C to B in landscape/square windows.
-  When height > width, use equal-height horizontal regions, C at the bottom and
-  B at the top. `PitchLayout` is shared by background strips and lasers, with
+  By default, when height > width, use equal-height horizontal regions, C at the bottom and
+  B at the top. Settings can force either orientation or change the aspect threshold.
+  `PitchLayout` is shared by background strips and lasers, with
   pitch order/travel along the longer viewport axis. Use strict > for portrait.
   Do not draw divider lines or pitch labels. On a dominant melodic track's
   NoteOn, flash that region in the current palette's first color.
   Octave sets the starting/peak OKHSL lightness,
   retaining the palette hue and saturation. Use `palette` for conversion;
-  do not scale the sRGB red channel. `SEGMENT_LIGHTNESS_BASELINE` in
-  `src/background.rs` sets the level at middle C (MIDI 60). Peak lightness is
-  `baseline * (key / 12 + 1) / 6.0`, using integer key division and clamped to
+  do not scale the sRGB red channel. `background.lightness_baseline` in
+  `VisualSettings` sets the level at the configurable reference octave, currently
+  0.4 at middle C (MIDI 60) with reference octave 6.
+  Peak lightness is
+  `baseline * (key / 12 + 1) / reference_octave`, using integer key division and clamped to
   0–1. Notes in one octave
   share the same peak. Simultaneous notes with the same pitch class use the
   highest peak regardless of event order. Dominance comes from the
@@ -366,9 +374,9 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   X in portrait. Keep that relative position throughout travel, allowing half the
   bolt thickness at each cross edge. Its head starts at the strip's center along
   pitch order and moves linearly to the chosen screen edge by its matching MIDI note-off, scaled by
-  `SEGMENT_LASER_DURATION_SCALE` (default 1.0), independently of visual BPM.
-  Grow a trailing bolt up to `SEGMENT_LASER_LENGTH` (72 logical pixels) with
-  `SEGMENT_LASER_WIDTH` (6 logical pixels) thickness. Keep these dimensions fixed
+  `lasers.duration_scale` (default 1.0), independently of visual BPM.
+  Grow a trailing bolt up to `lasers.length` (75 logical pixels) with
+  `lasers.width` (10 logical pixels) thickness. Keep these dimensions fixed
   across resizing and orientation changes, including existing lasers. Reposition
   and rotate with the layout, preserving relative spawn position, direction and
   note-duration phase. The embedded `src/background_laser.wgsl` shader
@@ -376,20 +384,20 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   world heading (right/left or up/down). Elliptical caps retain full thickness in
   tall, narrow viewports.
   Draw on layer 2 above the strips, behind the dancer and included in scene bloom.
-  `SEGMENT_LASER_LIGHTNESS_BOOST` adds OKHSL lightness (default 0.2, clamped to 1)
+  `lasers.lightness_boost` adds OKHSL lightness (default 0.2, clamped to 1)
   to that note's octave peak while retaining palette hue/saturation. Require an
-  original MIDI note duration strictly longer than `SEGMENT_LASER_MIN_NOTE_SECONDS`
-  (default 0.05 seconds), independently of the travel-duration scale. Skip lasers
+  original MIDI note duration strictly longer than `lasers.min_note_seconds`
+  (default 0.1 seconds), independently of the travel-duration scale. Skip lasers
   for missing, nonfinite or nonpositive durations. Later notes must not reset,
   replace, redirect or recolor older lasers to their octave. Follow sampler
   position, pause, finish after completion, reset on replacement and recompute
   the same normalized travel phase against the resized viewport.
-- `ScenePalette` uses only the ten trios in `src/scene_theme.rs`: Neon, Aurora,
+- `ScenePalette` identifies the ten editable trios in `VisualSettings.palettes`: Neon, Aurora,
   Electric, Sunset, Arcade, Tropical, Jewel, Candy, Cosmic, and Flame & ice.
   Each newly loaded song entity shuffles all ten once, starts at the shuffled
   list's first palette, and cycles through every palette before repeating that
   order. Constrain every cyclic adjacency, including last-to-first, using
-  `MIN_PALETTE_DISTANCE` (0.22) in `src/scene_theme.rs`. Use weighted RMS Oklab
+  `palettes.minimum_distance` (default 0.22) in `VisualSettings`. Use weighted RMS Oklab
   distance across matching color roles: 50% primary, 25% low note, 25% high note.
   Randomize indices once, then backtrack to find a valid cycle while retaining
   the random starting palette. If future edits make the target infeasible,
@@ -409,7 +417,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   regardless of label repetition/silence or whether it triggers a wipe. Include
   the leading interval before the first marker and the tail after the last.
   With no markers, use the whole song's range. Empty or single-pitch regions
-  use blend 0.5; clamp out-of-range keys. `MidiPlayback` initializes the cache
+  use the configurable fallback blend (default 0.5); clamp out-of-range keys. `MidiPlayback` initializes the cache
   for sequences constructed directly in memory. Choose the range using the
   note's original onset, including boundaries, never the approach/current frame
   time. Store the resulting `PitchBlend` on every shape so palette changes and
@@ -433,11 +441,11 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   the screen perimeter. They travel for one MIDI-derived visual beat and reach the
   center at the note's onset, then become expanding diamonds. Arrival is
   resolved on render frames. NoteOff does not cancel the expanding diamond.
-- Outward expansion of diamonds, bass circles and drum polygons uses Bevy's
-  built-in `EasingCurve` with `EXPANSION_CURVE: EaseFunction =
-  EaseFunction::CircularOut` in `src/visualizer.rs`. Normalize age by each shape's
-  nominal duration (`DIAMOND_EXPANSION_BEATS` and `BASS_EXPANSION_BEATS`),
-  both configured in visual beats. Clamp sampling
+- Outward expansion of diamonds, bass circles and drum polygons uses the chosen
+  Bevy easing function (`shapes.expansion_curve`, default `CircularOut`).
+  Normalize age by each shape's
+  nominal duration (`shapes.diamond_expansion_beats` = 3.4 and
+  `shapes.bass_expansion_beats` = 6.3 visual beats). Clamp sampling
   to the unit interval, and interpolate between the original start radius and
   the viewport edge limit. Diamonds must despawn at the duration deadline;
   the clamped curve no longer overshoots the radius limit. Triangle approach
@@ -451,16 +459,17 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   Every bass/drum On adds a velocity-weighted width impulse to **all** expanding
   bass shapes, including shapes spawned by the same frame's chord. Never restart
   their expansion, recolor them, or rerandomize their rotation on later hits.
-- Width impulses are retained for `STROKE_REACTION_BEATS` visual beats and decay
-  exponentially with `STROKE_DECAY_BEATS`, one quarter of that lifetime.
+- Width impulses are retained for `shapes.stroke_reaction_beats` (2.2 visual beats) and decay
+  exponentially with the independent `shapes.stroke_decay_beats` scale (0.5 visual beats).
   Each impulse captures its own triggering hit's beat length, including
   hits on older rings after a BPM edit. They combine up to the configured
-  maximum. Nominal bass/drum expansion lasts `BASS_EXPANSION_BEATS` beats toward
-  the half-diagonal radius or `BASS_MIN_DESPAWN_RADIUS`, whichever is larger.
+  maximum. Nominal bass/drum expansion lasts `shapes.bass_expansion_beats` beats toward
+  the half-diagonal radius or `shapes.min_despawn_radius` (300 logical pixels),
+  whichever is larger.
 - Fade uses smoothstep between the configured nearest-edge fractions, accounting
   for maximum half-stroke plus a small margin. Extend the fade end until the
-  centerline radius reaches both the nearest edge and `BASS_MIN_DESPAWN_RADIUS`
-  (in logical pixels, defined in `src/visualizer.rs`). Despawn only once opacity is zero;
+  centerline radius reaches both the nearest edge and `shapes.min_despawn_radius`
+  (in logical pixels, configured in `VisualSettings`). Despawn only once opacity is zero;
   retaining an invisible entity does not satisfy the minimum visibility radius.
   Small windows must still allow expansion to reach this radius. Settings default
   to 75%–95%, with the minimum radius and edge contact taking priority.
@@ -482,7 +491,8 @@ and forward/backward optical-flow correspondences including the loop seam.
   face, clothing and hands. The baseline stroke is the current palette's full
   first sRGB color; before any song loads, that is Neon's cyan `#00E5FF`.
 - Scale the dancer to fit 72% of window height and 86% of window width, then
-  clamp its height to `MIN_DANCER_HEIGHT` in `src/dancer.rs` (300 logical pixels).
+  clamp its height to `dancer.min_height` in `VisualSettings` (400 logical pixels
+  by default). These three sizing parameters are editable.
   Preserve proportions; the minimum takes priority over fitting small windows.
 - The dancer stays behind every note shape. Rendering uses the `DancerGizmos`
   group on layer 1.
@@ -494,6 +504,7 @@ and forward/backward optical-flow correspondences including the loop seam.
   video's low source frame rate or interpolate unrelated contour indexes.
 - `OutlineDancer` accumulates musical beats from actual sampler deltas and
   smooths audio buffer steps at render rate (0.08-second correction scale).
+  Frames lasting 0.1 seconds or more catch up directly to the sampler.
   Speed is song BPM / 120, and BPM edits do not jump phase. Freeze during
   preroll/pauses and after completion; reset on a new song. Audio-only songs
   animate too. Space pauses/resumes audio and visuals; the toolbar status reports
@@ -511,8 +522,8 @@ shapes, dancer and star wipe. Draw the toolbar after bloom so it stays crisp.
 | -1 | 0 | Notes: same HDR intermediate, linear compositing, no clear, output `Skip` |
 | 0 | 3 | Star wipe: same HDR intermediate, linear compositing, no clear, bloom the complete scene once, premultiplied-alpha output; primary egui/UI camera |
 
-All three use `Hdr`, `CompositingSpace::Linear`, `Tonemapping::None` and
-**`Msaa::Sample4`**. They share the intermediate color texture by
+All three use `Hdr` and `CompositingSpace::Linear`, with `Tonemapping::None` and
+**`Msaa::Sample4` by default**. They share the intermediate color texture by
 target/format/usage/MSAA. Only the first pass clears the scene; later passes must
 retain the background and previous artwork. Bloom is attached only to the final
 scene camera. Bevy's 2D gizmos always draw above meshes in the same pass; the
@@ -523,8 +534,8 @@ The note and star cameras set `msaa_writeback: MsaaWriteback::Off`: their
 multisampled color attachment is shared and stored across passes, and nothing
 post-processes it before the final camera. This avoids two redundant fullscreen
 resolve/copy passes and preserves the original samples. Reassess writeback if
-post-processing is ever inserted between cameras. Keep all three at Sample4.
-Bass/drum assets change only when color or absolute opacity changes, avoiding
+post-processing is ever inserted between cameras. Default all three to Sample4 and keep their selected sample counts equal.
+Bass/drum assets change only when color, absolute opacity, or unit geometry changes, avoiding
 buffer recreation during opaque expansion and pauses.
 UI settings use an edit copy and `set_if_neq`, so merely drawing egui controls
 does not dirty `VisualSettings` or rerun stroke/bloom updates.
@@ -541,26 +552,62 @@ commit. It must precede all camera and UI rendering and stay outside bloom.
 **Known GPU failure:** mixing `Msaa::Off` and `Sample4` crashes WGPU/Metal
 validation because Bevy's 2D cameras share a depth attachment. This happened when
 the background used a separate LDR pass; headless ECS tests missed the failure.
-Keep sample counts consistent and launch native GPU passes for render changes.
+Keep sample counts consistent: apply supported MSAA settings to all three cameras
+together. Tone mapping is configurable only on the final camera. Launch native GPU
+passes for render changes.
 
 The final output must use `BlendState::PREMULTIPLIED_ALPHA_BLENDING` to preserve
 glow when compositing, including if the global clear is transparent. Keep HDR
 even when bloom amount is zero. Do not clear between the background, dancer and
 notes, and do not bloom the three cameras independently.
 
-Bloom is additive, with `low_frequency_boost = 0` so intensity zero disables it,
-and prefilter threshold `0.0001` to suppress Bevy's black sampling floor while
-including dark strokes. Tone mapping is disabled to preserve the palette.
+Bloom defaults to additive, with `low_frequency_boost = 0` and prefilter
+threshold `0.0001` to suppress Bevy's black sampling floor while including dark
+strokes. Intensity zero suppresses boost too so it always disables glow.
+Tone mapping defaults to disabled to preserve the palette; configurable tone
+mapping applies only on the final scene camera.
 `EguiGlobalSettings::auto_create_primary_context` is disabled and the final camera
 is explicitly primary; the toolbar is drawn after bloom. The final UI amount
 range is **0–100%**, not the excessive 200% used during an early experiment.
 
 ## Live settings
 
-Settings are session-only `VisualSettings`, with a reset button. Changes affect
-active visuals. `DancerSettings::full_outline` is separate from that reset.
+Settings are session-only `VisualSettings`, organized into background, laser,
+shape, dancer, palette, transition and rendering structs, plus the original
+playback/stroke/fade fields. Defaults remain unchanged. The resizable window has
+scrollable categories, numeric bounds, unit labels, RGB pickers and hexadecimal
+palette inputs. `RenderingCapabilities` limits MSAA choices to the intersection
+supported by the HDR color and 2D depth attachment formats.
 
-| Setting | Default | UI bounds |
+Appearance settings apply live. Capture timing when each animation phase starts:
+background attack/lifetime, laser travel, bass/diamond expansion, stroke impulses,
+dancer flashes and active wipes. Timing edits affect future phases, preserving
+onset deadlines and the established manual-BPM behavior. Bass classification
+changes apply to new notes. Rebuild retained bass/drum geometry only when its
+resolution/side-count settings change; preserve rotation, color and alpha.
+
+The toolbar and Settings share `VisualSettings.dancer.full_outline`. Resetting
+Dancer or all settings resets that flag too. Category reset changes only the
+selected category; global reset restores every value, including the ten palette
+color trios. No settings are written to disk. Opening/drawing controls must not
+mark `VisualSettings` changed; use an edit copy and `set_if_neq`.
+
+Palette edits recolor active artwork without changing the current palette ID or
+song order. Apply edited distance rules and normalized role weights on the next
+song. Retain the source palette ID for each wipe so automatic palette switches
+preserve its outgoing color, while deliberate edits to that palette remain live.
+Only empty/single-pitch regions use the configurable fallback pitch blend.
+
+Rendering controls include bloom threshold/boost/compositing, supported MSAA,
+tone mapping, background color, presentation, redraw policy and frame scheduling.
+Keep the shared HDR/linear pipeline, layer/camera wiring, premultiplied final
+output, surface-clear workaround, asset path policy and disabled PBR plugin fixed.
+Bloom amount zero disables glow even with nonzero low-frequency boost. Background
+strips use the chosen idle background color, adding flashes over it. All rendering
+settings apply live without replacing the song. Numerical guards, MIDI conventions,
+twelve pitch classes and ten palette identities remain fixed.
+
+| Original setting | Default | UI bounds |
 | --- | --- | --- |
 | Start songs paused | Off | On/off; affects the next song loaded |
 | Bloom amount | 0.5 / 50% | 0–100% |
@@ -602,22 +649,24 @@ Playback parses section Marker events only from the dedicated named track into
 `MidiSequence::stages`, preserving original tempo-map, sequential and SMPTE
 seconds. Other user markers do not trigger transitions. `SceneThemePlugin`
 uses the first non-silent label as its initial stage. A later different label
-triggers a filled, HDR five-point star above all artwork on layer 3, using the
-outgoing palette's full second color. Capture its linear RGB before the transition
-and retain it through growth and fade-out after the palette switches. Queued
+triggers a filled HDR star (five points by default) above all artwork on layer 3, using the
+outgoing palette's full second color. Resolve its linear RGB from the source palette
+and retain its source palette identity through growth and fade-out after the
+palette switches; edits to that palette still apply live. Queued
 wipes capture color 2 of the palette revealed by their predecessor.
 Draw the star before bloom and UI. Normalize labels by trimming and ignoring
 ASCII case;
 ignore empty, `silent` and `silence` labels without replacing the previous stage.
-Repeated labels do not trigger transitions. `STAR_WIPE_BEATS` in
-`src/scene_theme.rs` is the sole duration constant for the entire growth/fade-in
-and fade-out, measured in visual beats. Accumulate elapsed beats from sampler
+Repeated labels do not trigger transitions. `transitions.wipe_beats` in
+`VisualSettings` controls the entire growth/fade-in
+and fade-out, defaulting to 2.0 visual beats. Capture duration and covering
+fraction when a queued wipe starts. Accumulate elapsed beats from sampler
 movement using the current visual BPM; do not capture a fixed seconds duration.
 Use sampler positions directly for the star, without clock smoothing,
 prediction or correction. GPU verification previews hold fixed phases without
 adding per-frame clock deltas to them.
 BPM edits change active/queued transition speed without jumping progress.
-Grow with Bevy's cubic-in-out easing to cover every window corner, smoothly
+With default transition settings, grow with Bevy's cubic-in-out easing to cover every window corner, smoothly
 fading in from zero to full opacity over the first 55% of the wipe. Switch the
 palette at full coverage, then smoothstep-fade the covering star back to zero
 opacity. The star's peak HDR brightness gain is 4. Scale the captured linear
