@@ -515,7 +515,16 @@ fn number<N: egui::emath::Numeric>(
             let response = ui.add(
                 egui::DragValue::new(value)
                     .range(range)
-                    .speed(if N::INTEGRAL { 1.0 } else { 0.1 })
+                    .max_decimals(if N::INTEGRAL { 0 } else { 6 })
+                    .speed(if N::INTEGRAL {
+                        1.0
+                    } else if label == "Bloom threshold" {
+                        0.0001
+                    } else if matches!(suffix, " px" | " ms" | "°") {
+                        0.1
+                    } else {
+                        0.01
+                    })
                     .suffix(suffix),
             );
             response.labelled_by(ui.label(label).id);
@@ -1323,5 +1332,129 @@ mod tests {
         );
         assert_eq!(settings.triangle_stroke_width, 2.5);
         assert_eq!(settings.lasers.length, 120.0);
+    }
+
+    #[test]
+    fn drawing_every_settings_category_keeps_the_values_unchanged() {
+        let ctx = egui::Context::default();
+        let mut panel = SettingsPanel {
+            open: true,
+            ..default()
+        };
+        let mut settings = VisualSettings::default();
+        let original = settings.clone();
+        for category in SettingsCategory::ALL {
+            panel.category = category;
+            for _ in 0..3 {
+                frame(&ctx, &mut panel, &mut settings, vec![]);
+            }
+            assert!(
+                settings == original,
+                "drawing {} changed a value",
+                category.label()
+            );
+        }
+    }
+
+    #[test]
+    fn the_bloom_threshold_control_displays_its_actual_precision() {
+        fn shows_threshold(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text
+                    .galley
+                    .text()
+                    .parse::<f64>()
+                    .is_ok_and(|n| (n - 0.0001).abs() < 1e-10),
+                egui::Shape::Vec(shapes) => shapes.iter().any(shows_threshold),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut panel = SettingsPanel {
+            open: true,
+            category: SettingsCategory::Rendering,
+        };
+        let mut settings = VisualSettings::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, &mut settings, vec![]);
+        }
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        assert!(output.shapes.iter().any(|s| shows_threshold(&s.shape)));
+    }
+
+    #[test]
+    fn laser_drag_changes_the_setting_and_global_reset_restores_all_groups() {
+        fn input_position(shape: &egui::Shape) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == "Laser length" => {
+                    Some(text.pos + egui::vec2(-16.0, text.galley.size().y * 0.5))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(input_position),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut panel = SettingsPanel {
+            open: true,
+            category: SettingsCategory::Lasers,
+        };
+        let mut settings = VisualSettings::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, &mut settings, vec![]);
+        }
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| input_position(&s.shape))
+            .unwrap();
+        frame(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let end = pos + egui::vec2(100.0, 0.0);
+        frame(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        frame(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            settings.lasers.length > 75.0,
+            "drag did not change the laser setting"
+        );
+        settings.dancer.full_outline = true;
+        settings.palettes.colors[0][0] = [255, 0, 0];
+        settings.rendering.msaa = Msaa::Off;
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "Reset all settings"),
+        );
+        assert!(settings == VisualSettings::default());
     }
 }
