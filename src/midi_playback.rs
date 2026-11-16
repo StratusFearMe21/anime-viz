@@ -182,8 +182,8 @@ impl MidiPlayback {
         self.sequence.is_loudest_at(track, seconds)
     }
 
-    pub fn pitch_blend_at(&self, seconds: f64, key: u8) -> f32 {
-        self.sequence.pitch_blend_at(seconds, key)
+    pub fn pitch_blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
+        self.sequence.pitch_blend_option_at(seconds, key)
     }
 
     fn update_clock(&mut self, audio_now: Option<f64>, sampler_position: Option<f64>) {

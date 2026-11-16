@@ -15,6 +15,7 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
+    pub shapes: ShapeSettings,
     pub background: BackgroundSettings,
     pub triangle_stroke_width: f32,
     pub circle_stroke_width: f32,
@@ -32,6 +33,7 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
+            shapes: ShapeSettings::default(),
             background: BackgroundSettings::default(),
             triangle_stroke_width: 2.5,
             circle_stroke_width: 2.5,
@@ -41,6 +43,124 @@ impl Default for VisualSettings {
             circle_fade_end: 0.95,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionCurve {
+    Linear,
+    SmoothStep,
+    QuadraticIn,
+    QuadraticOut,
+    QuadraticInOut,
+    CubicIn,
+    CubicOut,
+    CubicInOut,
+    QuarticIn,
+    QuarticOut,
+    QuarticInOut,
+    QuinticIn,
+    QuinticOut,
+    QuinticInOut,
+    SineIn,
+    SineOut,
+    SineInOut,
+    CircularIn,
+    CircularOut,
+    CircularInOut,
+    ExponentialIn,
+    ExponentialOut,
+    ExponentialInOut,
+}
+impl MotionCurve {
+    const ALL: [Self; 23] = [
+        Self::Linear,
+        Self::SmoothStep,
+        Self::QuadraticIn,
+        Self::QuadraticOut,
+        Self::QuadraticInOut,
+        Self::CubicIn,
+        Self::CubicOut,
+        Self::CubicInOut,
+        Self::QuarticIn,
+        Self::QuarticOut,
+        Self::QuarticInOut,
+        Self::QuinticIn,
+        Self::QuinticOut,
+        Self::QuinticInOut,
+        Self::SineIn,
+        Self::SineOut,
+        Self::SineInOut,
+        Self::CircularIn,
+        Self::CircularOut,
+        Self::CircularInOut,
+        Self::ExponentialIn,
+        Self::ExponentialOut,
+        Self::ExponentialInOut,
+    ];
+    pub fn sample(self, t: f32) -> f32 {
+        let curve = match self {
+            Self::Linear => EaseFunction::Linear,
+            Self::SmoothStep => EaseFunction::SmoothStep,
+            Self::QuadraticIn => EaseFunction::QuadraticIn,
+            Self::QuadraticOut => EaseFunction::QuadraticOut,
+            Self::QuadraticInOut => EaseFunction::QuadraticInOut,
+            Self::CubicIn => EaseFunction::CubicIn,
+            Self::CubicOut => EaseFunction::CubicOut,
+            Self::CubicInOut => EaseFunction::CubicInOut,
+            Self::QuarticIn => EaseFunction::QuarticIn,
+            Self::QuarticOut => EaseFunction::QuarticOut,
+            Self::QuarticInOut => EaseFunction::QuarticInOut,
+            Self::QuinticIn => EaseFunction::QuinticIn,
+            Self::QuinticOut => EaseFunction::QuinticOut,
+            Self::QuinticInOut => EaseFunction::QuinticInOut,
+            Self::SineIn => EaseFunction::SineIn,
+            Self::SineOut => EaseFunction::SineOut,
+            Self::SineInOut => EaseFunction::SineInOut,
+            Self::CircularIn => EaseFunction::CircularIn,
+            Self::CircularOut => EaseFunction::CircularOut,
+            Self::CircularInOut => EaseFunction::CircularInOut,
+            Self::ExponentialIn => EaseFunction::ExponentialIn,
+            Self::ExponentialOut => EaseFunction::ExponentialOut,
+            Self::ExponentialInOut => EaseFunction::ExponentialInOut,
+        };
+        curve.sample_clamped(t.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::SmoothStep => "Smooth step",
+            Self::QuadraticIn => "Quadratic in",
+            Self::QuadraticOut => "Quadratic out",
+            Self::QuadraticInOut => "Quadratic inout",
+            Self::CubicIn => "Cubic in",
+            Self::CubicOut => "Cubic out",
+            Self::CubicInOut => "Cubic inout",
+            Self::QuarticIn => "Quartic in",
+            Self::QuarticOut => "Quartic out",
+            Self::QuarticInOut => "Quartic inout",
+            Self::QuinticIn => "Quintic in",
+            Self::QuinticOut => "Quintic out",
+            Self::QuinticInOut => "Quintic inout",
+            Self::SineIn => "Sine in",
+            Self::SineOut => "Sine out",
+            Self::SineInOut => "Sine inout",
+            Self::CircularIn => "Circular in",
+            Self::CircularOut => "Circular out",
+            Self::CircularInOut => "Circular inout",
+            Self::ExponentialIn => "Exponential in",
+            Self::ExponentialOut => "Exponential out",
+            Self::ExponentialInOut => "Exponential inout",
+        }
+    }
+}
+fn curve_control(ui: &mut egui::Ui, label: &str, value: &mut MotionCurve) {
+    egui::ComboBox::from_label(label)
+        .selected_text(value.label())
+        .show_ui(ui, |ui| {
+            for curve in MotionCurve::ALL {
+                ui.selectable_value(value, curve, curve.label());
+            }
+        });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +190,58 @@ impl Default for BackgroundSettings {
             reference_octave: 6.0,
             layout: LayoutMode::Automatic,
             portrait_ratio: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeSettings {
+    pub bass_cutoff: u8,
+    pub bass_expansion_beats: f64,
+    pub min_despawn_radius: f32,
+    pub stroke_reaction_beats: f64,
+    pub diamond_expansion_beats: f64,
+    pub stroke_decay_beats: f64,
+    pub expansion_curve: MotionCurve,
+    pub triangle_base_size: f32,
+    pub triangle_velocity_size: f32,
+    pub diamond_start_radius: f32,
+    pub diamond_end_factor: f32,
+    pub diamond_margin: f32,
+    pub bass_start_fraction: f32,
+    pub bass_end_factor: f32,
+    pub circle_resolution: usize,
+    pub drum_base_sides: usize,
+    pub stroke_floor: f32,
+    pub stroke_velocity_gain: f32,
+    pub stroke_energy_cap: f32,
+    pub fade_margin: f32,
+    pub fallback_pitch_blend: f32,
+}
+impl Default for ShapeSettings {
+    fn default() -> Self {
+        Self {
+            bass_cutoff: 48,
+            bass_expansion_beats: 6.3,
+            min_despawn_radius: 300.0,
+            stroke_reaction_beats: 2.2,
+            diamond_expansion_beats: 3.4,
+            stroke_decay_beats: 0.5,
+            expansion_curve: MotionCurve::CircularOut,
+            triangle_base_size: 18.0,
+            triangle_velocity_size: 16.0,
+            diamond_start_radius: 16.0,
+            diamond_end_factor: 0.5,
+            diamond_margin: 24.0,
+            bass_start_fraction: 0.095,
+            bass_end_factor: 0.5,
+            circle_resolution: 256,
+            drum_base_sides: 3,
+            stroke_floor: 0.3,
+            stroke_velocity_gain: 0.7,
+            stroke_energy_cap: 1.0,
+            fade_margin: 2.0,
+            fallback_pitch_blend: 0.5,
         }
     }
 }
@@ -105,15 +277,17 @@ impl Default for LaserSettings {
 pub enum SettingsCategory {
     #[default]
     General,
+    Shapes,
     Background,
     Lasers,
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 3] = [Self::General, Self::Background, Self::Lasers];
+    const ALL: [Self; 4] = [Self::General, Self::Shapes, Self::Background, Self::Lasers];
     fn label(self) -> &'static str {
         match self {
             Self::General => "Playback and strokes",
+            Self::Shapes => "Note shapes",
             Self::Background => "Background",
             Self::Lasers => "Lasers",
         }
@@ -213,6 +387,145 @@ fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
     );
 }
 
+fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
+    number(ui, "Bass pitch cutoff", &mut s.bass_cutoff, 0..=128, "");
+    number(
+        ui,
+        "Bass expansion duration",
+        &mut s.bass_expansion_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    number(
+        ui,
+        "Minimum bass retirement radius",
+        &mut s.min_despawn_radius,
+        0.0..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Stroke reaction lifetime",
+        &mut s.stroke_reaction_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    number(
+        ui,
+        "Diamond expansion duration",
+        &mut s.diamond_expansion_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    number(
+        ui,
+        "Stroke decay scale",
+        &mut s.stroke_decay_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    number(
+        ui,
+        "Triangle base size",
+        &mut s.triangle_base_size,
+        0.0..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Triangle velocity size",
+        &mut s.triangle_velocity_size,
+        0.0..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Diamond starting radius",
+        &mut s.diamond_start_radius,
+        0.0..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Diamond end fraction of width + height",
+        &mut s.diamond_end_factor,
+        0.001..=4.0,
+        "",
+    );
+    number(
+        ui,
+        "Diamond edge margin",
+        &mut s.diamond_margin,
+        0.0..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Bass initial fraction of shorter dimension",
+        &mut s.bass_start_fraction,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Bass end fraction of diagonal",
+        &mut s.bass_end_factor,
+        0.001..=4.0,
+        "",
+    );
+    number(
+        ui,
+        "Circle segments",
+        &mut s.circle_resolution,
+        3..=2048,
+        "",
+    );
+    number(
+        ui,
+        "Lowest drum pitch sides",
+        &mut s.drum_base_sides,
+        3..=32,
+        "",
+    );
+    number(
+        ui,
+        "Stroke impulse minimum strength",
+        &mut s.stroke_floor,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Stroke impulse velocity gain",
+        &mut s.stroke_velocity_gain,
+        0.0..=4.0,
+        "",
+    );
+    number(
+        ui,
+        "Combined stroke impulse cap",
+        &mut s.stroke_energy_cap,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Additional fade stroke margin",
+        &mut s.fade_margin,
+        0.0..=1024.0,
+        " px",
+    );
+    number(
+        ui,
+        "Empty or single-pitch region color blend",
+        &mut s.fallback_pitch_blend,
+        0.0..=1.0,
+        "",
+    );
+    curve_control(ui, "Expansion easing", &mut s.expansion_curve);
+    ui.small("Sizes and easing update live. Durations and bass classification apply to new animation phases.");
+}
+
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
     ui.small(
         "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
@@ -295,6 +608,7 @@ pub fn show_settings(
             egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
                 match panel.category {
                     SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Shapes => shapes_controls(ui, &mut settings.shapes),
                     SettingsCategory::Background => background_controls(ui, &mut settings.background),
                     SettingsCategory::General => {
             ui.strong("Playback");
@@ -345,10 +659,18 @@ pub fn show_settings(
                     let defaults = VisualSettings::default();
                     match panel.category {
                         SettingsCategory::Lasers => settings.lasers = defaults.lasers,
+                        SettingsCategory::Shapes => settings.shapes = defaults.shapes,
                         SettingsCategory::Background => settings.background = defaults.background,
-                        SettingsCategory::General => { let lasers = settings.lasers;
-                            let background = settings.background; *settings = defaults; settings.lasers = lasers;
-                            settings.background = background; }
+                        SettingsCategory::General => {
+                            settings.start_songs_paused = defaults.start_songs_paused;
+                            settings.bloom_amount = defaults.bloom_amount;
+                            settings.triangle_stroke_width = defaults.triangle_stroke_width;
+                            settings.circle_stroke_width = defaults.circle_stroke_width;
+                            settings.dancer_stroke_width = defaults.dancer_stroke_width;
+                            settings.circle_max_stroke_width = defaults.circle_max_stroke_width;
+                            settings.circle_fade_start = defaults.circle_fade_start;
+                            settings.circle_fade_end = defaults.circle_fade_end;
+                        }
                     }
                 }
                 if ui.button("Reset all settings").clicked() { *settings = VisualSettings::default(); }

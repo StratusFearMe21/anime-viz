@@ -98,18 +98,18 @@ impl RegionPitchRanges {
         Self(regions)
     }
 
-    fn blend_at(&self, seconds: f64, key: u8) -> f32 {
+    fn blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
         let index = self
             .0
             .partition_point(|region| region.seconds <= seconds)
             .saturating_sub(1);
         let Some((low, high)) = self.0.get(index).and_then(|region| region.bounds) else {
-            return 0.5;
+            return None;
         };
         if low == high {
-            return 0.5;
+            return None;
         }
-        f32::from(key.clamp(low, high) - low) / f32::from(high - low)
+        Some(f32::from(key.clamp(low, high) - low) / f32::from(high - low))
     }
 }
 
@@ -610,7 +610,11 @@ impl MidiSequence {
     }
 
     pub fn pitch_blend_at(&self, seconds: f64, key: u8) -> f32 {
-        self.pitch_ranges.blend_at(seconds, key)
+        self.pitch_blend_option_at(seconds, key).unwrap_or(0.5)
+    }
+
+    pub fn pitch_blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
+        self.pitch_ranges.blend_option_at(seconds, key)
     }
 
     /// Adjust visual lead times without changing decoded note timestamps.

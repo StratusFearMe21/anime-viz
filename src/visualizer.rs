@@ -12,7 +12,7 @@ use crate::{
     midi_playback::{MidiNoteApproachEvent, MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
     player::MusicPlayer,
     scene_theme::{ScenePalette, SceneThemeSystems},
-    settings::VisualSettings,
+    settings::{ShapeSettings, VisualSettings},
 };
 
 pub struct VisualizerPlugin;
@@ -40,18 +40,49 @@ impl Plugin for VisualizerPlugin {
     }
 }
 
-const BASS_CUTOFF: u8 = 48;
+#[cfg(test)]
 const BASS_EXPANSION_BEATS: f64 = 6.3;
 /// Minimum centerline radius in logical pixels before bass/drum shapes can fade out.
 pub(crate) const BASS_MIN_DESPAWN_RADIUS: f32 = 300.0;
+#[cfg(test)]
 const STROKE_REACTION_BEATS: f64 = 2.2;
+#[cfg(test)]
 const DIAMOND_EXPANSION_BEATS: f64 = 3.4;
-const STROKE_DECAY_BEATS: f64 = 0.5;
 /// Shared outward motion for diamonds, bass circles and drum polygons.
+#[cfg(test)]
 const EXPANSION_CURVE: EaseFunction = EaseFunction::CircularOut;
 
 pub(crate) fn is_bass(note: &MidiNoteEvent) -> bool {
-    note.key < BASS_CUTOFF || note.channel == DRUM_CHANNEL
+    is_bass_with(note, 48)
+}
+
+pub(crate) fn is_bass_with(note: &MidiNoteEvent, cutoff: u8) -> bool {
+    note.key < cutoff || note.channel == DRUM_CHANNEL
+}
+
+#[derive(Component, Default)]
+struct DiamondTiming(Option<f64>);
+#[derive(Component)]
+struct BassTiming(f64);
+impl Default for BassTiming {
+    fn default() -> Self {
+        Self(6.3)
+    }
+}
+#[derive(Component)]
+struct BassGeometry {
+    drum_offset: Option<usize>,
+    resolution: usize,
+    base_sides: usize,
+}
+impl Default for BassGeometry {
+    fn default() -> Self {
+        Self {
+            drum_offset: None,
+            resolution: 256,
+            base_sides: 3,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -68,7 +99,17 @@ struct PitchBlend(f32);
 
 impl Default for PitchBlend {
     fn default() -> Self {
-        Self(0.5)
+        Self(f32::NAN)
+    }
+}
+
+impl PitchBlend {
+    fn value(&self, settings: &VisualSettings) -> f32 {
+        if self.0.is_finite() {
+            self.0
+        } else {
+            settings.shapes.fallback_pitch_blend
+        }
     }
 }
 
@@ -79,7 +120,7 @@ enum GeometryPhase {
 }
 
 #[derive(Component)]
-#[require(Transform, TransientGeometry, PitchBlend)]
+#[require(Transform, TransientGeometry, PitchBlend, DiamondTiming)]
 struct NoteGeometry {
     note: MidiNoteEvent,
     edge_fraction: f32,
@@ -89,7 +130,7 @@ struct NoteGeometry {
 }
 
 #[derive(Component)]
-#[require(TransientGeometry, PitchBlend)]
+#[require(TransientGeometry, PitchBlend, BassTiming, BassGeometry)]
 struct BassPulse {
     note: MidiNoteEvent,
     clock: f64,
@@ -101,6 +142,8 @@ struct StrokeHit {
     seconds: f64,
     velocity: u8,
     beat_seconds: f64,
+    lifetime_beats: f64,
+    decay_beats: f64,
 }
 
 impl StrokeHit {
@@ -123,13 +166,19 @@ fn age_beats(note: &MidiNoteEvent, clock: f64) -> f64 {
 }
 
 impl BassPulse {
+    #[cfg(test)]
     fn react(&mut self, hit: &MidiNoteEvent) {
+        self.react_with(hit, &ShapeSettings::default(), 6.3);
+    }
+    fn react_with(&mut self, hit: &MidiNoteEvent, settings: &ShapeSettings, duration: f64) {
         let age_at_hit = age_beats(&self.note, hit.seconds);
-        if hit.song == self.note.song && (0.0..BASS_EXPANSION_BEATS).contains(&age_at_hit) {
+        if hit.song == self.note.song && (0.0..duration).contains(&age_at_hit) {
             self.stroke_hits.push(StrokeHit {
                 seconds: hit.seconds,
                 velocity: hit.velocity,
                 beat_seconds: beat_seconds(hit),
+                lifetime_beats: settings.stroke_reaction_beats,
+                decay_beats: settings.stroke_decay_beats,
             });
         }
     }
@@ -140,16 +189,17 @@ impl BassPulse {
             .iter()
             .map(|hit| {
                 let age = hit.age_beats(self.clock);
-                if !(0.0..STROKE_REACTION_BEATS).contains(&age) {
+                if !(0.0..hit.lifetime_beats).contains(&age) {
                     return 0.0;
                 }
-                (0.3 + 0.7 * f32::from(hit.velocity) / 127.0)
-                    * (-(age / STROKE_DECAY_BEATS) as f32).exp()
+                (settings.shapes.stroke_floor
+                    + settings.shapes.stroke_velocity_gain * f32::from(hit.velocity) / 127.0)
+                    * (-(age / hit.decay_beats) as f32).exp()
             })
             .sum();
         let base = settings.circle_stroke_width;
         let maximum = settings.circle_max_stroke_width.max(base);
-        base + (maximum - base) * energy.min(1.0)
+        base + (maximum - base) * energy.min(settings.shapes.stroke_energy_cap)
     }
 }
 
@@ -162,19 +212,29 @@ fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<Gizm
 
 fn apply_palette(
     palette: Res<ScenePalette>,
+    settings: Option<Res<VisualSettings>>,
     mut shapes: Query<(&mut NoteGeometry, &PitchBlend)>,
     rings: Query<(&BassPulse, &Gizmo, &PitchBlend)>,
     mut assets: ResMut<Assets<GizmoAsset>>,
 ) {
-    if !palette.is_changed() {
+    if !palette.is_changed() && !settings.as_ref().is_some_and(|s| s.is_changed()) {
         return;
     }
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     for (mut shape, blend) in &mut shapes {
-        shape.color = palette.note_color(blend.0, shape.note.velocity);
+        shape.color = palette.note_color(blend.value(&settings), shape.note.velocity);
     }
     for (pulse, gizmo, blend) in &rings {
-        let rgb = palette.note_color(blend.0, pulse.note.velocity).to_linear();
-        if let Some(mut asset) = assets.get_mut(&gizmo.handle) {
+        let rgb = palette
+            .note_color(blend.value(&settings), pulse.note.velocity)
+            .to_linear();
+        let changed = assets.get(&gizmo.handle).is_some_and(|asset| {
+            asset.strip_colors.iter().any(|c| {
+                c.alpha.is_finite()
+                    && (c.red != rgb.red || c.green != rgb.green || c.blue != rgb.blue)
+            })
+        });
+        if changed && let Some(mut asset) = assets.get_mut(&gizmo.handle) {
             for color in &mut asset.strip_colors {
                 if color.alpha.is_finite() {
                     color.red = rgb.red;
@@ -208,10 +268,12 @@ fn spawn_geometry(
     mut approaches: MessageReader<MidiNoteApproachEvent>,
     players: Query<&MidiPlayback>,
     palette: Res<ScenePalette>,
+    settings: Option<Res<VisualSettings>>,
 ) {
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     for approach in approaches.read() {
         let note = approach.0;
-        if is_bass(&note) {
+        if is_bass_with(&note, settings.shapes.bass_cutoff) {
             continue;
         }
         let Ok(player) = players.get(note.song) else {
@@ -220,7 +282,11 @@ fn spawn_geometry(
         let Some(clock) = player.position_seconds() else {
             continue;
         };
-        let blend = player.pitch_blend_at(note.seconds, note.key);
+        let blend = PitchBlend(
+            player
+                .pitch_blend_option_at(note.seconds, note.key)
+                .unwrap_or(f32::NAN),
+        );
         commands.spawn((
             Name::new(format!(
                 "Triangle / diamond: MIDI {} at {:.3}s",
@@ -230,10 +296,10 @@ fn spawn_geometry(
                 note,
                 clock,
                 edge_fraction: rand::random::<f32>(),
-                color: palette.note_color(blend, note.velocity),
+                color: palette.note_color(blend.value(&settings), note.velocity),
                 phase: GeometryPhase::Triangle,
             },
-            PitchBlend(blend),
+            blend,
         ));
     }
 }
@@ -244,17 +310,21 @@ fn spawn_bass_rings(
     players: Query<&MidiPlayback>,
     palette: Res<ScenePalette>,
     mut assets: ResMut<Assets<GizmoAsset>>,
-    mut rings: Query<&mut BassPulse>,
+    mut rings: Query<(&mut BassPulse, &BassTiming)>,
     settings: Res<VisualSettings>,
 ) {
     let hits: Vec<_> = hits
         .read()
         .copied()
-        .filter(|note| note.kind == NoteKind::On && is_bass(note) && players.contains(note.song))
+        .filter(|note| {
+            note.kind == NoteKind::On
+                && is_bass_with(note, settings.shapes.bass_cutoff)
+                && players.contains(note.song)
+        })
         .collect();
-    for mut ring in &mut rings {
+    for (mut ring, timing) in &mut rings {
         for hit in &hits {
-            ring.react(hit);
+            ring.react_with(hit, &settings.shapes, timing.0);
         }
     }
     for note in &hits {
@@ -267,14 +337,20 @@ fn spawn_bass_rings(
         // Deferred spawns are not in the query yet. Account for every bass hit in
         // this frame, including chords and events caught up after a slow frame.
         for hit in &hits {
-            ring.react(hit);
+            ring.react_with(hit, &settings.shapes, settings.shapes.bass_expansion_beats);
         }
-        let blend = player.pitch_blend_at(note.seconds, note.key);
-        let color = palette.note_color(blend, note.velocity);
+        let blend = PitchBlend(
+            player
+                .pitch_blend_option_at(note.seconds, note.key)
+                .unwrap_or(f32::NAN),
+        );
+        let color = palette.note_color(blend.value(&settings), note.velocity);
         let mut geometry = GizmoAsset::new();
+        let mut drum_offset = None;
         let (name, rotation) = if note.channel == DRUM_CHANNEL {
             let lowest = player.lowest_drum_key().unwrap_or(note.key);
-            let sides = 3 + usize::from(note.key.saturating_sub(lowest));
+            drum_offset = Some(usize::from(note.key.saturating_sub(lowest)));
+            let sides = settings.shapes.drum_base_sides + drum_offset.unwrap();
             geometry.linestrip_2d(polygon_vertices(sides), color);
             (
                 format!("Expanding drum polygon: MIDI {} / {sides} sides", note.key),
@@ -283,7 +359,7 @@ fn spawn_bass_rings(
         } else {
             geometry
                 .circle_2d(Isometry2d::IDENTITY, 1.0, color)
-                .resolution(256);
+                .resolution(settings.shapes.circle_resolution as u32);
             (
                 format!("Expanding bass circle: MIDI {}", note.key),
                 Quat::IDENTITY,
@@ -300,8 +376,14 @@ fn spawn_bass_rings(
                 ..default()
             },
             Transform::from_rotation(rotation),
+            BassTiming(settings.shapes.bass_expansion_beats),
+            BassGeometry {
+                drum_offset,
+                resolution: settings.shapes.circle_resolution,
+                base_sides: settings.shapes.drum_base_sides,
+            },
             ring,
-            PitchBlend(blend),
+            blend,
         ));
     }
 }
@@ -349,10 +431,12 @@ fn flight_position(edge: Vec2, clock: f64, launch: f64, onset: f64) -> Vec2 {
     edge * remaining
 }
 
+#[cfg(test)]
 fn diamond_limit(size: Vec2) -> f32 {
     (size.x + size.y) * 0.5 + 24.0
 }
 
+#[cfg(test)]
 fn diamond_radius(age_beats: f64, size: Vec2) -> f32 {
     expansion_radius(
         age_beats,
@@ -362,6 +446,7 @@ fn diamond_radius(age_beats: f64, size: Vec2) -> f32 {
     )
 }
 
+#[cfg(test)]
 fn expansion_radius(age: f64, duration: f64, start: f32, end: f32) -> f32 {
     EasingCurve::new(start, end, EXPANSION_CURVE).sample_clamped((age / duration) as f32)
 }
@@ -371,13 +456,20 @@ fn animate_geometry(
     windows: Query<&Window, With<PrimaryWindow>>,
     players: Query<&MidiPlayback>,
     time: Res<Time<Real>>,
-    mut shapes: Query<(Entity, &mut NoteGeometry, &mut Transform)>,
+    settings: Option<Res<VisualSettings>>,
+    mut shapes: Query<(
+        Entity,
+        &mut NoteGeometry,
+        &mut Transform,
+        &mut DiamondTiming,
+    )>,
 ) {
     let Ok(window) = windows.single() else {
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    for (entity, mut shape, mut transform) in &mut shapes {
+    let settings = settings.as_deref().cloned().unwrap_or_default();
+    for (entity, mut shape, mut transform, mut timing) in &mut shapes {
         let song = shape.note.song;
         let alive = advance_clock(&mut shape.clock, song, &players, time.delta_secs_f64());
         let age = shape.clock - shape.note.seconds;
@@ -395,17 +487,32 @@ fn animate_geometry(
             )
             .extend(0.0);
             transform.rotation = Quat::from_rotation_z((-edge).to_angle());
-            transform.scale = Vec3::splat(18.0 + f32::from(shape.note.velocity) / 127.0 * 16.0);
+            transform.scale = Vec3::splat(
+                settings.shapes.triangle_base_size
+                    + f32::from(shape.note.velocity) / 127.0
+                        * settings.shapes.triangle_velocity_size,
+            );
         } else {
             shape.phase = GeometryPhase::Diamond;
             let age = age_beats(&shape.note, shape.clock);
             // The curve clamps at its endpoint; retire by age rather than
             // waiting for a radius overshoot that will never happen.
-            if age >= DIAMOND_EXPANSION_BEATS {
+            let duration = *timing
+                .0
+                .get_or_insert(settings.shapes.diamond_expansion_beats);
+            if age >= duration {
                 commands.entity(entity).try_despawn();
                 continue;
             }
-            let radius = diamond_radius(age, size);
+            let end = (size.x + size.y) * settings.shapes.diamond_end_factor
+                + settings.shapes.diamond_margin;
+            let radius = settings.shapes.diamond_start_radius.lerp(
+                end,
+                settings
+                    .shapes
+                    .expansion_curve
+                    .sample((age / duration) as f32),
+            );
             transform.translation = Vec3::ZERO;
             transform.rotation = Quat::IDENTITY;
             transform.scale = Vec3::splat(radius);
@@ -418,7 +525,14 @@ fn animate_bass(
     windows: Query<&Window, With<PrimaryWindow>>,
     players: Query<&MidiPlayback>,
     time: Res<Time<Real>>,
-    mut pulses: Query<(Entity, &mut BassPulse, &mut Gizmo, &mut Transform)>,
+    mut pulses: Query<(
+        Entity,
+        &mut BassPulse,
+        &mut Gizmo,
+        &mut Transform,
+        &BassTiming,
+        &mut BassGeometry,
+    )>,
     settings: Res<VisualSettings>,
     mut assets: ResMut<Assets<GizmoAsset>>,
 ) {
@@ -426,11 +540,22 @@ fn animate_bass(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    for (entity, mut pulse, mut gizmo, mut transform) in &mut pulses {
+    for (entity, mut pulse, mut gizmo, mut transform, timing, mut geometry) in &mut pulses {
         let song = pulse.note.song;
         advance_clock(&mut pulse.clock, song, &players, time.delta_secs_f64());
         let age = age_beats(&pulse.note, pulse.clock);
-        let radius = bass_radius(age, size);
+        let start = size.min_element() * settings.shapes.bass_start_fraction;
+        let end = (size.length() * settings.shapes.bass_end_factor)
+            .max(settings.shapes.min_despawn_radius)
+            .max(size.min_element() * 0.5)
+            .max(start);
+        let radius = start.lerp(
+            end,
+            settings
+                .shapes
+                .expansion_curve
+                .sample((age / timing.0) as f32),
+        );
         let opacity = bass_opacity(radius, size, &settings);
         if opacity <= 0.0 {
             commands.entity(entity).try_despawn();
@@ -439,9 +564,35 @@ fn animate_bass(
         let clock = pulse.clock;
         pulse
             .stroke_hits
-            .retain(|hit| hit.age_beats(clock) < STROKE_REACTION_BEATS);
+            .retain(|hit| hit.age_beats(clock) < hit.lifetime_beats);
         gizmo.line_config.width = pulse.stroke_width(&settings);
         transform.scale = Vec3::new(radius, radius, 1.0);
+        let rebuild = if geometry.drum_offset.is_some() {
+            geometry.base_sides != settings.shapes.drum_base_sides
+        } else {
+            geometry.resolution != settings.shapes.circle_resolution
+        };
+        if rebuild && let Some(mut asset) = assets.get_mut(&gizmo.handle) {
+            let color = asset
+                .strip_colors
+                .iter()
+                .find(|c| c.alpha.is_finite())
+                .copied()
+                .unwrap_or(LinearRgba::WHITE);
+            let mut next = GizmoAsset::new();
+            if let Some(offset) = geometry.drum_offset {
+                next.linestrip_2d(
+                    polygon_vertices(settings.shapes.drum_base_sides + offset),
+                    color,
+                );
+            } else {
+                next.circle_2d(Isometry2d::IDENTITY, 1.0, color)
+                    .resolution(settings.shapes.circle_resolution as u32);
+            }
+            *asset = next;
+            geometry.base_sides = settings.shapes.drum_base_sides;
+            geometry.resolution = settings.shapes.circle_resolution;
+        }
         // An unchanged asset stays resident on the GPU. Writing identical alpha
         // still emits a modification and recreates all four gizmo buffers.
         let opacity_changed = assets.get(&gizmo.handle).is_some_and(|asset| {
@@ -462,6 +613,7 @@ fn animate_bass(
     }
 }
 
+#[cfg(test)]
 fn bass_radius(age_beats: f64, size: Vec2) -> f32 {
     let start = size.min_element() * 0.095;
     // Small windows must still allow the ring to reach its minimum retirement radius.
@@ -475,12 +627,12 @@ fn bass_opacity(radius: f32, size: Vec2, settings: &VisualSettings) -> f32 {
         .circle_max_stroke_width
         .max(settings.circle_stroke_width)
         * 0.5
-        + 2.0;
+        + settings.shapes.fade_margin;
     let fade_start = nearest_edge * settings.circle_fade_start - stroke_margin;
     // Extend the fade itself: retaining an already transparent entity would not
     // keep bass hits visible in shallow windows. Both radius requirements apply.
     let fade_end = (nearest_edge * settings.circle_fade_end - stroke_margin)
-        .max(BASS_MIN_DESPAWN_RADIUS)
+        .max(settings.shapes.min_despawn_radius)
         .max(nearest_edge);
     let span = (fade_end - fade_start).max(f32::EPSILON);
     let t = ((radius - fade_start) / span).clamp(0.0, 1.0);
@@ -516,6 +668,38 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
     use std::time::Duration;
 
+    #[test]
+    fn live_shape_size_changes_keep_an_existing_diamonds_retirement_deadline() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<VisualSettings>();
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let entity = app
+            .world_mut()
+            .spawn(NoteGeometry {
+                note: note(60, 0),
+                edge_fraction: 0.0,
+                color: Color::WHITE,
+                phase: GeometryPhase::Diamond,
+                clock: 0.0,
+            })
+            .id();
+        app.world_mut().run_system_once(animate_geometry).unwrap();
+        assert_eq!(app.world().get::<Transform>(entity).unwrap().scale.x, 16.0);
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.shapes.diamond_start_radius = 40.0;
+            settings.shapes.diamond_expansion_beats = 30.0;
+        }
+        app.world_mut().run_system_once(animate_geometry).unwrap();
+        assert_eq!(app.world().get::<Transform>(entity).unwrap().scale.x, 40.0);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(1.71));
+        app.world_mut().run_system_once(animate_geometry).unwrap();
+        assert!(app.world().get_entity(entity).is_err());
+    }
+
     fn note(key: u8, channel: u8) -> MidiNoteEvent {
         MidiNoteEvent {
             song: Entity::PLACEHOLDER,
@@ -535,6 +719,8 @@ mod tests {
             seconds,
             velocity,
             beat_seconds: 0.5,
+            lifetime_beats: 2.2,
+            decay_beats: 0.5,
         }
     }
 
