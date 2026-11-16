@@ -1,0 +1,1510 @@
+//! Twelve pitch-class strips reacting to the marked loudest stems, before scene bloom.
+
+use bevy::{
+    asset::embedded_asset,
+    camera::visibility::RenderLayers,
+    prelude::*,
+    render::render_resource::AsBindGroup,
+    shader::ShaderRef,
+    sprite_render::{AlphaMode2d, Material2d, Material2dPlugin},
+    window::PrimaryWindow,
+};
+use palette::{FromColor, Okhsl, Srgb};
+
+use crate::{
+    midi::{DRUM_CHANNEL, NoteKind},
+    midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
+    player::MusicPlayer,
+    scene_theme::{ScenePalette, SceneThemeSystems},
+};
+
+pub struct PitchBackgroundPlugin;
+
+impl Plugin for PitchBackgroundPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "background_laser.wgsl");
+        app.add_plugins(Material2dPlugin::<LaserMaterial>::default())
+            .init_resource::<PitchFlashes>()
+            .init_resource::<ScenePalette>()
+            .add_systems(Startup, (setup_background, setup_lasers))
+            .add_systems(
+                Update,
+                (
+                    update_flashes,
+                    draw_background,
+                    spawn_lasers,
+                    animate_lasers,
+                )
+                    .chain()
+                    .after(MidiPlaybackSystems)
+                    .after(SceneThemeSystems),
+            );
+    }
+}
+
+const PITCH_CLASSES: usize = 12;
+const ATTACK_SECONDS: f64 = 0.02;
+/// Starting OKHSL lightness at middle C, before octave scaling and scene bloom.
+const SEGMENT_LIGHTNESS_BASELINE: f32 = 0.4;
+/// Added OKHSL lightness above the triggering note's octave-dependent peak.
+const SEGMENT_LASER_LIGHTNESS_BOOST: f32 = 0.2;
+/// Fraction/multiple of the MIDI note's duration used for travel to the screen edge.
+const SEGMENT_LASER_DURATION_SCALE: f64 = 1.0;
+/// Maximum bolt length as a fraction of its pitch strip's width.
+const SEGMENT_LASER_LENGTH_FRACTION: f32 = 0.72;
+/// Bolt thickness as a fraction of its pitch strip's height.
+const SEGMENT_LASER_THICKNESS_FRACTION: f32 = 0.01;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaserDirection {
+    Left,
+    Right,
+}
+
+impl LaserDirection {
+    fn sign(self) -> f32 {
+        match self {
+            Self::Left => -1.0,
+            Self::Right => 1.0,
+        }
+    }
+}
+
+#[derive(Resource)]
+struct LaserMesh(Handle<Mesh>);
+
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+struct LaserMaterial {
+    #[uniform(0)]
+    color: LinearRgba,
+    /// Bolt length and thickness in logical pixels; z/w are reserved.
+    #[uniform(0)]
+    geometry: Vec4,
+}
+
+impl Material2d for LaserMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://oscili_bevy/background_laser.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode2d {
+        AlphaMode2d::Blend
+    }
+}
+
+#[derive(Component)]
+struct PitchLaser {
+    pitch: usize,
+    song: Entity,
+    onset: f64,
+    clock: f64,
+    duration_seconds: f64,
+    peak_lightness: f32,
+    direction: LaserDirection,
+    /// Relative vertical position inside the source strip, sampled once at spawn.
+    height_fraction: f32,
+}
+
+impl PitchLaser {
+    fn new(note: &MidiNoteEvent, playback: &MidiPlayback) -> Option<Self> {
+        let duration_seconds = (note.end_seconds? - note.seconds) * SEGMENT_LASER_DURATION_SCALE;
+        let clock = playback.position_seconds().unwrap_or(note.seconds);
+        if !duration_seconds.is_finite()
+            || duration_seconds <= 0.0
+            || clock < note.seconds
+            || clock >= note.seconds + duration_seconds
+        {
+            return None;
+        }
+        let pitch = usize::from(note.key % PITCH_CLASSES as u8);
+        Some(Self {
+            pitch,
+            song: note.song,
+            onset: note.seconds,
+            clock,
+            duration_seconds,
+            peak_lightness: octave_lightness(note.key),
+            direction: if pitch < PITCH_CLASSES / 2 {
+                LaserDirection::Right
+            } else {
+                LaserDirection::Left
+            },
+            height_fraction: rand::random::<f32>(),
+        })
+    }
+
+    fn progress(&self) -> f32 {
+        ((self.clock - self.onset) / self.duration_seconds) as f32
+    }
+
+    fn advance(&mut self, playback: Option<&MidiPlayback>, delta: f64) {
+        advance_clock(&mut self.clock, playback, delta);
+    }
+
+    fn origin_x(&self, width: f32) -> f32 {
+        ((self.pitch as f32 + 0.5) / PITCH_CLASSES as f32 - 0.5) * width
+    }
+
+    fn head_x(&self, width: f32) -> f32 {
+        let start = self.origin_x(width);
+        let edge = self.direction.sign() * width * 0.5;
+        start + (edge - start) * self.progress().clamp(0.0, 1.0)
+    }
+
+    fn dimensions(&self, size: Vec2) -> Vec2 {
+        let maximum_length = size.x / PITCH_CLASSES as f32 * SEGMENT_LASER_LENGTH_FRACTION;
+        // Grow out of the source, keeping even the initial tiny quad relative to
+        // the note so resizing scales every phase of an existing bolt.
+        let length = (self.head_x(size.x) - self.origin_x(size.x))
+            .abs()
+            .clamp(maximum_length * 0.00001, maximum_length);
+        Vec2::new(length, size.y * SEGMENT_LASER_THICKNESS_FRACTION)
+    }
+
+    fn transform(&self, size: Vec2) -> Transform {
+        let dimensions = self.dimensions(size);
+        Transform {
+            translation: Vec3::new(
+                self.head_x(size.x) - self.direction.sign() * dimensions.x * 0.5,
+                (self.height_fraction - 0.5) * (size.y - dimensions.y).max(0.0),
+                1.0,
+            ),
+            rotation: Quat::from_rotation_z(match self.direction {
+                LaserDirection::Left => std::f32::consts::PI,
+                LaserDirection::Right => 0.0,
+            }),
+            scale: dimensions.extend(1.0),
+        }
+    }
+
+    fn material(&self, size: Vec2, palette: ScenePalette) -> LaserMaterial {
+        let dimensions = self.dimensions(size);
+        LaserMaterial {
+            color: segment_color(self.peak_lightness + SEGMENT_LASER_LIGHTNESS_BOOST, palette)
+                .to_linear(),
+            geometry: Vec4::new(dimensions.x, dimensions.y, 0.0, 0.0),
+        }
+    }
+}
+
+#[derive(Component)]
+struct BackgroundStrip(usize);
+
+#[derive(Clone, Copy)]
+struct PitchFlash {
+    song: Entity,
+    onset: f64,
+    clock: f64,
+    beat_seconds: f64,
+    initial_lightness: f32,
+    peak_lightness: f32,
+}
+
+impl PitchFlash {
+    fn lightness_at(&self, clock: f64) -> f32 {
+        let age = clock - self.onset;
+        if age < 0.0 || age >= self.beat_seconds {
+            return 0.0;
+        }
+        let attack = ATTACK_SECONDS.min(self.beat_seconds * 0.1);
+        if age < attack {
+            self.initial_lightness
+                + (self.peak_lightness - self.initial_lightness) * smoothstep(age / attack)
+        } else {
+            self.peak_lightness * (1.0 - smoothstep((age - attack) / (self.beat_seconds - attack)))
+        }
+    }
+
+    fn advance(&mut self, playback: Option<&MidiPlayback>, delta: f64) {
+        advance_clock(&mut self.clock, playback, delta);
+    }
+}
+
+fn advance_clock(clock: &mut f64, playback: Option<&MidiPlayback>, delta: f64) {
+    if let Some(playback) = playback {
+        if let Some(position) = playback.position_seconds() {
+            *clock = position;
+        }
+    } else {
+        // Let the final flash/laser finish after the audio entity is removed.
+        *clock += delta;
+    }
+}
+
+fn smoothstep(value: f64) -> f32 {
+    let value = value.clamp(0.0, 1.0) as f32;
+    value * value * (3.0 - 2.0 * value)
+}
+
+/// Scale by octave relative to middle C (MIDI 60), whose one-based octave is 6.
+/// All twelve notes within an octave share a peak, including partial end octaves.
+fn octave_lightness(key: u8) -> f32 {
+    (SEGMENT_LIGHTNESS_BASELINE * f32::from(key / 12 + 1) / 6.0).clamp(0.0, 1.0)
+}
+
+fn segment_color(lightness: f32, palette: ScenePalette) -> Color {
+    if lightness <= 0.0 {
+        return Color::BLACK;
+    }
+    let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_srgb());
+    color.lightness = lightness.clamp(0.0, 1.0);
+    let rgb: Srgb<f32> = Srgb::from_color(color);
+    Color::srgb(rgb.red, rgb.green, rgb.blue)
+}
+
+#[derive(Resource, Default)]
+struct PitchFlashes {
+    song: Option<Entity>,
+    hits: [Option<PitchFlash>; PITCH_CLASSES],
+}
+
+impl PitchFlashes {
+    fn sync_song(&mut self, song: Option<Entity>) {
+        if let Some(song) = song
+            && self.song != Some(song)
+        {
+            self.song = Some(song);
+            self.hits.fill(None);
+        }
+    }
+
+    fn accepts_note(&self, note: &MidiNoteEvent, playback: &MidiPlayback) -> bool {
+        self.song == Some(note.song)
+            && note.kind == NoteKind::On
+            && note.channel != DRUM_CHANNEL
+            && playback.is_loudest_at(note.track, note.seconds)
+    }
+
+    fn trigger(&mut self, note: &MidiNoteEvent, playback: &MidiPlayback) {
+        if !self.accepts_note(note, playback) {
+            return;
+        }
+        // Capture this note's visual beat. Future BPM edits affect future hits.
+        let beat_seconds = note.seconds - note.approach_seconds;
+        let clock = playback.position_seconds().unwrap_or(note.seconds);
+        if !beat_seconds.is_finite()
+            || beat_seconds <= 0.0
+            || clock < note.seconds
+            || clock >= note.seconds + beat_seconds
+        {
+            return;
+        }
+        let pitch = usize::from(note.key % PITCH_CLASSES as u8);
+        let peak_lightness = octave_lightness(note.key);
+        if let Some(hit) = &mut self.hits[pitch]
+            && hit.onset == note.seconds
+        {
+            // Chord order must not let a lower octave dim a simultaneous high one.
+            hit.peak_lightness = hit.peak_lightness.max(peak_lightness);
+            return;
+        }
+        let initial_lightness = self.hits[pitch].map_or(0.0, |hit| hit.lightness_at(note.seconds));
+        self.hits[pitch] = Some(PitchFlash {
+            song: note.song,
+            onset: note.seconds,
+            clock,
+            beat_seconds,
+            initial_lightness,
+            peak_lightness,
+        });
+    }
+}
+
+fn setup_background(mut commands: Commands) {
+    for pitch in 0..PITCH_CLASSES {
+        commands.spawn((
+            Name::new(format!("Background pitch class {pitch}")),
+            BackgroundStrip(pitch),
+            Sprite::from_color(Color::BLACK, Vec2::ONE),
+            RenderLayers::layer(2),
+        ));
+    }
+}
+
+fn setup_lasers(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
+    commands.insert_resource(LaserMesh(meshes.add(Rectangle::new(1.0, 1.0))));
+}
+
+fn spawn_lasers(
+    mut commands: Commands,
+    mut notes: MessageReader<MidiNoteEvent>,
+    playbacks: Query<&MidiPlayback>,
+    flashes: Res<PitchFlashes>,
+    mesh: Res<LaserMesh>,
+    mut materials: ResMut<Assets<LaserMaterial>>,
+) {
+    for note in notes.read() {
+        let Ok(playback) = playbacks.get(note.song) else {
+            continue;
+        };
+        if !flashes.accepts_note(note, playback) {
+            continue;
+        }
+        let Some(laser) = PitchLaser::new(note, playback) else {
+            continue;
+        };
+        // Every onset owns its material and clock, even simultaneous/unison notes.
+        commands.spawn((
+            Name::new(format!(
+                "Segment laser: MIDI {} at {:.3}s",
+                note.key, note.seconds
+            )),
+            laser,
+            Mesh2d(mesh.0.clone()),
+            MeshMaterial2d(materials.add(LaserMaterial {
+                color: LinearRgba::NONE,
+                geometry: Vec4::ZERO,
+            })),
+            RenderLayers::layer(2),
+        ));
+    }
+}
+
+fn animate_lasers(
+    mut commands: Commands,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    playbacks: Query<&MidiPlayback>,
+    time: Res<Time<Real>>,
+    scene: (Res<PitchFlashes>, Res<ScenePalette>),
+    mut lasers: Query<(
+        Entity,
+        &mut PitchLaser,
+        &MeshMaterial2d<LaserMaterial>,
+        &mut Transform,
+    )>,
+    mut materials: ResMut<Assets<LaserMaterial>>,
+) {
+    let (flashes, palette) = scene;
+    let size = windows
+        .single()
+        .ok()
+        .map(|window| Vec2::new(window.width(), window.height()));
+    for (entity, mut laser, material, mut transform) in &mut lasers {
+        if flashes.song != Some(laser.song) {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        let playback = playbacks.get(laser.song).ok();
+        laser.advance(playback, time.delta_secs_f64());
+        if laser.progress() >= 1.0 {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        let Some(size) = size else {
+            continue;
+        };
+        *transform = laser.transform(size);
+        if let Some(mut material) = materials.get_mut(&material.0) {
+            let next = laser.material(size, *palette);
+            if material.color != next.color || material.geometry != next.geometry {
+                *material = next;
+            }
+        }
+    }
+}
+
+fn update_flashes(
+    player: Res<MusicPlayer>,
+    playbacks: Query<&MidiPlayback>,
+    mut notes: MessageReader<MidiNoteEvent>,
+    time: Res<Time<Real>>,
+    mut flashes: ResMut<PitchFlashes>,
+) {
+    flashes.sync_song(player.song_entity());
+    for slot in &mut flashes.hits {
+        if let Some(hit) = slot {
+            hit.advance(playbacks.get(hit.song).ok(), time.delta_secs_f64());
+            if hit.clock >= hit.onset + hit.beat_seconds {
+                *slot = None;
+            }
+        }
+    }
+    for note in notes.read() {
+        if let Ok(playback) = playbacks.get(note.song) {
+            flashes.trigger(note, playback);
+        }
+    }
+}
+
+fn draw_background(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    flashes: Res<PitchFlashes>,
+    palette: Res<ScenePalette>,
+    mut strips: Query<(&BackgroundStrip, &mut Sprite, &mut Transform)>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let width = window.width() / PITCH_CLASSES as f32;
+    for (strip, mut sprite, mut transform) in &mut strips {
+        let lightness = flashes.hits[strip.0].map_or(0.0, |hit| hit.lightness_at(hit.clock));
+        let color = segment_color(lightness, *palette);
+        let size = Some(Vec2::new(width, window.height()));
+        if sprite.color != color || sprite.custom_size != size {
+            sprite.color = color;
+            sprite.custom_size = size;
+        }
+        let translation = Vec3::new(
+            -window.width() * 0.5 + (strip.0 as f32 + 0.5) * width,
+            0.0,
+            0.0,
+        );
+        if transform.translation != translation {
+            transform.translation = translation;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::{LoudestTracks, MidiSequence};
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn playback() -> MidiPlayback {
+        MidiPlayback::new(MidiSequence {
+            loudest: vec![
+                LoudestTracks {
+                    seconds: 0.0,
+                    tracks: vec![2, 4],
+                },
+                LoudestTracks {
+                    seconds: 0.5,
+                    tracks: vec![3, 4],
+                },
+            ],
+            ..default()
+        })
+    }
+
+    fn note(seconds: f64, key: u8, track: usize) -> MidiNoteEvent {
+        MidiNoteEvent {
+            song: Entity::from_raw_u32(1).unwrap(),
+            seconds,
+            approach_seconds: seconds - 0.5,
+            end_seconds: Some(seconds + 0.5),
+            track,
+            channel: 1,
+            key,
+            velocity: 100,
+            kind: NoteKind::On,
+        }
+    }
+
+    fn flashes() -> PitchFlashes {
+        PitchFlashes {
+            song: Some(note(0.0, 60, 2).song),
+            ..default()
+        }
+    }
+
+    #[test]
+    fn only_note_ons_from_the_marked_melodic_tracks_trigger_at_their_own_onset() {
+        let playback = playback();
+        let mut flashes = flashes();
+        // Historical membership matters even if these arrive in one slow frame.
+        flashes.trigger(&note(0.0, 60, 2), &playback);
+        flashes.trigger(&note(0.5, 61, 2), &playback);
+        flashes.trigger(&note(0.5, 62, 4), &playback);
+        assert!(flashes.hits[0].is_some());
+        assert!(flashes.hits[1].is_none());
+        assert!(flashes.hits[2].is_some());
+        flashes.trigger(
+            &MidiNoteEvent {
+                kind: NoteKind::Off,
+                ..note(0.5, 63, 4)
+            },
+            &playback,
+        );
+        flashes.trigger(
+            &MidiNoteEvent {
+                channel: DRUM_CHANNEL,
+                ..note(0.5, 64, 4)
+            },
+            &playback,
+        );
+        flashes.trigger(
+            &MidiNoteEvent {
+                song: Entity::PLACEHOLDER,
+                ..note(0.5, 65, 4)
+            },
+            &playback,
+        );
+        assert!(flashes.hits[3..].iter().all(Option::is_none));
+        flashes.trigger(
+            &note(0.5, 66, 4),
+            &MidiPlayback::new(MidiSequence::default()),
+        );
+        assert!(flashes.hits[6].is_none());
+    }
+
+    #[test]
+    fn all_octaves_map_to_the_same_twelve_pitch_classes() {
+        let mut flashes = flashes();
+        for key in 0..=127 {
+            flashes.trigger(&note(0.0, key, 2), &playback());
+            assert!(flashes.hits[usize::from(key % 12)].is_some());
+        }
+        assert!(flashes.hits.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn starting_lightness_increases_by_octave_with_middle_c_as_the_reference() {
+        let mut previous = 0.0;
+        for first_key in (0..=127u8).step_by(12) {
+            let mut flashes = flashes();
+            flashes.trigger(&note(0.0, first_key, 2), &playback());
+            let peak = flashes.hits[0].unwrap().lightness_at(ATTACK_SECONDS);
+            assert!(peak >= previous && (0.0..=1.0).contains(&peak));
+            for key in first_key..=first_key.saturating_add(11).min(127) {
+                flashes.trigger(&note(0.0, key, 2), &playback());
+                assert_eq!(
+                    flashes.hits[usize::from(key % 12)]
+                        .unwrap()
+                        .lightness_at(ATTACK_SECONDS),
+                    peak
+                );
+            }
+            previous = peak;
+        }
+        assert!(
+            (octave_lightness(36) - (SEGMENT_LIGHTNESS_BASELINE * 2.0 / 3.0).clamp(0.0, 1.0)).abs()
+                < 1e-6
+        ); // C2
+        assert_eq!(octave_lightness(60), SEGMENT_LIGHTNESS_BASELINE); // C4
+        assert!(
+            (octave_lightness(84) - (SEGMENT_LIGHTNESS_BASELINE * 4.0 / 3.0).clamp(0.0, 1.0)).abs()
+                < 1e-6
+        ); // C6
+    }
+
+    #[test]
+    fn segment_color_changes_okhsl_lightness_while_preserving_palette_hue_and_saturation() {
+        for palette in ScenePalette::ALL {
+            let reference: Okhsl<f32> = Okhsl::from_color(palette.primary_srgb());
+            for lightness in [0.1, 0.3, SEGMENT_LIGHTNESS_BASELINE, 0.7, 0.9] {
+                let rgb = segment_color(lightness, palette).to_srgba();
+                let actual: Okhsl<f32> = Okhsl::from_color(Srgb::new(rgb.red, rgb.green, rgb.blue));
+                assert!((actual.lightness - lightness).abs() < 0.001);
+                assert!((actual.saturation - reference.saturation).abs() < 0.001);
+                let hue_error = (actual.hue.into_positive_degrees()
+                    - reference.hue.into_positive_degrees()
+                    + 180.0)
+                    .rem_euclid(360.0)
+                    - 180.0;
+                assert!(
+                    hue_error.abs() < 0.05,
+                    "{palette:?}, L={lightness}, hue error={hue_error}"
+                );
+            }
+            assert_eq!(segment_color(0.0, palette), Color::BLACK);
+        }
+    }
+
+    #[test]
+    fn simultaneous_octaves_use_the_brightest_peak_in_either_event_order() {
+        for keys in [[36, 60, 84], [84, 60, 36]] {
+            let mut flashes = flashes();
+            for (index, key) in keys.into_iter().enumerate() {
+                flashes.trigger(
+                    &note(0.0, key, if index % 2 == 0 { 2 } else { 4 }),
+                    &playback(),
+                );
+            }
+            let hit = flashes.hits[0].unwrap();
+            assert_eq!(hit.lightness_at(ATTACK_SECONDS), octave_lightness(84));
+            assert_eq!(hit.lightness_at(0.5), 0.0);
+        }
+    }
+
+    #[test]
+    fn lower_octave_retrigger_eases_to_its_lower_peak_without_a_brightness_cut() {
+        let mut flashes = flashes();
+        flashes.trigger(&note(0.0, 84, 2), &playback());
+        let before = flashes.hits[0].unwrap().lightness_at(0.2);
+        flashes.trigger(&note(0.2, 36, 2), &playback());
+        let hit = flashes.hits[0].unwrap();
+        assert_eq!(hit.lightness_at(0.2), before);
+        assert!(before > octave_lightness(36));
+        assert_eq!(hit.lightness_at(0.22), octave_lightness(36));
+        assert_eq!(hit.lightness_at(0.7), 0.0);
+    }
+
+    #[test]
+    fn flash_attacks_quickly_and_fades_to_black_over_the_captured_beat() {
+        for beat_seconds in [0.15, 0.5, 1.0, 3.0] {
+            let mut flashes = flashes();
+            let note = MidiNoteEvent {
+                approach_seconds: -beat_seconds,
+                ..note(0.0, 60, 2)
+            };
+            flashes.trigger(&note, &playback());
+            let hit = flashes.hits[0].unwrap();
+            let peak = ATTACK_SECONDS.min(beat_seconds * 0.1);
+            assert_eq!(hit.lightness_at(0.0), 0.0);
+            assert_eq!(hit.lightness_at(peak), SEGMENT_LIGHTNESS_BASELINE);
+            assert!(hit.lightness_at(peak * 0.5) > 0.0);
+            assert!(hit.lightness_at(beat_seconds * 0.5) < SEGMENT_LIGHTNESS_BASELINE);
+            assert!(hit.lightness_at(beat_seconds * 0.9) > 0.0);
+            assert_eq!(hit.lightness_at(beat_seconds), 0.0);
+        }
+    }
+
+    #[test]
+    fn repeating_a_pitch_restarts_the_flash_without_cutting_its_brightness() {
+        let mut flashes = flashes();
+        flashes.trigger(&note(0.0, 60, 2), &playback());
+        let previous = flashes.hits[0].unwrap().lightness_at(0.2);
+        flashes.trigger(&note(0.2, 72, 2), &playback());
+        let hit = flashes.hits[0].unwrap();
+        assert_eq!(hit.lightness_at(0.2), previous);
+        assert_eq!(hit.lightness_at(0.22), octave_lightness(72));
+        assert_eq!(hit.lightness_at(0.7), 0.0);
+    }
+
+    #[test]
+    fn flashes_freeze_with_the_audio_finish_after_completion_and_reset_on_replacement() {
+        let mut flashes = flashes();
+        flashes.trigger(&note(0.0, 60, 2), &playback());
+        let hit = flashes.hits[0].as_mut().unwrap();
+        hit.advance(Some(&playback()), 0.1);
+        assert_eq!(hit.clock, 0.0);
+        hit.advance(None, 0.25);
+        assert!(hit.lightness_at(hit.clock) > 0.0);
+        hit.advance(None, 0.25);
+        assert_eq!(hit.lightness_at(hit.clock), 0.0);
+        flashes.sync_song(None);
+        assert!(flashes.hits[0].is_some());
+        flashes.sync_song(Some(Entity::PLACEHOLDER));
+        assert!(flashes.hits.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn background_sprites_cover_the_window_on_the_background_layer_and_resize() {
+        let mut app = App::new();
+        app.insert_resource(flashes())
+            .init_resource::<ScenePalette>();
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: (1200, 600).into(),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let mut hit = PitchFlash {
+            song: note(0.0, 60, 2).song,
+            onset: 0.0,
+            clock: 0.02,
+            beat_seconds: 0.5,
+            initial_lightness: 0.0,
+            peak_lightness: SEGMENT_LIGHTNESS_BASELINE,
+        };
+        app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit);
+        app.world_mut().run_system_once(setup_background).unwrap();
+        for (size, expected_width) in [
+            (Vec2::new(1200.0, 600.0), 100.0),
+            (Vec2::new(2400.0, 900.0), 200.0),
+        ] {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .resolution
+                .set(size.x, size.y);
+            app.world_mut().run_system_once(draw_background).unwrap();
+            let world = app.world_mut();
+            let mut query = world.query::<(&BackgroundStrip, &Sprite, &Transform, &RenderLayers)>();
+            assert_eq!(query.iter(world).count(), 12);
+            for (strip, sprite, transform, layers) in query.iter(world) {
+                assert_eq!(*layers, RenderLayers::layer(2));
+                assert_eq!(sprite.custom_size, Some(Vec2::new(expected_width, size.y)));
+                assert_eq!(
+                    transform.translation.x,
+                    -size.x * 0.5 + (strip.0 as f32 + 0.5) * expected_width
+                );
+                if strip.0 == 0 {
+                    let rgb = sprite.color.to_srgba();
+                    let actual: Okhsl<f32> =
+                        Okhsl::from_color(Srgb::new(rgb.red, rgb.green, rgb.blue));
+                    assert!((actual.lightness - SEGMENT_LIGHTNESS_BASELINE).abs() < 0.001);
+                } else {
+                    assert_eq!(sprite.color.to_linear(), Color::BLACK.to_linear());
+                }
+            }
+        }
+        hit.clock = 0.5;
+        app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit);
+        app.world_mut().run_system_once(draw_background).unwrap();
+        let world = app.world_mut();
+        let mut query = world.query::<(&BackgroundStrip, &Sprite)>();
+        assert!(
+            query
+                .iter(world)
+                .all(|(_, sprite)| sprite.color.to_linear() == Color::BLACK.to_linear())
+        );
+    }
+
+    #[test]
+    fn laser_reaches_its_chosen_screen_edge_at_note_off_independently_of_visual_bpm() {
+        for duration in [0.15, 0.5, 1.0, 3.0] {
+            for beat in [0.25, 1.0] {
+                let mut laser = PitchLaser::new(
+                    &MidiNoteEvent {
+                        end_seconds: Some(duration),
+                        approach_seconds: -beat,
+                        ..note(0.0, 60, 2)
+                    },
+                    &playback(),
+                )
+                .unwrap();
+                laser.height_fraction = 0.5;
+                for pitch in 0..PITCH_CLASSES {
+                    laser.pitch = pitch;
+                    for direction in [LaserDirection::Left, LaserDirection::Right] {
+                        laser.direction = direction;
+                        for size in [Vec2::new(1200.0, 600.0), Vec2::new(2400.0, 900.0)] {
+                            let origin = -size.x * 0.5
+                                + (pitch as f32 + 0.5) * size.x / PITCH_CLASSES as f32;
+                            let edge = direction.sign() * size.x * 0.5;
+                            for progress in [0.0, 0.25, 0.5, 1.0] {
+                                laser.clock = duration * SEGMENT_LASER_DURATION_SCALE * progress;
+                                let transform = laser.transform(size);
+                                let head = transform.transform_point(Vec3::X * 0.5);
+                                assert!(
+                                    (head.x - (origin + (edge - origin) * progress as f32)).abs()
+                                        < 0.001
+                                );
+                                assert!(head.y.abs() < 0.001);
+                                assert!(
+                                    transform.scale.x > 0.0
+                                        && transform.scale.x
+                                            <= size.x / PITCH_CLASSES as f32
+                                                * SEGMENT_LASER_LENGTH_FRACTION
+                                );
+                                assert_eq!(
+                                    transform.scale.y,
+                                    size.y * SEGMENT_LASER_THICKNESS_FRACTION
+                                );
+                            }
+                        }
+                    }
+                }
+                let mut playback = playback();
+                playback.set_visual_bpm(240.0);
+                assert_eq!(
+                    laser.duration_seconds,
+                    duration * SEGMENT_LASER_DURATION_SCALE
+                );
+            }
+        }
+        for end in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert!(
+                PitchLaser::new(
+                    &MidiNoteEvent {
+                        end_seconds: end,
+                        ..note(0.0, 60, 2)
+                    },
+                    &playback()
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn first_six_pitch_classes_shoot_right_and_last_six_shoot_left_in_every_octave() {
+        for key in 0..=127 {
+            let laser = PitchLaser::new(&note(0.0, key, 2), &playback()).unwrap();
+            let expected = match key % 12 {
+                0..=5 => LaserDirection::Right,
+                6..=11 => LaserDirection::Left,
+                _ => unreachable!(),
+            };
+            assert_eq!(laser.direction, expected, "MIDI key {key}");
+        }
+    }
+
+    #[test]
+    fn laser_keeps_its_chosen_height_within_the_note_while_traveling_and_resizing() {
+        let mut laser = PitchLaser::new(&note(0.0, 60, 2), &playback()).unwrap();
+        assert!((0.0..1.0).contains(&laser.height_fraction));
+        for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            laser.height_fraction = fraction;
+            for size in [Vec2::new(1200.0, 600.0), Vec2::new(2400.0, 900.0)] {
+                let limit = size.y * (1.0 - SEGMENT_LASER_THICKNESS_FRACTION) * 0.5;
+                for direction in [LaserDirection::Left, LaserDirection::Right] {
+                    laser.direction = direction;
+                    for progress in [0.0, 0.25, 0.5, 1.0] {
+                        laser.clock = laser.duration_seconds * progress;
+                        let transform = laser.transform(size);
+                        let head = transform.transform_point(Vec3::X * 0.5);
+                        assert!((head.y - (fraction * 2.0 - 1.0) * limit).abs() < 0.001);
+                        assert!(transform.translation.y.abs() <= limit);
+                        assert_eq!(laser.height_fraction, fraction);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_scales_laser_length_and_thickness_with_each_note_dimension() {
+        let mut laser = PitchLaser::new(&note(0.0, 60, 2), &playback()).unwrap();
+        laser.height_fraction = 0.75;
+        let original_size = Vec2::new(1200.0, 600.0);
+        for progress in [0.0, 0.01, 0.5, 1.0] {
+            laser.clock = laser.duration_seconds * progress;
+            let original = laser.transform(original_size);
+            for scale in [
+                Vec2::new(2.0, 1.0),
+                Vec2::new(1.0, 2.0),
+                Vec2::splat(2.0),
+                Vec2::splat(0.5),
+                Vec2::new(0.1, 5.0),
+            ] {
+                let size = original_size * scale;
+                let transform = laser.transform(size);
+                let material = laser.material(size, ScenePalette::Neon);
+                assert!(
+                    (transform.scale.truncate() - original.scale.truncate() * scale)
+                        .abs()
+                        .max_element()
+                        < 0.001
+                );
+                assert!(
+                    (transform.translation.truncate() - original.translation.truncate() * scale)
+                        .abs()
+                        .max_element()
+                        < 0.001
+                );
+                assert_eq!(material.geometry.xy(), transform.scale.truncate());
+                assert_eq!(laser.height_fraction, 0.75);
+                assert_eq!(laser.direction, LaserDirection::Right);
+                assert!((laser.progress() as f64 - progress).abs() < 0.000001);
+            }
+        }
+    }
+
+    #[test]
+    fn laser_boosts_okhsl_lightness_and_retains_each_notes_hue_and_saturation() {
+        for palette in ScenePalette::ALL {
+            let reference: Okhsl<f32> = Okhsl::from_color(palette.primary_srgb());
+            for key in [36, 60, 84, 127] {
+                let laser = PitchLaser::new(&note(0.0, key, 2), &playback()).unwrap();
+                let rgb =
+                    Color::from(laser.material(Vec2::new(100.0, 600.0), palette).color).to_srgba();
+                let actual: Okhsl<f32> = Okhsl::from_color(Srgb::new(rgb.red, rgb.green, rgb.blue));
+                let expected =
+                    (octave_lightness(key) + SEGMENT_LASER_LIGHTNESS_BOOST).clamp(0.0, 1.0);
+                assert!((actual.lightness - expected).abs() < 0.001);
+                if expected > 0.0 && expected < 1.0 {
+                    assert!((actual.saturation - reference.saturation).abs() < 0.001);
+                    let hue_error = (actual.hue.into_positive_degrees()
+                        - reference.hue.into_positive_degrees()
+                        + 180.0)
+                        .rem_euclid(360.0)
+                        - 180.0;
+                    assert!(hue_error.abs() < 0.05, "{palette:?}, MIDI {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_segment_notes_keep_independent_lasers_through_pause_completion_and_replacement() {
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<LaserMaterial>>()
+            .init_resource::<ScenePalette>()
+            .init_resource::<Time<Real>>()
+            .add_message::<MidiNoteEvent>()
+            .add_systems(Update, (spawn_lasers, animate_lasers).chain());
+        let song = app.world_mut().spawn(playback()).id();
+        app.insert_resource(PitchFlashes {
+            song: Some(song),
+            ..default()
+        });
+        app.world_mut().spawn((
+            Window {
+                resolution: (1200, 600).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.world_mut().run_system_once(setup_lasers).unwrap();
+        let hit = |seconds, key| MidiNoteEvent {
+            song,
+            ..note(seconds, key, 2)
+        };
+        app.world_mut().write_message(hit(0.0, 60));
+        app.world_mut().write_message(hit(0.0, 84));
+        for rejected in [
+            MidiNoteEvent {
+                kind: NoteKind::Off,
+                ..hit(0.0, 60)
+            },
+            MidiNoteEvent {
+                channel: DRUM_CHANNEL,
+                ..hit(0.0, 60)
+            },
+            MidiNoteEvent {
+                track: 3,
+                ..hit(0.0, 60)
+            },
+        ] {
+            app.world_mut().write_message(rejected);
+        }
+        app.update();
+        let first: Vec<_> = app
+            .world_mut()
+            .query_filtered::<Entity, With<PitchLaser>>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(first.len(), 2);
+        let directions: Vec<_> = first
+            .iter()
+            .map(|entity| {
+                let laser = app.world().get::<PitchLaser>(*entity).unwrap();
+                (laser.direction, laser.height_fraction)
+            })
+            .collect();
+        for entity in &first {
+            app.world_mut()
+                .get_mut::<PitchLaser>(*entity)
+                .unwrap()
+                .clock = 0.2;
+        }
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_visual_bpm(240.0);
+        app.world_mut().write_message(MidiNoteEvent {
+            approach_seconds: -0.05,
+            end_seconds: Some(0.95),
+            ..hit(0.2, 36)
+        });
+        app.update();
+        for (entity, (direction, height)) in first.iter().zip(directions) {
+            let laser = app.world().get::<PitchLaser>(*entity).unwrap();
+            assert_eq!(laser.direction, direction);
+            assert_eq!(laser.height_fraction, height);
+        }
+        let world = app.world_mut();
+        let lasers: Vec<_> = world
+            .query::<(
+                &PitchLaser,
+                &MeshMaterial2d<LaserMaterial>,
+                &Transform,
+                &RenderLayers,
+            )>()
+            .iter(world)
+            .collect();
+        assert_eq!(lasers.len(), 3);
+        for (laser, material, transform, layers) in &lasers {
+            assert_eq!(laser.pitch, 0);
+            assert_eq!(**layers, RenderLayers::layer(2));
+            let expected_height =
+                (laser.height_fraction - 0.5) * 600.0 * (1.0 - SEGMENT_LASER_THICKNESS_FRACTION);
+            assert!((transform.translation.y - expected_height).abs() < 0.001);
+            assert_eq!(transform.translation.z, 1.0);
+            assert_eq!(transform.scale.y, 600.0 * SEGMENT_LASER_THICKNESS_FRACTION);
+            let tip = transform.transform_point(Vec3::X * 0.5);
+            let edge = laser.direction.sign() * 600.0;
+            let expected_tip = -550.0 + (edge + 550.0) * laser.progress();
+            assert!((tip.x - expected_tip).abs() < 0.001);
+            let uniform = world
+                .resource::<Assets<LaserMaterial>>()
+                .get(&material.0)
+                .unwrap();
+            if laser.onset == 0.0 {
+                assert_eq!(laser.clock, 0.2);
+                assert_eq!(laser.duration_seconds, 0.5 * SEGMENT_LASER_DURATION_SCALE);
+                assert_eq!(uniform.geometry.xy(), transform.scale.truncate());
+            } else {
+                assert_eq!(laser.peak_lightness, octave_lightness(36));
+                assert_eq!(laser.duration_seconds, 0.75 * SEGMENT_LASER_DURATION_SCALE);
+                assert!(uniform.geometry.x > 0.0 && uniform.geometry.x < 0.01);
+            }
+        }
+        assert_ne!(lasers[0].1.0, lasers[1].1.0);
+        assert_ne!(lasers[0].1.0, lasers[2].1.0);
+        // A frozen sampler clock also freezes the laser despite real time passing.
+        let mut paused = playback();
+        paused.set_paused(true, Some(0.2));
+        app.world_mut().entity_mut(song).insert(paused);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.1));
+        app.world_mut().run_system_once(animate_lasers).unwrap();
+        for entity in &first {
+            assert_eq!(app.world().get::<PitchLaser>(*entity).unwrap().clock, 0.2);
+        }
+        app.world_mut().despawn(song);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.2));
+        app.world_mut().run_system_once(animate_lasers).unwrap();
+        assert_eq!(app.world().get::<PitchLaser>(first[0]).unwrap().clock, 0.4);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.1));
+        app.world_mut().run_system_once(animate_lasers).unwrap();
+        for entity in &first {
+            assert!(app.world().get_entity(*entity).is_err());
+        }
+        assert_eq!(
+            app.world_mut()
+                .query::<&PitchLaser>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(1.0));
+        app.world_mut().run_system_once(animate_lasers).unwrap();
+        assert_eq!(
+            app.world_mut()
+                .query::<&PitchLaser>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        // Replacement clears a fresh in-flight laser immediately.
+        let laser = PitchLaser::new(&hit(0.0, 60), &playback()).unwrap();
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<LaserMaterial>>()
+            .add(laser.material(Vec2::ONE, ScenePalette::Neon));
+        let old = app
+            .world_mut()
+            .spawn((laser, MeshMaterial2d(material), Transform::default()))
+            .id();
+        app.world_mut()
+            .resource_mut::<PitchFlashes>()
+            .sync_song(Some(Entity::PLACEHOLDER));
+        app.world_mut().run_system_once(animate_lasers).unwrap();
+        assert!(app.world().get_entity(old).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod gpu {
+        use super::*;
+        use bevy::{
+            app::AppExit,
+            render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
+            window::WindowResizeConstraints,
+            winit::{WinitPlugin, WinitSettings},
+        };
+        use bevy_egui::EguiPlugin;
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        };
+
+        #[derive(Debug)]
+        struct Sample {
+            size: UVec2,
+            edge_glow: f32,
+            toolbar: Srgba,
+            center: Srgba,
+            corner: Srgba,
+            primary: Srgba,
+            artwork_magenta_minimum: f32,
+            laser_pixels: [Srgba; 2],
+            laser_glow: f32,
+            laser_extent: UVec2,
+        }
+
+        #[derive(Resource)]
+        struct Smoke {
+            samples: Arc<Mutex<Vec<Sample>>>,
+            directory: PathBuf,
+            phase: usize,
+            frames: u32,
+            pending: bool,
+            resized: bool,
+            lasers_spawned: bool,
+            started: Instant,
+            changed: Instant,
+        }
+
+        fn laser_probe(size: UVec2, direction: LaserDirection) -> UVec2 {
+            let (pitch, edge, height_fraction) = match direction {
+                LaserDirection::Left => (6, 0.0, 0.25),
+                LaserDirection::Right => (5, size.x as f32, 0.75),
+            };
+            let origin = (pitch as f32 + 0.5) / PITCH_CLASSES as f32 * size.x as f32;
+            let x = origin + (edge - origin) * 0.8
+                - direction.sign() * size.x as f32 / PITCH_CLASSES as f32
+                    * SEGMENT_LASER_LENGTH_FRACTION
+                    * 0.25;
+            let y = size.y as f32 * 0.5
+                - (height_fraction - 0.5)
+                    * size.y as f32
+                    * (1.0 - SEGMENT_LASER_THICKNESS_FRACTION);
+            UVec2::new(x.round() as u32, y.round() as u32)
+        }
+
+        fn capture(
+            event: On<ScreenshotCaptured>,
+            mut smoke: ResMut<Smoke>,
+            windows: Query<&Window, With<PrimaryWindow>>,
+        ) {
+            let size = event.image.size();
+            // Probe just OUTSIDE the first region, far from any artwork.
+            // Bloom must spread its color into this otherwise black pixel.
+            let x = (size.x as f32 / 12.0).ceil() as u32 + 4;
+            let edge = event.image.get_color_at(x, size.y / 8).unwrap().to_srgba();
+            let edge_glow = edge.red.max(edge.green).max(edge.blue);
+            let toolbar = event.image.get_color_at(3, 3).unwrap().to_srgba();
+            // Sample an area around the center so a fully covering star must
+            // hide the dancer gizmos as well as the background meshes.
+            let mut artwork_magenta_minimum = 1.0f32;
+            for y in size.y / 2 - 64..size.y / 2 + 64 {
+                for x in size.x / 2 - 64..size.x / 2 + 64 {
+                    let color = event.image.get_color_at(x, y).unwrap().to_srgba();
+                    artwork_magenta_minimum =
+                        artwork_magenta_minimum.min(color.red).min(color.blue);
+                }
+            }
+            smoke.samples.lock().unwrap().push(Sample {
+                size,
+                edge_glow,
+                toolbar,
+                artwork_magenta_minimum,
+                laser_pixels: [LaserDirection::Left, LaserDirection::Right].map(|direction| {
+                    let probe = laser_probe(size, direction);
+                    event
+                        .image
+                        .get_color_at(probe.x, probe.y)
+                        .unwrap()
+                        .to_srgba()
+                }),
+                laser_glow: {
+                    let scale = windows.single().unwrap().scale_factor();
+                    let probe = laser_probe(size, LaserDirection::Left);
+                    let x = probe.x;
+                    let y = probe.y
+                        + (size.y as f32 * SEGMENT_LASER_THICKNESS_FRACTION * 0.5 + 4.0 * scale)
+                            .ceil() as u32;
+                    let rgb = event.image.get_color_at(x, y).unwrap().to_srgba();
+                    rgb.red.max(rgb.green).max(rgb.blue)
+                },
+                laser_extent: if smoke.phase >= 9 {
+                    // Count the rendered rightward bolt on black, away from
+                    // artwork/UI, so a fixed-pixel implementation fails resize.
+                    let probe = laser_probe(size, LaserDirection::Right);
+                    let bright = |x, y| {
+                        let rgb = event.image.get_color_at(x, y).unwrap().to_srgba();
+                        rgb.red.max(rgb.green).max(rgb.blue) > 0.05
+                    };
+                    let width = (size.x * 3 / 4..size.x)
+                        .filter(|&x| bright(x, probe.y))
+                        .count() as u32;
+                    let margin =
+                        (size.y as f32 * SEGMENT_LASER_THICKNESS_FRACTION * 2.0).ceil() as u32;
+                    let height = (probe.y.saturating_sub(margin)..(probe.y + margin).min(size.y))
+                        .filter(|&y| bright(probe.x, y))
+                        .count() as u32;
+                    UVec2::new(width, height)
+                } else {
+                    UVec2::ZERO
+                },
+                center: event
+                    .image
+                    .get_color_at(size.x / 2, size.y / 2)
+                    .unwrap()
+                    .to_srgba(),
+                corner: event
+                    .image
+                    .get_color_at(size.x - 8, size.y - 32)
+                    .unwrap()
+                    .to_srgba(),
+                primary: event
+                    .image
+                    .get_color_at(size.x / 24, size.y / 8)
+                    .unwrap()
+                    .to_srgba(),
+            });
+            smoke.phase += 1;
+            smoke.frames = 0;
+            smoke.pending = false;
+            smoke.changed = Instant::now();
+        }
+
+        fn drive(
+            mut commands: Commands,
+            mut smoke: ResMut<Smoke>,
+            mut settings: ResMut<crate::settings::VisualSettings>,
+            mut windows: Query<&mut Window, With<PrimaryWindow>>,
+            mut exit: MessageWriter<AppExit>,
+            mut theme: ResMut<crate::scene_theme::StageTheme>,
+            laser_assets: (Res<LaserMesh>, ResMut<Assets<LaserMaterial>>),
+        ) {
+            assert!(
+                smoke.started.elapsed() < Duration::from_secs(60),
+                "GPU capture timed out"
+            );
+            if smoke.phase == 12 {
+                exit.write(AppExit::Success);
+                return;
+            }
+            settings.bloom_amount =
+                [0.0, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.5][smoke.phase];
+            if (4..9).contains(&smoke.phase) {
+                theme.preview_wipe(
+                    ScenePalette::Neon,
+                    [0.08, 0.25, 0.55, 0.775, 1.0][smoke.phase - 4],
+                );
+            }
+            if smoke.phase == 3 && !smoke.resized {
+                let mut window = windows.single_mut().unwrap();
+                window.resize_constraints = constraints(720.0, 480.0);
+                window.resolution.set(720.0, 480.0);
+                smoke.resized = true;
+            }
+            if smoke.phase == 9 && !smoke.lasers_spawned {
+                let (mesh, mut materials) = laser_assets;
+                for (direction, key) in [(LaserDirection::Left, 66), (LaserDirection::Right, 41)] {
+                    let laser = PitchLaser {
+                        pitch: usize::from(key % PITCH_CLASSES as u8),
+                        direction,
+                        height_fraction: match direction {
+                            LaserDirection::Left => 0.25,
+                            LaserDirection::Right => 0.75,
+                        },
+                        song: Entity::PLACEHOLDER,
+                        onset: 0.0,
+                        // Hold both lasers still while capturing actual GPU output.
+                        clock: f64::MAX * 0.8,
+                        duration_seconds: f64::MAX,
+                        peak_lightness: octave_lightness(key),
+                    };
+                    let material = materials.add(laser.material(Vec2::ONE, ScenePalette::Aurora));
+                    commands.spawn((
+                        laser,
+                        Mesh2d(mesh.0.clone()),
+                        MeshMaterial2d(material),
+                        RenderLayers::layer(2),
+                    ));
+                }
+                smoke.lasers_spawned = true;
+            }
+            if smoke.phase == 10 && smoke.resized {
+                let mut window = windows.single_mut().unwrap();
+                window.resize_constraints = constraints(960.0, 600.0);
+                window.resolution.set(960.0, 600.0);
+                smoke.resized = false;
+            }
+            smoke.frames += 1;
+            let delay = match smoke.phase {
+                0 => 2,
+                8 => 3,
+                _ => 1,
+            };
+            if !smoke.pending
+                && smoke.frames >= 32
+                && smoke.changed.elapsed() >= Duration::from_secs(delay)
+            {
+                smoke.pending = true;
+                let path = smoke
+                    .directory
+                    .join(format!("scene-bloom-{}.png", smoke.phase));
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(save_to_disk(path))
+                    .observe(capture);
+            }
+        }
+
+        fn constraints(width: f32, height: f32) -> WindowResizeConstraints {
+            WindowResizeConstraints {
+                min_width: width,
+                max_width: width,
+                min_height: height,
+                max_height: height,
+            }
+        }
+
+        #[test]
+        #[ignore = "opens a native window and requires a working display/GPU"]
+        fn scene_bloom_includes_segments_keeps_toolbar_crisp_and_survives_resize() {
+            let directory = std::env::var_os("OSCILI_RENDER_SMOKE_DIR").map_or_else(
+                || std::env::temp_dir().join(format!("oscili-bloom-smoke-{}", std::process::id())),
+                PathBuf::from,
+            );
+            std::fs::create_dir_all(&directory).unwrap();
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            let mut flashes = PitchFlashes {
+                song: Some(Entity::PLACEHOLDER),
+                ..default()
+            };
+            // Hold a real background sprite at its peak throughout the captures.
+            flashes.hits[0] = Some(PitchFlash {
+                song: Entity::PLACEHOLDER,
+                onset: 0.0,
+                clock: 0.02,
+                beat_seconds: f64::MAX,
+                initial_lightness: 0.0,
+                peak_lightness: SEGMENT_LIGHTNESS_BASELINE,
+            });
+            let now = Instant::now();
+            let mut app = App::new();
+            app.insert_resource(ClearColor(Color::BLACK))
+                .insert_resource(flashes)
+                .insert_resource(Smoke {
+                    samples: samples.clone(),
+                    directory: directory.clone(),
+                    phase: 0,
+                    frames: 0,
+                    pending: false,
+                    resized: false,
+                    lasers_spawned: false,
+                    started: now,
+                    changed: now,
+                })
+                .insert_resource(WinitSettings::continuous())
+                .add_plugins((
+                    DefaultPlugins
+                        .set(WindowPlugin {
+                            primary_window: Some(Window {
+                                title: "Oscili bloom verification".into(),
+                                resolution: (960, 600).into(),
+                                resize_constraints: constraints(960.0, 600.0),
+                                ..default()
+                            }),
+                            ..default()
+                        })
+                        .set(WinitPlugin {
+                            run_on_any_thread: true,
+                        }),
+                    EguiPlugin::default(),
+                    crate::settings::VisualSettingsPlugin,
+                    crate::bloom::SceneBloomPlugin,
+                    crate::player::MusicPlayerPlugin,
+                    crate::midi_playback::MidiPlaybackPlugin,
+                    crate::scene_theme::SceneThemePlugin,
+                    PitchBackgroundPlugin,
+                    crate::visualizer::VisualizerPlugin,
+                    crate::dancer::DancerPlugin,
+                ))
+                .add_systems(PreUpdate, drive)
+                .add_systems(
+                    bevy_egui::EguiPrimaryContextPass,
+                    crate::toolbar.run_if(crate::toolbars_visible),
+                );
+            crate::configure_frame_schedules(&mut app);
+            app.world_mut()
+                .resource_mut::<crate::settings::VisualSettings>()
+                .bloom_amount = 0.0;
+            assert!(app.run().is_success());
+            let samples = samples.lock().unwrap();
+            assert_eq!(samples.len(), 12);
+            for sample in &samples[9..11] {
+                assert_eq!(
+                    sample.edge_glow, 0.0,
+                    "unexpected glow far from the lasers: {sample:?}"
+                );
+                assert_eq!(
+                    sample.laser_glow, 0.0,
+                    "laser must stay thin without bloom: {sample:?}"
+                );
+                for (pixel, key) in sample.laser_pixels.iter().zip([66, 41]) {
+                    let expected = segment_color(
+                        octave_lightness(key) + SEGMENT_LASER_LIGHTNESS_BOOST,
+                        ScenePalette::Aurora,
+                    )
+                    .to_srgba();
+                    assert!(
+                        (pixel.red - expected.red).abs() < 0.02
+                            && (pixel.green - expected.green).abs() < 0.02
+                            && (pixel.blue - expected.blue).abs() < 0.02,
+                        "both independent lasers must survive with their own octave lightness: {sample:?}, expected {expected:?}"
+                    );
+                }
+            }
+            assert_ne!(samples[9].size, samples[10].size);
+            let resize_scale = samples[10].size.as_vec2() / samples[9].size.as_vec2();
+            let expected_extent = samples[9].laser_extent.as_vec2() * resize_scale;
+            let actual_extent = samples[10].laser_extent.as_vec2();
+            assert!(
+                (actual_extent - expected_extent).abs().max_element() <= 2.0,
+                "laser dimensions must scale with the note strips: {:?} -> {:?}, expected {expected_extent:?}",
+                samples[9],
+                samples[10]
+            );
+            assert!(samples[11].laser_glow > 0.0, "lasers must feed scene bloom");
+            assert_eq!(samples[0].edge_glow, 0.0);
+            assert!(
+                samples[1].edge_glow > samples[0].edge_glow,
+                "background must feed bloom: {samples:?}"
+            );
+            assert!(samples[2].edge_glow >= samples[1].edge_glow);
+            assert_eq!(samples[0].toolbar, samples[1].toolbar);
+            assert_eq!(samples[0].toolbar, samples[2].toolbar);
+            assert_ne!(samples[0].size, samples[3].size);
+            assert!(samples[3].edge_glow > 0.0);
+            // At the start of growth, the star is visible but still translucent.
+            for channel in [samples[4].center.red, samples[4].center.blue] {
+                assert!(
+                    (0.1..0.9).contains(&channel),
+                    "star must fade in: {samples:?}"
+                );
+            }
+            // Mid-growth and mid-fade must remain visibly translucent even
+            // with the HDR peak. Neon's outgoing color 2 (hot pink) must persist after
+            // switching the scene to Aurora, including the covering fade-out.
+            for sample in [&samples[5], &samples[7]] {
+                for channel in [sample.center.red, sample.center.blue] {
+                    assert!(
+                        (0.4..0.9).contains(&channel),
+                        "star fade clipped: {sample:?}"
+                    );
+                }
+            }
+            assert!(samples[4].center.red > samples[4].center.green);
+            assert!(samples[5].center.green < 0.35);
+            assert!(
+                samples[7].corner.red > samples[7].corner.blue && samples[7].corner.green < 0.35,
+                "fade-out must retain Neon's hot pink: {:?}",
+                samples[7]
+            );
+            assert!(samples[5].center.red > samples[4].center.red);
+            assert!(samples[5].corner.blue < 0.1); // Growing star has not covered the screen yet.
+            assert!(
+                samples[6].corner.red > 0.9
+                    && samples[6].corner.green < 0.95
+                    && samples[6].corner.blue > 0.9
+            );
+            assert!(samples[6].artwork_magenta_minimum > 0.9);
+            for (sample, palette) in [(0, ScenePalette::Neon), (8, ScenePalette::Aurora)] {
+                let expected = segment_color(SEGMENT_LIGHTNESS_BASELINE, palette).to_srgba();
+                let actual = samples[sample].primary;
+                assert!((actual.red - expected.red).abs() < 0.005);
+                assert!((actual.green - expected.green).abs() < 0.005);
+                assert!((actual.blue - expected.blue).abs() < 0.005);
+            }
+            assert!(
+                samples
+                    .iter()
+                    .all(|sample| sample.toolbar == samples[0].toolbar)
+            );
+            println!(
+                "Native scene bloom verified: {samples:?}; screenshots: {}",
+                directory.display()
+            );
+        }
+    }
+}

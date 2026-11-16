@@ -1,0 +1,719 @@
+# Working on Oscili
+
+Oscili is a native Bevy music visualizer. It plays a user-selected song, reads a
+same-basename MIDI companion, and synchronizes geometric note shapes and an
+interpolated outline dancer to the audio. This guide covers the whole workspace.
+Use the source for exact implementation details and [README.md](README.md) for
+user-facing documentation. Keep both documents aligned when changing behavior.
+
+## Build and run
+
+- The root package and sole active workspace member is `oscili-bevy` (Rust 2024).
+  BPM estimation is an offline Python tool, not a native Rust/C++ dependency.
+- `rust-toolchain.toml` selects **nightly**, with rustfmt and Clippy. Nightly,
+  Bevy's **`debug` and `dynamic_linking` features**, and the unstable parallel
+  compiler frontend are explicit user requirements; retain them.
+- Use `RUSTFLAGS="-Z threads=22"` and `cargo +nightly` explicitly for running,
+  checking, testing, and linting. Pass `--features "bevy/dynamic_linking bevy/debug"`
+  as shown below. These commands override the older 16-thread rustflags in
+  `.cargo/config.toml`; do not rely on plain Cargo commands or `cargo dev`.
+- Bevy resolves to **0.19.1** in `Cargo.lock`; `bevy_seedling` 0.8 and
+  `bevy_egui` 0.42 are the matching integrations. Bevy defaults are disabled;
+  enabled features are `2d`, `3d`, `ui`, `debug`, and `dynamic_linking`.
+  Seedling replaces Bevy's built-in audio. Consult APIs/examples for the locked
+  Bevy version rather than a newer registry checkout.
+- Use the normal native Bevy platform toolchain (Xcode Command Line Tools on
+  macOS). Python is only used offline: Essentia tempo estimation, dance extraction,
+  SongFormer markers, and transcription. The app does not compile or link the
+  retired native tempo bindings. Initialize `tools/tsumugi` before processing songs.
+- Development code uses optimization level 1; dependencies use level 3. Initial
+  Bevy builds are slow and disk-heavy. Do not routinely clean `target`; the prior
+  request to clean it was part of initial environment setup.
+- The native app uses `WinitSettings::continuous()` and `AutoNoVsync`, including
+  when unfocused. Preserve the platform presentation fallback. All visuals are
+  2D, so `PbrPlugin` is disabled at runtime to skip unused 3D rendering systems;
+  retain the explicitly required Cargo features. The startup adapter log is the
+  source of truth for GPU selection. On hybrid Linux machines, an inherited
+  `MESA_VK_DEVICE_SELECT` can force integrated graphics.
+- `configure_frame_schedules` selects Bevy's `SingleThreadedExecutor` for
+  `PreUpdate`, `Update`, `PostUpdate`, and `Render` preparation. The short systems
+  in this scene benefit from avoiding worker dispatch overhead. This does not
+  disable the separate pipelined render thread, audio thread, async task pools,
+  native offline parallel analysis, or the required parallel compiler frontend.
+  Retain system ordering and deferred-command visibility. Rebenchmark this
+  choice if the scene grows substantially; the playback benchmark can restore
+  the former executors with `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1`.
+
+Run from the workspace root:
+
+```sh
+GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive tools/tsumugi
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug"
+```
+
+Checks for implementation changes:
+
+```sh
+cargo fmt --check
+RUSTFLAGS="-Z threads=22" cargo +nightly check --all-targets --features "bevy/dynamic_linking bevy/debug"
+RUSTFLAGS="-Z threads=22" cargo +nightly test --features "bevy/dynamic_linking bevy/debug"
+RUSTFLAGS="-Z threads=22" cargo +nightly clippy --all-targets --features "bevy/dynamic_linking bevy/debug"
+# Optimized executable:
+cargo build --release
+```
+
+Use `--offline` when the dependencies are cached; omit it when fetching missing
+dependencies intentionally. Add `--workspace` for workspace-wide checks, and keep `Cargo.lock` changes intentional. Documentation-only edits
+do not need a Bevy rebuild. Oscili is a native windowed visualizer; the terminal
+game's `text::tests` filter and Q/T controls do not apply here.
+
+## Source map
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | App/plugin composition, File menu, Full outline toggle, Settings button, status and manual BPM control |
+| `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Essentia/SongFormer analysis and merge orchestration |
+| `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
+| `src/background.rs` | Twelve C–B regions, dominant-note flashes, independent horizontal lasers and resizing |
+| `src/background_laser.wgsl` | Embedded antialiased laser bolt shader with a fading tail |
+| `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
+| `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, regional pitch ranges and approach/preroll calculation |
+| `src/midi_playback.rs` | Audio clock, approach/onset messages, held note entities, whole-song drum pitch baseline |
+| `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
+| `src/visualizer.rs` | Pitch colors, bass/drum classification, triangles/diamonds, expanding circles/polygons and stroke reactions |
+| `src/dancer.rs` | Embedded clip validation, interpolated animation, musical clock and bass lightness response |
+| `src/bloom.rs` | All three HDR cameras, whole-scene bloom, compositing and live bloom amount |
+| `src/settings.rs` | Session-only playback/visual settings resource and panel |
+| `tools/estimate_bpm.py` | Offline Essentia TempoCNN BPM estimation and JSON output |
+| `tools/extract_dance.py` | Offline video-to-vector animation authoring |
+| `tools/mark_song_segments.py` | Offline SongFormer inference and tempo-aware MIDI segment markers |
+| `tools/predict_stem_velocity.py` | Explicit Tsumugi MIDI/audio stem pairing and velocity-only template export |
+| `tools/render_loudest_stems.py` | Offline audio mix of the melodic stems selected by processed MIDI loudest markers |
+| `tools/tsumugi/` | Pinned upstream uv project for specialized transcription and velocity prediction |
+| `assets/animations/anime-dancing.json` | Baked animation embedded in the executable with `include_str!` |
+
+## Loading and playback
+
+- The CLI `process <file>` merges piano, drums, guitar, vocals, other and bass into
+  `songs/<basename>/<basename>.mid` beside the copied song after successful
+  processing. `midi::merge_transcriptions` preserves independent source timing
+  on a shared high-resolution clock and assigns drum channel messages to
+  zero-based channel 9. Each of the six stems becomes one named instrument
+  track; the conductor and SongFormer tracks are separate and do not count
+  toward the maximum six instrument tracks. `StemRouting::ElectricGuitar`
+  consolidates guitar into Electric Guitar (clean), zero-based GM program 27.
+  `StemRouting::VocalHarmony` consolidates vocals into Vocal Harmony using
+  Choir Aahs, program 52. `StemRouting::SynthBass` consolidates all bass-stem
+  tracks/channels onto one named Synth Bass 1 track/channel (zero-based GM program
+  38); `StemRouting::SynthLead` does the same for the other stem as Lead 1 (square)
+  (program 80). Emit bank 0 and the fixed program at tick zero, discarding source
+  program/bank selections and instrument names. Preserve every note's pitch,
+  velocity and original seconds, including sequential track offsets and tempo
+  maps. Guitar, vocals, bass and other each use one melodic channel.
+  `StemRouting::Piano` and `StemRouting::Drums` also consolidate source tracks
+  into one named Piano/Drums track, retaining source instruments and controllers.
+  Piano source channels are remapped onto distinct melodic channels; more
+  than 15 melodic channels is an explicit merge error. Preserve source velocities.
+  Cached transcriptions are reused;
+  the merged companion is regenerated. `Process` invokes
+  `uv run --project <checkout>/tools --extra xpu --locked python
+  <checkout>/tools/estimate_bpm.py SONG` for validated BPM JSON, then embeds a
+  standard Tempo meta event at tick zero. Convert original seconds to ticks using
+  that rounded microseconds-per-beat value and PPQ 1920, preserving both note
+  and marker seconds. Store Tempo and TimeSignature events only in the first
+  track. Deduplicate stem signatures while preserving genuine changes on the
+  merged clock; supply 4/4 at tick zero if absent. Conflicting simultaneous
+  signatures are an explicit merge error. BPM analysis reruns with cached stems;
+  failures leave the previous merged companion untouched. Before merging,
+  `Process` also invokes
+  `uv run --project <checkout>/tools --extra xpu --locked python
+  <checkout>/tools/mark_song_segments.py SONG --json` on the copied full song.
+  It parses the returned start/end/label array and passes sections to the merge,
+  which inserts a dedicated Marker meta-event track using the shared clock.
+  Section analysis runs again even when transcriptions are cached; failures
+  leave the previous merged MIDI untouched. The source tools project must be
+  available at the build's `CARGO_MANIFEST_DIR`.
+- `Process` also reruns native stem loudness analysis before merging, using
+  `symphonium` for decoding (WAV, FLAC, MP3 and Ogg) and `rayon` to decode and
+  summarize only four stems (piano, guitar, other, bass) in parallel. Exclude
+  drums and vocals from decoding, ranking, comparison duration and `loudest`
+  marker selection; retain original source stem indices for MIDI routing.
+  All six stems still undergo transcription and merging. `LOUDNESS_INTERVAL_BEATS`
+  in `src/process.rs` controls the comparison interval, default `1.0` quarter-note
+  beat; fractional intervals are supported down to one merged MIDI tick and
+  at least one native audio sample. Use the same rounded microseconds-per-beat
+  as the merged MIDI, starting at time zero without trimming leading silence.
+  Apply BS.1770 K-weighting (shelf followed by RLB high-pass) independently to
+  each channel using `biquad::DirectForm2Transposed<f64>`, with coefficients
+  calculated at the native sample rate (minimum 3364 Hz). Retain filter state
+  across beat boundaries from time zero. Compare linear mean-square filtered
+  amplitude across samples and channels without normalizing stems or downmixing
+  stereo before squaring. Use beat intervals without decibel conversion,
+  loudness gating or standard LUFS measurement windows.
+  Pad shorter stems with silence through the longest eligible stem; include its
+  final partial interval. Exact ties use piano, guitar, other, bass
+  order, including silence. At the first interval and each change of pair
+  membership, insert one `MetaMessage::Marker(b"loudest")` into EACH selected
+  stem at that interval's starting beat. Rank swaps within the pair emit nothing.
+  Each stem's marker goes on its single consolidated instrument track, so
+  each change emits exactly two markers alongside all notes for those stems. Retain
+  source events, velocities, timing and SongFormer markers; markers after a
+  track's source end must precede its sole EndOfTrack. No exit markers are
+  emitted; consumers use the most recent simultaneous pair. Loudness/decode
+  failures preserve the previous merged companion. No Python loudness helper
+  or playback-time audio analysis is used. Playback consumes `loudest` markers
+  for the background flashes and SongFormer section markers for scene transitions.
+- `tools/render_loudest_stems.py SONG [MIDI]` renders the cached audio selected by
+  `loudest` markers, using generated instrument track names rather than channels
+  or track positions. MIDI defaults to the same-basename companion beside SONG;
+  cached `<song>_(<stem>)_BS-Roformer-SW` audio defaults to the MIDI directory
+  (`--stems-dir` overrides it). Require two distinct melodic stems per marker
+  tick, starting at tick zero; each pair replaces the previous pair until the
+  next change or the song's end. Drums are excluded. Older vocal selections are
+  supported; reprocess to exclude vocals from generated selections. Use the full
+  MIDI tempo map or SMPTE clock and round boundaries to samples, without crossfades
+  or inference.
+  Default output is `<song>.loudest.wav` beside MIDI, overridable with `--output`.
+  Write float32 WAV without normalization or integer clipping; retain original
+  stem gains and summed peaks. Match song duration, sample rate and channel count,
+  resampling and converting mono/stereo as needed; pad short stems with silence.
+  Preserve leading silence. Hold the mix and one stem in memory. Protect all
+  inputs and atomically replace the destination only after successful rendering.
+  Missing/malformed markers require reprocessing. Tests use generated audio/MIDI
+  without downloads: `uv run --project tools --extra xpu --locked python -m
+  unittest discover -s tools -p 'test_render_loudest_stems.py'`.
+- `src/process.rs` syncs the pinned `tools/tsumugi` project with `uv sync --locked`
+  on every processing run, then invokes its modules with
+  `uv run --locked --no-sync python` from the submodule directory. Use upstream's
+  `guitar_v1_5`, `vocal_harmony_v1_5`, `other_v1_5`, and `bass_v2` for the matching
+  separated stems. Keep Transkun for piano and ADToF for drums. Only the four
+  Tsumugi outputs undergo velocity prediction; **piano/drum velocities must not
+  be re-predicted**. `tools/predict_stem_velocity.py` calls upstream's explicit
+  stem mapping API with `template_midi_path`, avoiding track-name stem guesses
+  and preserving note structure. Empty-note MIDI is copied without prediction.
+  Raw `.mid` and derived `.velocity.mid` files are cached separately. Missing
+  stems trigger separation across all six stems. A new Tsumugi transcription
+  invalidates its velocity result. Validate temporary MIDI before renaming it
+  into the cache; failed subprocesses must not leave a reusable partial MIDI.
+- Tsumugi is pinned at `eba1c7d05e4d6a53cc4e8916d742d9623a3fdc38` in the user's
+  submodule addition. Keep the gitlink, upstream sources, dependencies and lockfile
+  unchanged for routine app integration. Its separate Python 3.12 environment
+  uses upstream CUDA/MPS/CPU auto selection, independent of SongFormer's XPU
+  environment. Checkpoints auto-download to its ignored `checkpoints/` directory.
+- File → Play… opens an asynchronous native picker for MP3, WAV, Ogg/Vorbis, and
+  FLAC, starting in `std::env::current_dir()` at the time it is opened. If the
+  working directory cannot be resolved, retain the platform's default directory.
+  Construction of the macOS dialog must happen on the main thread:
+  `toolbar` has `NonSendMarker` for this reason. Preserve it.
+- `AssetPlugin` defaults to `UnapprovedPathMode::Deny`. Only the explicitly chosen
+  absolute file path uses `load_builder().override_unapproved()`; do not globally
+  allow arbitrary asset paths.
+- Loading and analysis complete before replacing the old song. Canceling the
+  picker or failing to load audio leaves the old song playing. Missing or bad
+  MIDI reports a status but still allows audio-only playback and dancing.
+- Space toggles pause/resume for the current song in `MusicPlayerSystems`, even
+  in fullscreen; ignore it while egui wants keyboard input. A held key toggles
+  only once. Keep the song entity and held MIDI notes while paused. The status
+  displays `Paused`. The session-only `VisualSettings::start_songs_paused` toggle
+  defaults to false and applies when the next song finishes loading, including
+  audio-only songs; editing it does not pause or resume the current song.
+- Companion lookup tries `.mid`, `.midi`, `.MID`, then `.MIDI` in the song's
+  directory with the same basename. File I/O and expensive analysis stay off the
+  render/audio thread. Playback reads BPM from MIDI and performs no tempo analysis.
+- New songs clear the previous transient geometry and note entities.
+  On natural completion, existing expanding shapes finish;
+  the animated dancer holds its last pose.
+- UI runs on `EguiPrimaryContextPass`. `SettingsUi` groups resource parameters;
+  keep systems within strict Clippy's argument-count limit. The custom egui
+  viewport contains top/bottom panels without an opaque full-screen UI fill.
+  Run `toolbar` only when `toolbars_visible` permits it: both toolbars and an open
+  Settings panel hide in fullscreen and return afterward. Check both Bevy's
+  `WindowMode` and the native winit fullscreen state, since window-manager
+  fullscreen changes need not update Bevy's mode. Native window access stays on
+  the main thread via `NonSendMarker`.
+
+## Audio, MIDI and musical timing
+
+These clocks have different jobs; preserve that distinction:
+
+1. `midly` converts the MIDI's ticks into original **seconds**, including its
+   tempo map. Parallel tracks share timing; sequential tracks concatenate;
+   SMPTE is supported. Zero-velocity NoteOn becomes NoteOff.
+2. The first explicit **MIDI BPM** determines visual beat length, triangle lead
+   time, and dancer speed. At runtime, double it once if below 100 BPM; values
+   at or above 100 BPM stay unchanged. `process` embeds the Essentia estimate into
+   the merged companion. The merger converts notes/markers from their original
+   seconds to the detected-tempo clock; never merely replace a Tempo event or rescale note
+   seconds using a detected or manually entered BPM.
+3. Seedling's actual sampler playhead drives event dispatch and animation. Use
+   `Sampler::try_playhead_seconds()` while playing, not wall-clock time since a
+   user clicked Play. The audio clock also schedules visual preroll.
+
+`tools/estimate_bpm.py` uses Essentia `TempoCNN` with the official
+`deeptemp-k16-3.pb`, majority aggregation, and `lastPatchMode="repeat"` to retain
+the final partial patch. `MonoLoader` downmixes/resamples to 11,025 Hz. Trim only
+leading samples below −80 dBFS (`0.0001`), then analyze through the song's end.
+Reject empty/silent/nonfinite audio, invalid global/local BPM, and missing or
+invalid local probabilities. JSON is `{"bpm": ..., "confidence": ..., "device": ...}`;
+confidence is the mean local prediction probability, not calibrated song confidence.
+Stdout contains only JSON; diagnostics go to stderr. Do not restore the short
+middle-of-song loop experiment or the retired loop classifier. No Python,
+sample downmix, or tempo task runs during playback.
+
+The default graph downloads on first use to ignored `tools/checkpoints/tempocnn/`.
+Validate its pinned SHA-256 and atomically replace the cached file; failed or
+partial downloads must not become reusable weights. `--model PATH` overrides the
+cache with a local TempoCNN graph. Keep tests independent of model downloads.
+
+CUDA is preferred in `--device auto`; `--device cuda` requires it, and
+`--device cpu` hides GPUs. Probe devices through Essentia's bundled TensorFlow C
+API, not the separate XPU/CUDA capabilities of PyTorch. On Linux, expose the
+locked NVIDIA wheel library directories via one re-exec before loading TF.
+Preserve `CUDA_VISIBLE_DEVICES` except for explicit CPU mode. TensorFlow's default
+placement runs supported kernels on the registered CUDA device. The JSON reports
+`cuda` or `cpu`; do not claim CUDA when TF could not register a GPU.
+
+`MidiSequence::bpm` records the unmodified first explicit Tempo meta event; notes
+retain the original tempo map/SMPTE timing in seconds. The player doubles MIDI BPM
+below 100 once when selecting the runtime visual tempo, without changing the MIDI file,
+processing output, or note/marker timestamps. No explicit tempo, absent MIDI, or
+invalid MIDI uses 120 BPM for visuals; audio-only songs still dance. The toolbar
+permits manual 20–400 BPM without doubling manual entries, and displays the
+effective visual BPM with `MIDI tempo`, `fallback`, or `manual`.
+Existing merged files need reprocessing to replace their old 120 BPM clock.
+
+`MidiSequence::loudest` groups simultaneous exact `Marker(b"loudest")` events
+into a track-selection timeline in original audio seconds. Use the tempo map,
+SMPTE clock and sequential offsets exactly as for notes. Selection at a note's
+own onset includes markers at that instant, regardless of source track/event
+ordering; a later group replaces the whole selection. Never use the current
+frame's selection for older notes caught up after a hitch. Manual BPM edits do
+not move this timeline. Missing markers mean no dominant-track background hits.
+
+`MidiPlayback::schedule_start` gives even notes at time zero a full beat of visual
+preroll before sound begins. Changing BPM changes future launch times and dancer
+speed without replaying events or changing an in-flight triangle's deadline.
+`update_song_playback` gates `PlaybackSettings::play` on the unpaused audio-clock
+deadline, rather than queuing a future play event that could bypass a pause.
+Pausing freezes MIDI dispatch and its visual position; if the lead-in is still
+active, shift the audio-start deadline by the paused duration when resuming.
+After audio starts, resume from the sampler's existing playhead without seeking
+or resetting MIDI cursors. Geometry, pitch flashes and scene wipes keep using
+the frozen MIDI position. Freeze both dancer motion and bass-flash decay too.
+
+The update order is `MusicPlayerSystems` → `MidiPlaybackSystems` →
+`SceneThemeSystems` → background, visualizer and dancer system chains.
+Preserve ordering and deferred-command visibility when
+refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
+`MessageWriter`, `add_message`), rather than the older Events API.
+
+- `MidiNoteApproachEvent` arrives one visual beat before each note-on.
+- `MidiNoteEvent` carries song entity, onset seconds, approach seconds, optional
+  matching note-off `end_seconds`, track, zero-based channel, key, velocity and
+  On/Off kind. `MidiPlayback` caches releases by original event index using a FIFO
+  per `(track, channel, key)`, matching held-voice release semantics even for
+  simultaneous identical notes. Both onset and approach messages retain the
+  release time; BPM edits only change approaches. Unmatched onsets and note-off
+  messages have no end time.
+- `MidiSongStageEvent` carries song entity, original stage seconds and label.
+  Dispatch it once at the sampler deadline, before note messages.
+- `MidiNoteEntity` represents a held voice, parented to the song. A deque per
+  `(track, channel, key)` handles overlapping repetitions correctly. NoteOff
+  releases the matching held voice; removal of the song cleans up its children.
+
+## Geometric visuals and colors
+
+- The normal background is black. There is no persistent idle center circle;
+  circles appear only for melodic bass note bursts.
+- `PitchBackgroundPlugin` owns 12 persistent solid sprites on render layer 2,
+  with equal-width vertical regions from C to B (chromatic order, key modulo 12).
+  Do not draw divider lines or pitch labels. On a dominant melodic track's
+  NoteOn, flash that region in the current palette's first color.
+  Octave sets the starting/peak OKHSL lightness,
+  retaining the palette hue and saturation. Use `palette` for conversion;
+  do not scale the sRGB red channel. `SEGMENT_LIGHTNESS_BASELINE` in
+  `src/background.rs` sets the level at middle C (MIDI 60). Peak lightness is
+  `baseline * (key / 12 + 1) / 6.0`, using integer key division and clamped to
+  0–1. Notes in one octave
+  share the same peak. Simultaneous notes with the same pitch class use the
+  highest peak regardless of event order. Dominance comes from the
+  parsed `loudest` timeline at the note's onset. Ignore NoteOffs, drum channel 9
+  and notes without matching markers; do not infer dominance from velocities.
+  Use a smooth attack of up to 20 ms (at most 10% of a beat), then smoothstep
+  decay to black by one captured visual beat from onset. Capture the note's
+  `seconds - approach_seconds` so future manual BPM edits affect future hits.
+  Animate the attack and decay in OKHSL lightness. Retriggers ease from existing
+  lightness toward the new octave-dependent peak while restarting the envelope,
+  including lower-octave retriggers. Follow
+  the sampler position while the song exists (freeze during preroll/pauses),
+  finish active flashes with real-time deltas after completion, and clear on a
+  new song. Resize regions using the primary window's logical dimensions.
+  Run the background update/draw chain after `SceneThemeSystems`. Keep it in
+  the first HDR scene pass, behind the dancer/notes and included in scene bloom.
+  Each qualifying NoteOn also creates an independent `PitchLaser` entity and
+  material, even for simultaneous/unison notes. Pitch classes 0–5 (C through F)
+  shoot right; 6–11 (F♯ through B) shoot left, regardless of octave. Sample a
+  random relative Y position within the pitch strip once per laser.
+  Keep the chosen height throughout travel, allowing half the bolt thickness at
+  each vertical edge. Its head starts at the strip's horizontal center and moves
+  linearly to the chosen screen edge by its matching MIDI note-off, scaled by
+  `SEGMENT_LASER_DURATION_SCALE` (default 1.0), independently of visual BPM.
+  Grow a trailing bolt up to `SEGMENT_LASER_LENGTH_FRACTION` (0.72) of the
+  strip's width with `SEGMENT_LASER_THICKNESS_FRACTION` (0.01) of its height as
+  thickness. Resize both dimensions with the strips, including existing lasers;
+  preserve their sampled height, direction and note-duration phase. The embedded
+  `src/background_laser.wgsl`
+  shader antialiases elliptical caps and fades the tail; rotate leftward bolts by
+  PI. Elliptical caps retain full thickness in tall, narrow viewports.
+  Draw on layer 2 above the strips, behind the dancer and included in scene bloom.
+  `SEGMENT_LASER_LIGHTNESS_BOOST` adds OKHSL lightness (default 0.2, clamped to 1)
+  to that note's octave peak while retaining palette hue/saturation. Skip lasers
+  for missing, nonfinite or nonpositive durations. Later notes must not reset,
+  replace, redirect or recolor older lasers to their octave. Follow sampler
+  position, pause, finish after completion, reset on replacement and recompute
+  the same normalized travel phase against the resized viewport.
+- `ScenePalette` uses only the ten trios in `src/scene_theme.rs`: Neon, Aurora,
+  Electric, Sunset, Arcade, Tropical, Jewel, Candy, Cosmic, and Flame & ice.
+  Each newly loaded song entity shuffles all ten once, starts at the shuffled
+  list's first palette, and cycles through every palette before repeating that
+  order. Replaying a file reshuffles; pause/resume, canceled/failed loads, and
+  natural completion do not. Audio-only songs shuffle too. Idle before the first
+  song uses Neon. README lists the exact sRGB hex values. The original two-color
+  palettes are removed. Background regions use the first color's hue and
+  saturation with the octave lightness envelope. The dancer uses the complete
+  first color as its baseline. Every note triangle, diamond, bass circle and drum
+  polygon interpolates colors two and three in Oklab using
+  `(key - region_lowest) / (region_highest - region_lowest)`, without octave
+  folding. Precompute `MidiSequence::pitch_ranges` during parsing on the loading
+  task from nonzero-velocity NoteOn events across all tracks, including drums.
+  Every SongFormer marker starts a half-open region through the next marker,
+  regardless of label repetition/silence or whether it triggers a wipe. Include
+  the leading interval before the first marker and the tail after the last.
+  With no markers, use the whole song's range. Empty or single-pitch regions
+  use blend 0.5; clamp out-of-range keys. `MidiPlayback` initializes the cache
+  for sequences constructed directly in memory. Choose the range using the
+  note's original onset, including boundaries, never the approach/current frame
+  time. Store the resulting `PitchBlend` on every shape so palette changes and
+  post-playback fading retain its region's position. Convert
+  the blend to linear sRGB, then multiply RGB by `velocity / 127.0` to control
+  relative luminance while retaining chromaticity and opaque stroke alpha.
+  Fade alpha separately. Recolor active shapes on palette changes using each
+  captured relative pitch and original velocity without resetting expansion, stroke
+  impulses, rotation or alpha. Preserve ring strip separators. A new song resets
+  to its shuffled order's first palette.
+- Bass means `key < 48` **or** percussion on zero-based channel 9 (MIDI channel
+  10). `DRUM_CHANNEL` is centralized in `midi.rs`. Drums count as bass for stroke
+  reactions and dancer lightness, even though their geometry differs.
+- Low melodic notes spawn centered expanding circles. Drum notes spawn regular
+  polygons with **`sides = 3 + key - lowest_drum_key`**. The baseline is the lowest
+  drum NoteOn in the complete loaded MIDI across all tracks, cached before
+  playback. Pitch gaps count; the lowest pitch is a triangle, never a line.
+  Use widened integer arithmetic for side counts. Each polygon samples a random
+  center rotation at spawn and keeps that rotation while expanding.
+- Other notes launch velocity-scaled outline triangles from random points along
+  the screen perimeter. They travel for one MIDI-derived visual beat and reach the
+  center at the note's onset, then become expanding diamonds. Arrival is
+  resolved on render frames. NoteOff does not cancel the expanding diamond.
+- Outward expansion of diamonds, bass circles and drum polygons uses Bevy's
+  built-in `EasingCurve` with `EXPANSION_CURVE: EaseFunction =
+  EaseFunction::CircularOut` in `src/visualizer.rs`. Normalize age by each shape's
+  nominal duration (`DIAMOND_EXPANSION_BEATS` and `BASS_EXPANSION_BEATS`),
+  both configured in visual beats. Clamp sampling
+  to the unit interval, and interpolate between the original start radius and
+  the viewport edge limit. Diamonds must despawn at the duration deadline;
+  the clamped curve no longer overshoots the radius limit. Triangle approach
+  motion remains linear and keeps its MIDI onset deadline.
+  Convert original audio-second ages to beats using the note's captured
+  `seconds - approach_seconds`, with a 120 BPM fallback for invalid intervals.
+  Each shape keeps the beat length from creation; manual BPM edits affect new
+  shapes without changing an in-flight triangle's deadline or expansion phase.
+- Circles and drum polygons are retained per-entity `Gizmo`/`GizmoAsset` shapes
+  with unit geometry scaled by `Transform`. Each requires its own stroke width.
+  Every bass/drum On adds a velocity-weighted width impulse to **all** expanding
+  bass shapes, including shapes spawned by the same frame's chord. Never restart
+  their expansion, recolor them, or rerandomize their rotation on later hits.
+- Width impulses are retained for `STROKE_REACTION_BEATS` visual beats and decay
+  exponentially with `STROKE_DECAY_BEATS`, one quarter of that lifetime.
+  Each impulse captures its own triggering hit's beat length, including
+  hits on older rings after a BPM edit. They combine up to the configured
+  maximum. Nominal bass/drum expansion lasts `BASS_EXPANSION_BEATS` beats toward
+  the half-diagonal radius or `BASS_MIN_DESPAWN_RADIUS`, whichever is larger.
+- Fade uses smoothstep between the configured nearest-edge fractions, accounting
+  for maximum half-stroke plus a small margin. Extend the fade end until the
+  centerline radius reaches both the nearest edge and `BASS_MIN_DESPAWN_RADIUS`
+  (400 logical pixels in `src/visualizer.rs`). Despawn only once opacity is zero;
+  retaining an invisible entity does not satisfy the minimum visibility radius.
+  Small windows must still allow expansion to reach this radius. Settings default
+  to 75%–95%, with the minimum radius and edge contact taking priority.
+  Update strip alpha **absolutely** each frame, retaining RGB and NaN strip
+  separators; cumulative alpha multiplication breaks live fade adjustments.
+- On a new song, clear `TransientGeometry`. After natural completion, active
+  bursts use a real-time fallback to finish. In-flight triangles stop if their
+  owning song disappears.
+
+## Dancer animation
+
+The source video is `anime-dancing.mp4`, dancing at **120 BPM**. Its **86 frames
+are all source frames**, not an arbitrary downsample: timestamps are 90 ms apart,
+with a 7.74-second loop. The version-2 baked clip uses
+`motion_guided_linear` interpolation with closed silhouettes, interior strokes,
+and forward/backward optical-flow correspondences including the loop seam.
+
+- Default rendering shows only the outer silhouette. **Full outline** adds hair,
+  face, clothing and hands. The baseline stroke is the current palette's full
+  first sRGB color; before any song loads, that is Neon's cyan `#00E5FF`.
+- Scale the dancer to fit 72% of window height and 86% of window width, then
+  clamp its height to `MIN_DANCER_HEIGHT` in `src/dancer.rs` (300 logical pixels).
+  Preserve proportions; the minimum takes priority over fitting small windows.
+- The dancer stays behind every note shape. Rendering uses the `DancerGizmos`
+  group on layer 1.
+- Bass/drum hits briefly increase only OKHSL lightness, retaining the current
+  palette hue and base saturation. Add `0.8 * strength * (1 - baseline_lightness)`
+  to OKHSL lightness so even bright baseline colors have headroom and never dim
+  on a hit. `BassFlash` decays back (0.23-second scale).
+- Evaluate interpolation every application frame. Do not limit animation to the
+  video's low source frame rate or interpolate unrelated contour indexes.
+- `OutlineDancer` accumulates musical beats from actual sampler deltas and
+  smooths audio buffer steps at render rate (0.08-second correction scale).
+  Speed is song BPM / 120, and BPM edits do not jump phase. Freeze during
+  preroll/pauses and after completion; reset on a new song. Audio-only songs
+  animate too. Space pauses/resumes audio and visuals; the toolbar status reports
+  the paused state.
+
+## Bloom and camera compositing
+
+`SceneBloomPlugin` in `src/bloom.rs` owns **all three cameras**. Bloom affects the
+entire scene, including the global background color, pitch-flash regions, note
+shapes, dancer and star wipe. Draw the toolbar after bloom so it stays crisp.
+
+| Order | Layer | Render path |
+| --- | --- | --- |
+| -2 | 1, 2 | Background, pitch-flash regions and dancer: HDR, linear compositing, global `ClearColor`, output `Skip` |
+| -1 | 0 | Notes: same HDR intermediate, linear compositing, no clear, output `Skip` |
+| 0 | 3 | Star wipe: same HDR intermediate, linear compositing, no clear, bloom the complete scene once, premultiplied-alpha output; primary egui/UI camera |
+
+All three use `Hdr`, `CompositingSpace::Linear`, `Tonemapping::None` and
+**`Msaa::Sample4`**. They share the intermediate color texture by
+target/format/usage/MSAA. Only the first pass clears the scene; later passes must
+retain the background and previous artwork. Bloom is attached only to the final
+scene camera. Bevy's 2D gizmos always draw above meshes in the same pass; the
+separate final star pass makes the wipe cover note gizmos as well as the dancer.
+No offscreen-image resize plumbing is needed for this setup.
+
+The note and star cameras set `msaa_writeback: MsaaWriteback::Off`: their
+multisampled color attachment is shared and stored across passes, and nothing
+post-processes it before the final camera. This avoids two redundant fullscreen
+resolve/copy passes and preserves the original samples. Reassess writeback if
+post-processing is ever inserted between cameras. Keep all three at Sample4.
+Bass/drum assets change only when color or absolute opacity changes, avoiding
+buffer recreation during opaque expansion and pauses.
+UI settings use an edit copy and `set_if_neq`, so merely drawing egui controls
+does not dirty `VisualSettings` or rerun stroke/bloom updates.
+
+Before the cameras, `clear_window_surfaces` runs in `RenderGraphSystems::Begin`
+and clears each acquired window surface using the global `ClearColor`, without a
+shader pipeline. Retain this Bevy 0.19/wgpu 29 workaround: upscaling can mark a
+surface for presentation while its pipeline is still compiling without actually
+using that surface. The clear consumes the Vulkan acquire semaphore and permits
+the transition to PRESENT, preventing `pImageIndices-01430` and
+`semaphore-01286` errors at startup/resize, including Wayland's first buffer
+commit. It must precede all camera and UI rendering and stay outside bloom.
+
+**Known GPU failure:** mixing `Msaa::Off` and `Sample4` crashes WGPU/Metal
+validation because Bevy's 2D cameras share a depth attachment. This happened when
+the background used a separate LDR pass; headless ECS tests missed the failure.
+Keep sample counts consistent and launch native GPU passes for render changes.
+
+The final output must use `BlendState::PREMULTIPLIED_ALPHA_BLENDING` to preserve
+glow when compositing, including if the global clear is transparent. Keep HDR
+even when bloom amount is zero. Do not clear between the background, dancer and
+notes, and do not bloom the three cameras independently.
+
+Bloom is additive, with `low_frequency_boost = 0` so intensity zero disables it,
+and prefilter threshold `0.0001` to suppress Bevy's black sampling floor while
+including dark strokes. Tone mapping is disabled to preserve the palette.
+`EguiGlobalSettings::auto_create_primary_context` is disabled and the final camera
+is explicitly primary; the toolbar is drawn after bloom. The final UI amount
+range is **0–100%**, not the excessive 200% used during an early experiment.
+
+## Live settings
+
+Settings are session-only `VisualSettings`, with a reset button. Changes affect
+active visuals. `DancerSettings::full_outline` is separate from that reset.
+
+| Setting | Default | UI bounds |
+| --- | --- | --- |
+| Start songs paused | Off | On/off; affects the next song loaded |
+| Bloom amount | 0.5 / 50% | 0–100% |
+| Triangle/diamond stroke | 2.5 px | 0.5–20 px |
+| Circle/drum stroke | 2.5 px | 0.5–20 px |
+| Girl stroke | 2.5 px | 0.5–20 px |
+| Circle/drum maximum stroke | 14 px | Base width–40 px |
+| Circle/drum fade start/end | 75% / 95% | 0–100%, at least 5 percentage points apart |
+
+## Song segment markers
+
+The separate `tools/mark_song_segments.py SONG MIDI` CLI runs the Hugging Face
+`ASLP-lab/SongFormer` model and atomically edits the MIDI in place, or writes
+`--output PATH`. The `tools` uv project selects Python 3.11 and manages all offline
+tool dependencies in `tools/pyproject.toml` and `tools/uv.lock`. From the workspace
+root, use `uv sync --project tools --locked`, then
+`uv run --project tools python tools/mark_song_segments.py SONG MIDI`.
+It writes standard Marker meta
+events at segment starts using the original tempo map or SMPTE clock, preserves
+existing musical events and user markers, and replaces its dedicated
+`Oscili SongFormer segments` track on reruns. Type 0 becomes type 1; type 2 is
+rejected. Model loading follows upstream's custom-code inference interface.
+`SONG --json` instead prints validated start/end/label objects to stdout without
+requiring or touching a MIDI. All model progress goes to stderr in this mode.
+`--json` rejects MIDI and `--output` arguments. Rust's `Process` consumes this
+JSON and converts section starts directly from seconds to the merged MIDI clock;
+convert section seconds with the new merged clock, preserving their original time.
+Keep Transformers pinned to 4.51.1: version 5 ignores `low_cpu_mem_usage=False`
+and fails while initializing MuQ's audio filters with mixed CPU/meta tensors.
+For Intel GPUs, use `uv sync --project tools --extra xpu --locked` and retain
+`--extra xpu` when running commands. The optional extra selects official XPU
+Torch/Torchaudio/Torchvision/Triton wheels; unrelated dependencies use PyPI.
+`--device auto` tries CUDA, then XPU, then CPU; `--device xpu[:N]` explicitly
+selects an Intel GPU and validates availability before loading the model.
+Tests run with `uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_segments.py'`
+and exercise MIDI handling without model downloads.
+
+Playback parses section Marker events only from the dedicated named track into
+`MidiSequence::stages`, preserving original tempo-map, sequential and SMPTE
+seconds. Other user markers do not trigger transitions. `SceneThemePlugin`
+uses the first non-silent label as its initial stage. A later different label
+triggers a filled, HDR five-point star above all artwork on layer 3, using the
+outgoing palette's full second color. Capture its linear RGB before the transition
+and retain it through growth and fade-out after the palette switches. Queued
+wipes capture color 2 of the palette revealed by their predecessor.
+Draw the star before bloom and UI. Normalize labels by trimming and ignoring
+ASCII case;
+ignore empty, `silent` and `silence` labels without replacing the previous stage.
+Repeated labels do not trigger transitions. `STAR_WIPE_BEATS` in
+`src/scene_theme.rs` is the sole duration constant for the entire growth/fade-in
+and fade-out, measured in visual beats. Accumulate elapsed beats from sampler
+movement using the current visual BPM; do not capture a fixed seconds duration.
+Use sampler positions directly for the star, without clock smoothing,
+prediction or correction. GPU verification previews hold fixed phases without
+adding per-frame clock deltas to them.
+BPM edits change active/queued transition speed without jumping progress.
+Grow with Bevy's cubic-in-out easing to cover every window corner, smoothly
+fading in from zero to full opacity over the first 55% of the wipe. Switch the
+palette at full coverage, then smoothstep-fade the covering star back to zero
+opacity. The star's peak HDR brightness gain is 4. Scale the captured linear
+color by 0.5 during the visible fade to leave room for additive bloom, boosting
+the gain from 0.5 to 4 only as opacity rises from 90% to 100%, reversing the
+boost on fade-out.
+High HDR gains with tonemapping disabled can clip bright color channels and
+hide the intended fades. Queue overlapping transitions and catch up expired
+ones on slow frames. Use the sampler clock, freezing during pauses;
+active wipes finish with real-time deltas after completion. A new song clears the
+queue, reshuffles the palette order, and selects its first palette. Queued wipes
+follow that song's shuffled order, preserving each outgoing color 2. Songs
+without stage markers keep their randomly selected starting palette. Use seeded
+RNGs for lifecycle/order tests; native GPU previews keep a deterministic cycle.
+
+## Regenerating the dance
+
+The JSON is roughly 9 MB. Inspect metadata or selected frames rather than dumping
+it into context. Regenerate it through the tool instead of hand-editing vectors.
+
+```sh
+uv sync --project tools --locked
+uv run --project tools python tools/extract_dance.py anime-dancing.mp4 \
+  assets/animations/anime-dancing.json --source-bpm 120 --preview-dir /tmp/dance-preview
+```
+
+Install FFmpeg's `ffprobe` on `PATH`. Python requirements are NumPy and headless
+OpenCV, used only offline. `tools/.venv/` is ignored. The tool excludes the cream
+background and disconnected watermark, simplifies silhouette/interior edge paths,
+bakes optical-flow/contour correspondence, and records the source SHA-256.
+Inspect previews across all frames and the loop seam after authoring changes;
+keep asset schema, source metadata and Rust validation compatible. The engine
+does not decode video or run Python at runtime.
+
+## Tempo dependency
+
+`essentia-tensorflow==2.1b6.dev1389` is pinned in the `tools` uv project, along
+with CUDA 11/cuDNN 8 wheels for Linux x86-64. It bundles TensorFlow 2.5 and has
+Python 3.11 wheels. It is AGPL-3.0-only. Install with
+`uv sync --project tools --extra xpu --locked`; retain the XPU extra for the
+shared SongFormer environment. TempoCNN downloads its small pinned model on first use.
+The Tsumugi project and its Python 3.12 lockfile remain independent.
+
+The former `loop-tempo-estimator` crate and PFFFT integration have been removed.
+Do not reintroduce runtime tempo analysis; playback obtains BPM from MIDI.
+
+## Validation and workspace care
+
+Tests are inline in the Rust modules. Coverage includes MIDI tempo persistence,
+independent source timing and marker preservation, loaded-MIDI BPM/fallbacks,
+held voices, triangle deadlines, drum mapping/chords, pulse alpha/stroke updates,
+and dancer interpolation/clocks. Native loudness tests cover pair changes, rank
+swaps, configurable intervals, the ITU K-weighting reference response, frequency-based
+selection, continuous/per-channel filter state, stereo energy, sample rates, padding, partial
+intervals, deterministic ties, drum/vocal exclusion and invalid audio. Background tests
+cover onset-time selection, octave mapping/OKHSL lightness, hue/saturation retention, simultaneous octaves,
+attack/beat decay, retriggers, independent laser directions/heights/timing/colors/lifecycles,
+completion/reset, background layers and resizing; parser tests cover grouped markers,
+same-time notes, tempo maps, SMPTE and sequential timing. The Python BPM tests mock Essentia, CUDA selection, library bootstrapping, and
+model cache validation. Run the real estimator on sample songs after configuration changes.
+
+Offline Python tests run with
+`uv run --project tools --extra xpu python -m unittest discover -s tools -p 'test_*.py'`.
+To also exercise the real Process CLI with deterministic model subprocesses, first
+build the app with the required nightly flags/features, then set
+`OSCILI_PROCESS_BINARY="$PWD/target/debug/oscili-bevy"` on that test command.
+These integration cases verify all six inputs, untouched piano/drum velocities,
+four specialized model choices, four velocity runs, BPM embedding, native stem
+loudness markers from real WAV fixtures, cached reruns, and failure
+recovery without replacing the previous merged MIDI.
+
+For render changes, also run the native app and check File → Play with a matching
+audio/MIDI pair, playback preroll, scene palettes, drum shapes, Full outline, live
+width/fade controls, and resizing. Check bloom at 0%, 50% and 100% with the black
+background, crisp toolbar, and dancer behind notes. Verify that bass/drum hits
+still brighten the dancer briefly. With a marked companion, verify palette-colored C–B
+background regions only on dominant melodic note-ons, octave folding, one-beat
+decay and no divider lines; MIDI without markers should leave them black.
+The ignored Linux native test
+`background::tests::gpu::scene_bloom_includes_segments_keeps_toolbar_crisp_and_survives_resize`
+opens a verification window, measures actual background glow at 0%/50%/100%,
+checks toolbar pixels, resizing, growing/full-cover star and the change from
+Neon to Aurora, plus independent lasers in opposite directions at distinct
+heights with distinct octave lightness, measured proportional laser resizing and
+bloom, then closes. Run it with the required
+nightly flags/features and `-- --ignored --exact --nocapture`; it requires a
+display and GPU. Screenshots go to a temporary `oscili-bloom-smoke-*` directory
+unless `OSCILI_RENDER_SMOKE_DIR` is set.
+Unit tests alone do not submit GPU passes or validate audible synchronization.
+On a Wayland tiling compositor that refuses the GPU test's resize, use
+`env -u WAYLAND_DISPLAY` for X11/XWayland resize verification.
+The ignored `player::tests::native_playback_frame_times` benchmark runs the normal
+native app with real audio, MIDI, bloom, dancer and toolbar. Set
+`OSCILI_BENCHMARK_SONG` to any local audio file with a valid companion. It warms
+up for five seconds, measures fifteen seconds and prints physical resolution,
+average FPS, p50/p95/p99 milliseconds and 180/360 FPS budget coverage. Compare
+the same song, GPU, window size and backend. Optional environment controls are
+`OSCILI_BENCHMARK_FULL_OUTLINE=1`, `OSCILI_BENCHMARK_PRESENT_MODE=fifo|uncapped`,
+`OSCILI_BENCHMARK_BLOOM=0..1`, and `OSCILI_BENCHMARK_GPU_TIMINGS=1` (profiling
+adds overhead). `OSCILI_BENCHMARK_MSAA_WRITEBACK=1` restores the former camera
+copies and `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1` restores the former parallel
+system executors for comparison. `OSCILI_BENCHMARK_STAR=1` injects stage changes
+for visual checks of continuous star growth during real audio playback; omit it
+for performance comparisons of the unmodified song. Run with the required nightly flags/features and
+`-- --ignored --exact --nocapture`; no model downloads or CPU counters are used.
+The ignored `player::tests::native_audio_and_midi_pause_and_resume_from_the_same_playhead`
+test uses a generated silent WAV/MIDI pair and a real Seedling audio device to
+verify paused loading, pausing during lead-in, and sampler/MIDI resume positions.
+Run it with the required nightly flags/features and `-- --ignored --exact
+--nocapture`; it requires a working native audio device.
+
+The root contains source media and example songs/MIDI pairs (`anime-dancing.mp4`,
+`Shakah [7XgE1qprmeo].flac/.mid`, `kryos.flac/.mid`, and
+`resonant.flac/.mid/.webm`). Preserve these files; do not make application startup
+or tests depend on local song filenames. At the initial handoff the project and
+media were untracked, so inspect `git status` before edits and do not mistake
+untracked files for disposable artifacts. Do not clean, stage, or remove unrelated
+files as part of a feature change. Temporary preview/QA files are not app assets.

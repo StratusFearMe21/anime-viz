@@ -1,0 +1,8 @@
+# .helix/languages.toml
+[language-server.rust-analyzer]
+environment = { RUSTUP_TOOLCHAIN = "nightly" }
+
+[language-server.rust-analyzer.config.cargo]
+allTargets = true
+features = ["bevy/dynamic_linking", "bevy/debug"]
+extraEnv = { RUSTFLAGS = "-Z threads=22" }

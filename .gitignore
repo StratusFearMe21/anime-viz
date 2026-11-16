@@ -1,0 +1,9 @@
+/target
+/.venv-dance/
+/.venv-songformer/
+__pycache__/
+/tools/.venv/
+/tools/checkpoints/
+/songs
+*.flac
+*.wav

@@ -1,0 +1,630 @@
+# Oscili Bevy
+
+A Bevy starter configured using the [official setup guide](https://bevy.org/learn/quick-start/getting-started/setup/).
+
+The root Cargo package is the native `oscili-bevy` application. Offline song
+processing uses the separate Python project under `tools/`; Python is not required
+to play an already processed audio/MIDI pair.
+
+## Prerequisites
+
+- [rustup](https://rustup.rs/) and nightly Rust. Install the toolchain with `rustup toolchain install nightly --profile minimal --component rustfmt --component clippy`.
+- On macOS, Xcode or its command line tools (`xcode-select --install`). The default Apple linker is sufficient.
+- An editor with rust-analyzer support is recommended.
+
+`rust-toolchain.toml` selects nightly Rust and includes rustfmt and Clippy.
+
+Bevy's `debug` and `dynamic_linking` features are enabled in `Cargo.toml`. Use the explicit nightly commands below with `RUSTFLAGS="-Z threads=22"` and the Bevy features. This overrides the older 16-thread rustflags in `.cargo/config.toml`.
+
+Offline transcription uses the pinned Tsumugi submodule. Before processing songs,
+initialize it from the workspace root:
+
+```sh
+GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive tools/tsumugi
+```
+
+This checks out the parent repository's pinned transcription sources. Tempo
+estimation uses Essentia's Python wheel, installed with the `tools` project.
+
+## Run
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug"
+```
+
+This opens the Oscili window. Choose **File → Play…**, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Seedling. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
+
+Press **Space** to pause or resume the song and all its visuals, including in
+fullscreen. Space stays available for typing while a text field or menu has
+keyboard focus. Enable **Settings → Playback → Start songs paused** to load future
+songs paused, then press Space to begin. This setting defaults to off, lasts for
+the session, and does not change the current song's playback state.
+
+The first build compiles the engine and takes considerably longer than subsequent builds.
+
+Use the explicit command above so the required compiler flags are applied.
+
+Development builds optimize project code at level 1 and dependencies at level 3, as recommended by the setup guide. `Cargo.lock` records the resolved dependencies and should be committed.
+
+Oscili renders continuously, including when another window has focus, and uses
+`AutoNoVsync` to allow frame rates above the display refresh rate (with a
+platform fallback when unsupported). Immediate presentation can tear. A 180 Hz
+display still shows at most 180 complete refreshes per second; 180 FPS requires
+frames below 5.56 ms, and 360 FPS requires 2.78 ms. Actual performance depends
+on GPU, physical window resolution and compositor. All artwork retains HDR,
+4× MSAA and the existing bloom settings. The unused 3D PBR renderer is disabled
+at runtime; the requested Bevy Cargo features remain enabled.
+
+The short systems in `PreUpdate`, `Update`, `PostUpdate`, and render preparation
+run sequentially to reduce worker scheduling overhead for this small scene.
+The renderer still runs on its own thread, independently of the main application
+and audio threads; asynchronous loading and offline processing retain their
+worker pools. System ordering and deferred commands are preserved.
+
+On a hybrid Linux laptop, an inherited GPU selection can force integrated
+graphics. For example, select this machine's RTX 4060 Laptop GPU with
+`MESA_VK_DEVICE_SELECT='10de:28a0!'` before the run command; other machines need
+their own Vulkan vendor/device IDs. The startup log names the actual adapter.
+For this machine, the NVIDIA/X11 launch command is:
+
+```sh
+env -u WAYLAND_DISPLAY MESA_VK_DEVICE_SELECT='10de:28a0!' RUSTFLAGS="-Z threads=22" cargo +nightly run --offline --features "bevy/dynamic_linking bevy/debug"
+```
+
+X11/XWayland and native Wayland can have different presentation overhead;
+compare both on your compositor if frame times remain high.
+
+An opt-in native playback benchmark uses the normal app and a local audio/MIDI
+pair, discards five seconds of warmup, measures fifteen seconds, then closes.
+It reports average FPS, frame-time percentiles, physical resolution, and the
+percentage of frames within the 180/360 FPS budgets:
+
+```sh
+OSCILI_BENCHMARK_SONG="/absolute/path/to/song.flac" RUSTFLAGS="-Z threads=22" cargo +nightly test --offline --features "bevy/dynamic_linking bevy/debug" player::tests::native_playback_frame_times -- --ignored --exact --nocapture
+```
+
+Use the same song, GPU, window size and display backend for comparisons.
+`OSCILI_BENCHMARK_FULL_OUTLINE=1` enables interior strokes,
+`OSCILI_BENCHMARK_PRESENT_MODE=fifo` measures VSync,
+`OSCILI_BENCHMARK_BLOOM=0` disables bloom, and
+`OSCILI_BENCHMARK_GPU_TIMINGS=1` adds GPU pass diagnostics (with profiling
+overhead). `OSCILI_BENCHMARK_MSAA_WRITEBACK=1` restores the former redundant
+camera copies for comparison. `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1` restores
+the previous parallel system scheduling for comparison. CPU performance
+counters are not required. `OSCILI_BENCHMARK_STAR=1` injects stage changes during
+playback to visually check continuously animated star transitions; omit it for
+comparisons of the song's original workload.
+
+The project uses Bevy 0.19 to match `bevy_seedling` 0.8, with `bevy_egui` 0.42 for the toolbar and `rfd` for native file dialogs. Bevy's built-in audio feature is disabled because Seedling provides audio playback.
+
+## MIDI companions
+
+`RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- process path/to/song.flac`
+separates the song into six stems and transcribes each one:
+
+| Stem | Transcription model | Velocity prediction |
+| --- | --- | --- |
+| Piano | Transkun (`uvx`, CUDA) | Preserve existing velocities |
+| Drums | ADToF (`uvx`) | Preserve existing velocities |
+| Guitar | Tsumugi `guitar_v1_5` | Tsumugi velocity model |
+| Vocals | Tsumugi `vocal_harmony_v1_5` | Tsumugi velocity model |
+| Other | Tsumugi `other_v1_5` | Tsumugi velocity model |
+| Bass | Tsumugi `bass_v2` | Tsumugi velocity model |
+
+The command first runs `uv sync --locked` inside the pinned `tools/tsumugi`
+submodule, which has its own Python 3.12 environment and locked Torch dependencies.
+It then uses `uv run --locked --no-sync` inside that project for transcription
+and velocity prediction. Tsumugi uses its upstream automatic device selection
+(CUDA, then MPS, then CPU). Models download on first use into the submodule's
+ignored `checkpoints/` directory. Initialize submodules with the setup command
+above if needed; the Tsumugi source and lockfile are left unchanged.
+
+Each Tsumugi MIDI is paired explicitly with its own stem audio for velocity
+prediction, preserving its pitches, tracks, and note timing. Raw transcriptions
+are cached as `<song>_(<stem>)_BS-Roformer-SW.mid`; the four velocity results are
+cached separately as `<song>_(<stem>)_BS-Roformer-SW.velocity.mid`. Piano and drum
+transcriptions go directly to the merge. Existing stems and MIDI results are
+reused. Generating a new raw Tsumugi MIDI also regenerates its velocity result.
+Incomplete or invalid model output is not promoted to the cache.
+
+Essentia `TempoCNN` estimates BPM from the copied full song, and
+SongFormer finds its sections. Both run through the `tools` uv project with the
+`xpu` extra. After all stages succeed, all six stem MIDIs are merged into
+`songs/song/song.mid`, beside the copied audio. The merge preserves each stem's
+timing and velocities, embeds the detected BPM as a standard MIDI Tempo event
+at tick zero, and adds an `Oscili SongFormer segments` track of Marker meta events
+at section starts. Notes and markers are converted from their original seconds
+onto the new tempo clock at 1,920 ticks per quarter note (PPQ), preserving
+synchronization with the audio to within half a tick.
+The first track contains the global tempo and time-signature map. Duplicate
+stem time signatures are removed; genuine changes retain their original times.
+Missing initial time signatures use 4/4. Conflicting signatures at the same time
+are reported as a merge error.
+Each stem is consolidated into one instrument track, giving at most six
+instrument tracks plus the separate global tempo and SongFormer metadata tracks:
+
+| Stem | Output track | Instrument |
+| --- | --- | --- |
+| Piano | Piano | Original source instrument settings |
+| Drums | Drums | Original source kit, MIDI channel 10 |
+| Guitar | Electric Guitar (clean) | GM program 27 (zero-based) |
+| Vocals | Vocal Harmony | Choir Aahs, GM program 52 (zero-based) |
+| Other | Lead 1 (square) | GM program 80 (zero-based) |
+| Bass | Synth Bass 1 | GM program 38 (zero-based) |
+
+Guitar, vocals, other, and bass each use one melodic channel. Their original
+program/bank selections and instrument names are replaced with the selected
+instrument and bank 0 at tick zero. Piano retains its source instrument settings
+and remaps source channels independently; drums use channel 10. All stems retain
+every note's pitch, velocity, and original time, including MIDI split across
+sequential tracks or using tempo changes. The merge reports an error if more
+than MIDI's 15 melodic channels are needed.
+
+Processing also compares four audio stems (piano, guitar, other, and bass)
+over consecutive beat intervals starting at song time zero. Drums and vocals
+are excluded from decoding, ranking, comparison duration, and `loudest` marker
+selection. All six stems still undergo transcription and are merged into MIDI.
+Rust decodes the eligible stems with `symphonium`
+and analyzes them in parallel with `rayon`. Each channel passes through the
+BS.1770 K-weighting shelf and high-pass filters using `biquad`, then stems are
+ranked by average squared filtered amplitude across samples and channels.
+This reduces very low-frequency contributions and emphasizes higher frequencies
+to better approximate perceived prominence. Original stem gain is preserved;
+stereo channels are filtered separately and squared before averaging so they
+cannot cancel. Filter coefficients follow each stem's native sample rate
+(minimum 3364 Hz), with state retained across beat boundaries. Scores stay in
+linear energy units, without decibel conversion, loudness gating or standard
+LUFS measurement windows.
+The interval is controlled by `LOUDNESS_INTERVAL_BEATS` in
+[`src/process.rs`](src/process.rs), defaulting to `1.0` quarter-note beat; fractional
+values such as `0.5` are supported. Boundaries use the exact rounded tempo stored
+in the MIDI. Leading silence is retained, shorter stems are padded with silence,
+and the last partial interval of the longest eligible stem is included. Exact ties
+use the order piano, guitar, other, bass, including when all eligible stems
+are silent.
+
+At tick zero and whenever the selected pair changes, both selected stems receive
+one standard Marker meta event (`FF 06`) with the exact text `loudest` at the
+interval's start. A change in rank within the same pair emits no markers. Each
+marker is on the single track containing all notes for that stem.
+The most recent two simultaneous
+`loudest` markers describe the current pair until the next change; no exit markers
+are emitted. SongFormer and existing source markers remain intact. Playback
+uses `loudest` markers to drive the background pitch flashes described below.
+
+BPM estimation, section analysis, stem loudness analysis, and the merged MIDI are regenerated on each successful run.
+Inference or merge failures leave the previous merged MIDI untouched. Run from
+the source checkout so both tools projects are available. Reprocess existing
+songs to regenerate their K-weighted `loudest` markers without drums or vocals;
+cached stems and transcriptions are reused.
+
+Put a MIDI file beside the song with the same basename, for example `music/song.flac` and `music/song.mid`. The player tries `.mid`, `.midi`, `.MID`, and `.MIDI`, in that order. It loads the companion in the background alongside the audio before starting playback. Missing or unreadable MIDI is reported in the window and the audio still plays.
+
+`midly` converts note ticks to their original timestamps in seconds. Parallel tracks share the timing map; sequential tracks play consecutively; SMPTE timing is also supported. A note-on with zero velocity is treated as a note-off. The first explicit MIDI tempo also sets the visual BPM, doubled once at runtime if below 100 BPM (for example, 80 becomes 160 BPM). This visual adjustment leaves the MIDI file and note/marker timestamps unchanged. Newly processed companions contain the Essentia estimate; older companions must be reprocessed to replace their previous clock tempo. Missing tempo metadata uses a 120 BPM fallback.
+
+The engine dispatches `MidiNoteEvent` messages from Seedling's actual sampler playhead, once per engine frame. Each event carries the song entity, song time, MIDI track, channel, key, velocity, and note-on/off kind. Gameplay systems can use `MessageReader<MidiNoteEvent>` to react to these messages.
+
+Note-ons spawn `MidiNoteEntity` entities for gameplay, and note-offs remove the matching held note. These entities are children of the song, so finishing or replacing it removes the remaining held notes and pending timeline.
+
+## Render the loudest stems
+
+[`tools/render_loudest_stems.py`](tools/render_loudest_stems.py) creates an audio
+mix containing only the two stems selected by the processed MIDI's `loudest`
+markers at each moment. Run `process` first to generate the markers and cached
+stem audio, then run:
+
+```sh
+uv run --project tools --extra xpu --locked python tools/render_loudest_stems.py songs/song/song.flac
+# Explicit MIDI and output paths:
+uv run --project tools --extra xpu --locked python tools/render_loudest_stems.py path/to/song.flac songs/song/song.mid --output path/to/loudest.wav
+```
+
+The optional MIDI argument defaults to a same-basename companion beside the
+song (`.mid`, `.midi`, `.MID`, then `.MIDI`). Stem audio defaults to the MIDI's
+directory; `--stems-dir PATH` overrides it. Files must use the processing cache
+names `<song>_(<stem>)_BS-Roformer-SW` with a WAV, FLAC, MP3, or Ogg extension.
+Only stems appearing in the selections need to exist, with one audio file per
+selected stem. The generated instrument track names identify piano, guitar,
+other and bass, independently of track order or MIDI channels. The renderer also
+recognizes vocal selections in older MIDI; reprocess those songs to exclude vocals.
+
+Each simultaneous pair replaces the previous pair, starting at tick zero and
+lasting until the next pair or the song's end. Drums are excluded. Switching
+uses the MIDI's complete tempo map (or SMPTE clock), rounded to the nearest
+audio sample, without crossfades. Notes and SongFormer markers do not gate the
+audio. Missing or malformed `loudest` markers report an error; older companions
+need reprocessing.
+
+The default output is `<song>.loudest.wav` beside the MIDI, a 32-bit floating-point
+WAV retaining the stems' original gains, including summed peaks above full scale.
+The mix keeps the input song's sample rate, channel count, leading silence and
+full duration. Stems are resampled as needed; mono/stereo conversion follows the
+song's layout. Shorter stems are padded with silence and longer stems truncated.
+The tool holds the mix and one decoded stem in memory. It uses the existing
+NumPy, SoundFile and SciPy dependencies without running inference. Successful
+writes atomically replace the output; errors leave an existing output untouched.
+The song, MIDI and cached stem files are protected from being overwritten.
+
+```sh
+uv run --project tools --extra xpu --locked python -m unittest discover -s tools -p 'test_render_loudest_stems.py'
+```
+
+## Song segment markers
+
+[`tools/mark_song_segments.py`](tools/mark_song_segments.py) runs
+[SongFormer](https://huggingface.co/ASLP-lab/SongFormer) locally on a song and
+edits its existing MIDI with standard MIDI Marker meta events (`FF 06`). Each
+marker contains the predicted label, such as `intro`, `verse`, or `chorus`, at
+the segment's start. Audio and MIDI must already share the same time origin.
+
+The offline tools are a uv project in `tools`, with Python 3.11 selected by
+`tools/.python-version`. Run these commands from the workspace root:
+
+```sh
+uv sync --project tools --locked
+uv run --project tools python tools/mark_song_segments.py path/to/song.flac path/to/song.mid
+# Save a separate copy instead of editing the input:
+uv run --project tools python tools/mark_song_segments.py path/to/song.flac path/to/song.mid --output path/to/marked.mid
+# Analyze audio only and print JSON (no MIDI argument):
+uv run --project tools --extra xpu python tools/mark_song_segments.py path/to/song.flac --json
+```
+
+`--json` writes an array of `{"start": 0.0, "end": 15.2, "label": "verse"}`
+objects to stdout. Times are seconds; progress and model messages go to stderr.
+This mode does not read or modify MIDI and cannot be combined with a MIDI
+argument or `--output`. The Rust `process` subcommand uses this mode, then writes
+the labels as `FF 06` text markers while merging the piano and drum MIDI.
+
+Transformers is pinned to 4.51.1 for SongFormer compatibility. Transformers 5
+ignores `low_cpu_mem_usage=False`, causing a CPU/meta device mismatch while
+initializing MuQ's audio filters. Keep the pin when updating dependencies.
+
+Install matching Torch/Torchaudio builds for your CUDA platform if needed.
+`--device auto` tries CUDA, then Intel XPU, then CPU. An explicit device such
+as `--device cuda:0`, `--device xpu:0`, or `--device cpu` overrides it.
+CPU inference can be slow.
+
+For Intel GPUs, install the [Intel GPU driver required by PyTorch](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html)
+and select the `xpu` extra. This installs the XPU builds of Torch, Torchaudio,
+Torchvision, and Triton from PyTorch's official XPU wheel index:
+
+```sh
+uv sync --project tools --extra xpu --locked
+uv run --project tools --extra xpu python tools/mark_song_segments.py path/to/song.flac path/to/song.mid --device xpu
+```
+
+Keep `--extra xpu` on subsequent `uv run` commands so uv retains the XPU builds.
+`--device xpu:N` selects an Intel GPU by zero-based index. An unavailable XPU
+reports an error before loading the model or changing the MIDI.
+If switching from a CUDA environment leaves a Triton import error, repair the
+shared installation with
+`uv sync --project tools --extra xpu --locked --reinstall-package triton-xpu`.
+
+The first run downloads model code and weights (about 2.8 GB) into the Hugging
+Face cache, and MusicFM also downloads its Conformer configuration. Loading uses
+the model author's custom Python code (`trust_remote_code=True`), following the
+[official inference example](https://huggingface.co/ASLP-lab/SongFormer#input-audio-file-path).
+Use `--revision COMMIT` to select a fixed model revision. Audio decoding uses
+Librosa; FFmpeg may be needed for formats unavailable through SoundFile.
+
+The script preserves existing notes, tempos, and user markers. It converts seconds
+through the original tempo map (or SMPTE clock), rounding to the nearest tick.
+Markers live in the `Oscili SongFormer segments` track; reruns replace that track.
+Type 0 files become type 1 to accommodate the parallel marker track; type 2 files
+are rejected because they contain independent timelines. Successful writes
+atomically replace the destination; inference or serialization failures leave
+the input intact. Oscili reads these markers during playback to trigger scene
+transitions at their original audio timestamps.
+
+Run the MIDI regression tests without downloading the model:
+
+```sh
+uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_segments.py'
+```
+
+## Geometric visuals
+
+The idle scene shows the dancer against the black background.
+
+The black background has 12 equal vertical regions ordered left to right as
+**C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**. There are no divider lines.
+When a note starts on a currently dominant melodic track (selected by the latest
+simultaneous `loudest` MIDI markers), its pitch class (`MIDI key % 12`) flashes in
+the palette's first color across the matching region. Octave controls the flash's starting **OKHSL
+lightness**, retaining the palette hue and saturation: higher octaves are lighter
+and lower octaves are darker. `SEGMENT_LIGHTNESS_BASELINE` in
+[`src/background.rs`](src/background.rs) sets the level at middle C (C4, MIDI 60).
+Peak lightness before bloom is `baseline × (floor(MIDI key / 12) + 1) / 6`,
+clamped to 0–100%.
+Notes within one octave share the same level. Simultaneous notes in different
+octaves of the same pitch class use the highest lightness. Drums and note-offs
+do not trigger flashes.
+Selection is checked at the note's onset, including markers at
+the same time, so slow render frames do not apply a later selection to old notes.
+
+A flash rises over approximately 20 ms and smoothly fades to black by one visual
+beat after its onset. Its duration is captured from the current MIDI/manual BPM;
+future BPM edits affect future flashes. Repeated notes ease from the region's
+current lightness to the new note's octave-dependent peak, then fade in OKHSL
+lightness to black while retaining hue and saturation.
+Flashes follow the sampler clock and
+freeze with it; the last flashes finish after playback ends, and a new song
+clears them. MIDI without `loudest` markers and audio-only songs leave the
+background black. Reprocess older companions to add the markers. The background
+stays behind the dancer and notes, shares the scene bloom, and resizes with the window.
+
+Each qualifying note emits a short horizontal laser from the middle of its
+vertical region at a random Y position within the note. The first six regions
+(**C, C♯, D, D♯, E, F**) shoot right; the last six
+(**F♯, G, G♯, A, A♯, B**) shoot left, in every octave. Each laser keeps its chosen
+height while traveling. Its bright head and fading tail travel across the screen;
+the head reaches the chosen screen edge at the note's matching MIDI note-off.
+The laser retains the note's palette hue and saturation, with added OKHSL
+lightness above its octave-dependent peak. `SEGMENT_LASER_LIGHTNESS_BOOST` in
+`src/background.rs` controls the addition (default `0.2`, clamped at full lightness).
+`SEGMENT_LASER_DURATION_SCALE` scales the MIDI duration (default `1.0`).
+`SEGMENT_LASER_LENGTH_FRACTION` sets the maximum length to 72% of a note strip's
+width; `SEGMENT_LASER_THICKNESS_FRACTION` sets thickness to 1% of its height.
+Active lasers scale along with the strips when the screen is resized, preserving
+their relative height and travel progress. Visual BPM edits do not change travel time. Repeated and
+simultaneous notes create independent lasers with their own matching releases.
+Notes with no valid matching release skip the laser. Lasers freeze with playback,
+finish after playback ends, clear for a new song, resize with the viewport, and
+share the scene bloom.
+
+Each bass note (MIDI keys below 48 / C3) launches a circle from
+the center. Percussion hits on MIDI channel 10 launch regular polygons instead,
+with `sides = 3 + MIDI key − lowest drum key in the song`. The lowest drum pitch is
+a triangle, the next semitone is a square, then a pentagon, and so on; gaps
+between pitches count too. The baseline is determined from all drum note-ons in
+the MIDI before playback. Each drum polygon gets its own random rotation about
+the center when spawned and keeps that orientation as it expands.
+
+Circles and drum polygons expand outward and smoothly fade to transparent only
+after reaching both a minimum radius of **400 logical pixels** and the nearest
+screen edge. `BASS_MIN_DESPAWN_RADIUS` in
+[`src/visualizer.rs`](src/visualizer.rs) sets that minimum, keeping rings visible
+in very wide or short windows. Every additional bass/drum note briefly thickens
+the stroke of every circle or drum polygon still expanding, then the width decays.
+Overlapping hits combine with a capped width and do not reset travel or change
+colors. `STROKE_REACTION_BEATS` sets each stroke reaction's lifetime in visual
+beats, with an exponential decay scale one quarter of that lifetime. Each hit
+captures its own beat length, including hits on rings created before a BPM edit.
+Chords still launch one shape per note.
+
+Diamonds, bass circles and drum polygons use Bevy's built-in `EasingCurve` with
+`EaseFunction::CircularOut`: they expand quickly at first, then slow as they
+approach the edge. `EXPANSION_CURVE` in [`src/visualizer.rs`](src/visualizer.rs)
+controls the shared easing. `DIAMOND_EXPANSION_BEATS` and `BASS_EXPANSION_BEATS`
+set the nominal expansion durations in visual beats. Each shape captures its
+visual beat length when created, so BPM edits affect subsequent shapes without
+jumping an existing shape's progress. A duration of N beats lasts
+`N × 60 / visual BPM` seconds; at 120 BPM, each beat is half a second.
+Bass fading still depends on radius, so the quicker initial expansion reaches
+the fade band sooner. Bass expansion targets the half-diagonal or the minimum
+radius, whichever is larger, so small windows can still reach the threshold.
+Expansion clamps at its endpoint, and completed diamonds are removed by age.
+
+Other note-ons launch outline triangles from random points along the screen perimeter. Each starts **one beat before its note**, with travel time `60 / BPM` seconds and speed calculated from its distance to the center. The triangle becomes an expanding diamond on its note's onset; the diamond outline grows until it clears the screen. Note-offs do not interrupt an expanding diamond.
+
+During `process`, [`tools/estimate_bpm.py`](tools/estimate_bpm.py) uses Essentia's
+[`TempoCNN`](https://essentia.upf.edu/reference/std_TempoCNN.html) with the official
+`deeptemp-k16-3` model and majority aggregation. It loads mono audio at 11,025 Hz,
+trims leading silence below −80 dBFS, and analyzes the remaining song. The final
+partial patch is repeated to include the song's end. The script emits
+`{"bpm": ..., "confidence": ..., "device": "cuda"}` JSON, with diagnostics on
+stderr. Confidence is the mean probability of local predictions.
+
+On first use, the 1.3 MB model downloads from Essentia into the ignored
+`tools/checkpoints/tempocnn/` directory. Its SHA-256 is checked before an atomic
+cache replacement. `--model PATH` selects an existing local graph for offline use.
+Empty/silent audio, invalid predictions, download errors, and subprocess failures
+stop processing before the merged MIDI is replaced.
+
+`essentia-tensorflow` and compatible CUDA 11/cuDNN 8 runtime wheels are locked in
+the tools project (CUDA wheels are Linux x86-64 only). The script exposes their
+library directories before importing Essentia. Device `auto` uses CUDA whenever
+Essentia's own TensorFlow runtime registers a GPU, and otherwise uses CPU.
+`--device cuda` requires CUDA and fails clearly if unavailable; `--device cpu`
+forces CPU. `CUDA_VISIBLE_DEVICES` is honored in auto/CUDA mode. CUDA selection
+is independent of SongFormer's XPU Torch environment.
+
+```sh
+uv sync --project tools --extra xpu --locked
+uv run --project tools --extra xpu --locked python tools/estimate_bpm.py path/to/song.flac
+# Require CUDA instead of falling back to CPU:
+uv run --project tools --extra xpu --locked python tools/estimate_bpm.py path/to/song.flac --device cuda
+```
+
+Loading a song reads its companion's BPM, with no Python subprocess or audio tempo
+analysis at playback time. MIDI tempos below 100 BPM are doubled once for visuals;
+100 BPM and above remain unchanged. The bottom toolbar shows the resulting **BPM**
+and its source (`MIDI tempo`, `fallback`, or `manual`). Without a MIDI tempo, including audio-only
+songs, the fallback is 120 BPM. Manual 20–400 BPM edits use the entered value
+without doubling and control future triangle launches and dance speed without
+shifting note timestamps or replaying notes.
+Triangles already in flight keep their original arrival deadlines.
+
+The top and bottom toolbars hide in fullscreen and return when you leave it.
+An open Settings panel also hides during fullscreen and returns afterward.
+
+Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. The final diamonds and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
+
+Pausing freezes the note shapes, background flashes, scene transitions and dancer,
+including the dancer's bass brightness effect. Resuming continues from the same
+playhead without replaying MIDI events. A pause during the visual lead-in also
+holds the audio start; resuming completes the remaining lead-in first.
+
+Every successfully loaded song shuffles these ten palettes and starts with the
+first palette in its shuffled order. Stage transitions visit each palette once
+before repeating that order for the rest of the song. Loading or replaying a
+song creates a fresh shuffle; pausing and resuming keep the current order.
+
+| Palette | Background / dancer | Low-pitch endpoint | High-pitch endpoint |
+| --- | --- | --- | --- |
+| Neon | Cyan `#00E5FF` | Hot pink `#FF4FA3` | Gold `#FFD166` |
+| Aurora | Mint `#5CFFD1` | Violet `#B388FF` | Coral `#FF7D7D` |
+| Electric | Lime `#C5FF3D` | Purple `#AA77FF` | Sky `#4DCAFF` |
+| Sunset | Orange `#FF963D` | Rose `#FF5C93` | Periwinkle `#9995FF` |
+| Arcade | Red `#FF4D5E` | Green `#56F58C` | Blue `#5C9DFF` |
+| Tropical | Turquoise `#32E6C4` | Tangerine `#FF9B54` | Orchid `#E18CFF` |
+| Jewel | Emerald `#40E8A0` | Sapphire `#669FFF` | Amber `#FFCC66` |
+| Candy | Pink `#FF8ED4` | Aqua `#76E4FF` | Lemon `#FFF080` |
+| Cosmic | Lavender `#BD9BFF` | Ice `#8CF2FF` | Peach `#FFB38A` |
+| Flame & ice | Scarlet `#FF5A4F` | Cyan `#47DEFF` | Ivory `#FFF1CE` |
+
+Before any song is loaded, the idle palette is Neon. Audio-only songs also start
+with a shuffled palette. The dancer's baseline is the complete first color;
+background regions use its hue and saturation with the octave-dependent
+lightness envelope described above. Triangles, diamonds, bass circles and drum
+polygons interpolate between colors two and three in **Oklab**, using the pitch
+range of their SongFormer region: `(key - lowest) / (highest - lowest)`.
+The region's lowest note uses color two and its highest uses color three.
+Ranges are precomputed when the MIDI loads from note-ons across all tracks,
+including percussion, using original onset times. Each section marker starts
+a new range, including repeated and silent sections, even when no palette wipe
+occurs. A note exactly on a boundary belongs to the new region. Notes before
+the first marker form their own region; without section markers, the whole song
+shares one range. Empty or single-pitch regions use the middle of the blend.
+Approaching triangles use their future onset's region. Each shape retains this
+relative pitch position through palette changes and after playback ends.
+After interpolation and conversion to linear RGB, `velocity / 127` scales all
+three channels. This scales relative luminance without changing chromaticity
+or stroke opacity: higher velocities are brighter, and velocity 127 uses the
+full palette blend. Expansion fading controls alpha separately.
+Palette changes recolor active shapes using each note's captured relative pitch and
+velocity while preserving motion, fading and stroke reactions.
+Palette definitions live in [`src/scene_theme.rs`](src/scene_theme.rs).
+
+The first non-silent SongFormer label establishes the song's stage. Each later
+change to a different label triggers a large, bright star using color 2 of the
+outgoing palette. It captures that color before the transition and keeps it
+through both fades, including after the palette switches. Queued transitions
+use the palette revealed by the preceding wipe. The star fades in as it grows
+over the scene. At full coverage it reaches full opacity, the palette
+switches, and the star fades out to reveal it. Repeated labels and
+`silent`/`silence` labels do not trigger a wipe;
+silence does not reset the last stage. Labels are compared without case or
+surrounding whitespace. `STAR_WIPE_BEATS` in
+[`src/scene_theme.rs`](src/scene_theme.rs) sets the complete transition's duration
+in visual beats. Progress follows the sampler clock directly, using the current
+visual BPM. BPM
+edits adjust an active transition's speed without jumping its progress; pausing
+freezes it. Growth and fade-in occupy the first 55% of the transition, followed
+by the covering fade-out. Both opacity changes use smoothstep easing.
+During the fade the star scales its captured linear color by 0.5 to leave room
+for additive bloom; its brightness smoothly rises to the 4× HDR peak only above
+90% opacity, then recedes on fade-out. This preserves visible transparency
+before full coverage.
+Rapid transitions queue; slow frames catch up without replaying expired wipes.
+Only markers in the dedicated `Oscili SongFormer segments` track trigger stage
+changes. Songs without these markers keep their shuffled starting palette.
+
+Open **Settings** in the top toolbar to change the stroke widths for triangles /
+diamonds, circles / drum polygons and the girl outline. The circle maximum controls how thick a
+bass hit can make an expanding circle or drum polygon. Circle fade **Begins** and **Gone by** values
+are preferred percentages of the distance to the nearest screen edge, including
+a margin for the widest stroke. Defaults are 75% and 95%; the fade is extended
+until the radius reaches both 400 logical pixels and the nearest edge.
+Changes apply live to active visuals; **Reset to defaults** restores these controls. Settings last for the app session.
+
+**Settings → Bloom → Amount** adjusts the glow across the entire scene: the
+background and pitch regions, every note shape, star wipe and the
+animated dancer. The default is 50%; 0% disables the glow, and values up to 100%
+give a stronger effect. Background/dancer, note and star passes share one HDR image,
+which is bloomed once after all three have drawn. The toolbar is drawn afterward
+and stays crisp; the dancer stays behind the note geometry. HDR stays enabled at
+0%, and the global background color is included in the scene bloom.
+
+The note and star cameras reuse the shared multisampled attachment directly,
+avoiding two full-screen MSAA writeback copies. This depends on having no
+post-processing between those cameras; bloom remains on the final camera.
+Bass/drum geometry only uploads again when its color or absolute fade opacity changes.
+
+Before the camera passes, a shader-free window clear keeps Vulkan presentation
+valid while Bevy 0.19's output pipelines compile at startup or after resizing.
+This avoids undefined-image-layout and already-signaled acquire-semaphore errors.
+
+On Linux, an optional GPU regression test opens a temporary verification window,
+captures bloom at 0%, 50% and 100%, resizes it, and closes automatically. It checks
+that glow spreads beyond a background region, the star grows to cover the
+scene, and the palette changes from Neon to Aurora while the toolbar stays crisp.
+It also checks independent lasers shooting from the two center strips in opposite
+directions at distinct heights, their octave lightness, proportional laser resizing, and laser bloom:
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly test --offline --features "bevy/dynamic_linking bevy/debug" background::tests::gpu::scene_bloom_includes_segments_keeps_toolbar_crisp_and_survives_resize -- --ignored --exact --nocapture
+```
+
+Screenshots are saved under a temporary `oscili-bloom-smoke-*` directory, or
+`OSCILI_RENDER_SMOKE_DIR` when set. This test requires a native display and GPU.
+If a Wayland tiling compositor refuses the test's resize request, run the command
+with `env -u WAYLAND_DISPLAY` to use X11/XWayland for the resize verification.
+
+## Outline dancer
+
+The centered dancer is a vector animation derived from `anime-dancing.mp4`. The baked
+[`assets/animations/anime-dancing.json`](assets/animations/anime-dancing.json) contains all
+86 source frames at their original timestamps (one every 90 ms, 7.74 seconds total).
+Each keyframe stores a closed silhouette plus open interior strokes for hair, face,
+clothes and hands. A fixed coordinate system preserves the original movement; the
+cream background and disconnected corner watermark are excluded.
+
+The dancer scales with the window while preserving its proportions.
+`MIN_DANCER_HEIGHT` in `src/dancer.rs` sets a minimum height of 300 logical pixels.
+Smaller windows keep that minimum size, so the dancer may extend beyond the viewport.
+
+By default, only the outer silhouette is visible. Enable **Full outline** in the top
+toolbar to add the hair, face, clothing and hand strokes. The dancer uses the
+current palette's first color as its baseline. Bass note-ons (including drum
+hits on MIDI channel 10) briefly raise its OKHSL lightness toward white using
+80% of the available headroom at maximum velocity, retaining hue and saturation,
+then fade back to the palette color.
+
+The animation is interpolated on every application frame. The authoring tool uses
+optical flow and ordered contour matching to pair neighboring silhouettes, including
+the last pose back to the first. Interior strokes follow the video motion and blend
+across occlusions. This permits smooth movement between all 86 original poses without
+requiring matching vertex counts in the source drawings. A separate artwork camera
+draws the dancer behind the circle, triangles, diamonds and toolbar.
+
+No video decoder or image-processing library runs in the engine; the baked asset is
+embedded into the executable. Interpolation evaluates directly from the baked vector
+correspondence on each frame. The animation clock smooths audio buffer updates at the
+render rate while staying anchored to the sampler.
+
+The source dance is **120 BPM**. Playback speed is `visual BPM / 120`: a manual
+60 BPM gives half speed, 120 BPM gives original speed, and 180 BPM gives 1.5× speed.
+The loop lasts 7.74 seconds at its original speed. Dance phase accumulates from the actual sampler playhead,
+so it catches up after slow frames, freezes during pre-roll/pauses, resets for a new song,
+and holds its last pose when playback finishes. Changing the BPM control changes speed
+continuously without jumping to a different point in the dance. Audio-only songs also
+animate the dancer, using the 120 BPM fallback or the manually entered BPM.
+
+To regenerate the vector asset, install the offline authoring dependencies and run:
+
+```sh
+uv sync --project tools --locked
+uv run --project tools python tools/extract_dance.py anime-dancing.mp4 \
+  assets/animations/anime-dancing.json --source-bpm 120 --preview-dir /tmp/dance-preview
+```
+
+The extraction tool also requires FFmpeg's `ffprobe` on `PATH`. It traces the silhouette,
+walks the interior edge graph into simplified vector strokes, bakes motion and contour
+correspondence for interpolation, and records the source video's SHA-256 in the JSON.
+The optional preview directory contains every traced frame
+and a source/outline contact sheet for inspection. Python, NumPy and OpenCV are only
+needed for regeneration, not for `cargo run`.
+
+## Checks
+
+```sh
+cargo fmt --check
+RUSTFLAGS="-Z threads=22" cargo +nightly check --all-targets --features "bevy/dynamic_linking bevy/debug"
+RUSTFLAGS="-Z threads=22" cargo +nightly test --features "bevy/dynamic_linking bevy/debug"
+RUSTFLAGS="-Z threads=22" cargo +nightly clippy --all-targets --features "bevy/dynamic_linking bevy/debug"
+```
+
+Essentia is an offline Python dependency under the
+[AGPL-3.0-only license](https://pypi.org/project/essentia-tensorflow/2.1b6.dev1389/).
+The former native Loop Tempo Estimator and PFFFT integration have been removed.
