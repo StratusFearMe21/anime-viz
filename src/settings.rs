@@ -14,6 +14,7 @@ impl Plugin for VisualSettingsPlugin {
 pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
+    pub lasers: LaserSettings,
     pub triangle_stroke_width: f32,
     pub circle_stroke_width: f32,
     pub dancer_stroke_width: f32,
@@ -29,6 +30,7 @@ impl Default for VisualSettings {
         Self {
             start_songs_paused: false,
             bloom_amount: 0.5,
+            lasers: LaserSettings::default(),
             triangle_stroke_width: 2.5,
             circle_stroke_width: 2.5,
             dancer_stroke_width: 2.5,
@@ -39,15 +41,146 @@ impl Default for VisualSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserSettings {
+    pub lightness_boost: f32,
+    pub min_note_seconds: f64,
+    pub duration_scale: f64,
+    pub length: f32,
+    pub width: f32,
+    pub direction_split: u8,
+    pub tail_fraction: f32,
+    pub edge_softness: f32,
+}
+
+impl Default for LaserSettings {
+    fn default() -> Self {
+        Self {
+            lightness_boost: 0.2,
+            min_note_seconds: 0.1,
+            duration_scale: 1.0,
+            length: 75.0,
+            width: 10.0,
+            direction_split: 6,
+            tail_fraction: 0.35,
+            edge_softness: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    #[default]
+    General,
+    Lasers,
+}
+
+impl SettingsCategory {
+    const ALL: [Self; 2] = [Self::General, Self::Lasers];
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "Playback and strokes",
+            Self::Lasers => "Lasers",
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct SettingsPanel {
     pub open: bool,
+    pub category: SettingsCategory,
 }
 
 #[derive(SystemParam)]
 pub struct SettingsUi<'w> {
     pub panel: ResMut<'w, SettingsPanel>,
     pub values: ResMut<'w, VisualSettings>,
+}
+
+fn number<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    suffix: &str,
+) {
+    let previous = *value;
+    ui.push_id(label, |ui| {
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::DragValue::new(value)
+                    .range(range)
+                    .speed(if N::INTEGRAL { 1.0 } else { 0.1 })
+                    .suffix(suffix),
+            );
+            response.labelled_by(ui.label(label).id);
+        });
+    });
+    if !value.to_f64().is_finite() {
+        *value = previous;
+    }
+}
+
+fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
+    ui.small(
+        "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
+    );
+    number(
+        ui,
+        "Laser length",
+        &mut settings.length,
+        0.001..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Laser thickness",
+        &mut settings.width,
+        0.001..=256.0,
+        " px",
+    );
+    number(
+        ui,
+        "Lightness boost",
+        &mut settings.lightness_boost,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Minimum note duration",
+        &mut settings.min_note_seconds,
+        0.0..=60.0,
+        " s",
+    );
+    number(
+        ui,
+        "Travel duration multiplier",
+        &mut settings.duration_scale,
+        0.001..=64.0,
+        " ×",
+    );
+    number(
+        ui,
+        "Increasing-direction pitch classes",
+        &mut settings.direction_split,
+        0..=12,
+        "",
+    );
+    number(
+        ui,
+        "Tail fade fraction",
+        &mut settings.tail_fraction,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Edge softness",
+        &mut settings.edge_softness,
+        0.0..=8.0,
+        " px",
+    );
 }
 
 pub fn show_settings(
@@ -57,9 +190,20 @@ pub fn show_settings(
 ) {
     egui::Window::new("Settings")
         .open(&mut panel.open)
-        .resizable(false)
-        .default_width(310.0)
+        .resizable(true)
+        .default_width(660.0)
+        .default_height(520.0)
         .show(context, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for category in SettingsCategory::ALL {
+                    ui.selectable_value(&mut panel.category, category, category.label());
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
+                match panel.category {
+                    SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::General => {
             ui.strong("Playback");
             ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
             ui.small("Applies to the next song loaded. Press Space to play or pause.");
@@ -99,9 +243,20 @@ pub fn show_settings(
             settings.circle_fade_start = start / 100.0;
             settings.circle_fade_end = end / 100.0;
             ui.small(format!("Distance to the nearest screen edge, including stroke margin. Rings stay visible until their radius reaches {:.0} px and the nearest edge.", crate::visualizer::BASS_MIN_DESPAWN_RADIUS));
+                    }
+                }
+            });
             ui.separator();
-            if ui.button("Reset to defaults").clicked() {
-                *settings = VisualSettings::default();
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Reset category").clicked() {
+                    let defaults = VisualSettings::default();
+                    match panel.category {
+                        SettingsCategory::Lasers => settings.lasers = defaults.lasers,
+                        SettingsCategory::General => { let lasers = settings.lasers; *settings = defaults; settings.lasers = lasers; }
+                    }
+                }
+                if ui.button("Reset all settings").clicked() { *settings = VisualSettings::default(); }
+                ui.small("Session only");
+            });
         });
 }

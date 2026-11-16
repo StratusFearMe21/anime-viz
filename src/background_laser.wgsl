@@ -2,7 +2,7 @@
 
 struct LaserMaterial {
     color: vec4<f32>,
-    // Bolt length and thickness in logical pixels; z/w are reserved.
+    // Bolt length, thickness, tail fade fraction and minimum edge softness.
     geometry: vec4<f32>,
 };
 
@@ -16,9 +16,9 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     let cap = max(min(half_size.x, half_size.y), 0.000001);
     let side = max(half_size.y, 0.000001);
     let distance = length(vec2(max(abs(point.x) - (half_size.x - cap), 0.0) / cap, point.y / side)) - 1.0;
-    let antialias = max(fwidth(distance), 0.5 / side);
+    let antialias = max(fwidth(distance), material.geometry.w / side);
     let coverage = 1.0 - smoothstep(-antialias, antialias, distance);
     // Local +x is the head; the entity rotation mirrors leftward bolts.
-    let tail = smoothstep(0.0, 0.35, mesh.uv.x);
+    let tail = select(1.0, smoothstep(0.0, max(material.geometry.z, 0.000001), mesh.uv.x), material.geometry.z > 0.0);
     return vec4(material.color.rgb, material.color.a * coverage * tail);
 }

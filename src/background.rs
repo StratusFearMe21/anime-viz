@@ -16,6 +16,7 @@ use crate::{
     midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
     player::MusicPlayer,
     scene_theme::{ScenePalette, SceneThemeSystems},
+    settings::VisualSettings,
 };
 
 pub struct PitchBackgroundPlugin;
@@ -24,6 +25,7 @@ impl Plugin for PitchBackgroundPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "background_laser.wgsl");
         app.add_plugins(Material2dPlugin::<LaserMaterial>::default())
+            .init_resource::<VisualSettings>()
             .init_resource::<PitchFlashes>()
             .init_resource::<ScenePalette>()
             .add_systems(Startup, (setup_background, setup_lasers))
@@ -47,14 +49,19 @@ const ATTACK_SECONDS: f64 = 0.02;
 /// Starting OKHSL lightness at middle C, before octave scaling and scene bloom.
 const SEGMENT_LIGHTNESS_BASELINE: f32 = 0.4;
 /// Added OKHSL lightness above the triggering note's octave-dependent peak.
+#[cfg(test)]
 const SEGMENT_LASER_LIGHTNESS_BOOST: f32 = 0.2;
 /// MIDI notes must be strictly longer than this duration to spawn a laser.
+#[cfg(test)]
 const SEGMENT_LASER_MIN_NOTE_SECONDS: f64 = 0.1;
 /// Fraction/multiple of the MIDI note's duration used for travel to the screen edge.
+#[cfg(test)]
 const SEGMENT_LASER_DURATION_SCALE: f64 = 1.0;
 /// Maximum bolt length in logical pixels, independent of the viewport size.
+#[cfg(test)]
 const SEGMENT_LASER_LENGTH: f32 = 75.0;
 /// Bolt thickness in logical pixels, independent of the viewport size.
+#[cfg(test)]
 const SEGMENT_LASER_WIDTH: f32 = 10.0;
 
 /// Pitch order follows the longer viewport axis, retaining landscape at a tie.
@@ -152,14 +159,23 @@ struct PitchLaser {
 }
 
 impl PitchLaser {
+    #[cfg(test)]
     fn new(note: &MidiNoteEvent, playback: &MidiPlayback) -> Option<Self> {
+        Self::with_settings(note, playback, &VisualSettings::default())
+    }
+
+    fn with_settings(
+        note: &MidiNoteEvent,
+        playback: &MidiPlayback,
+        settings: &VisualSettings,
+    ) -> Option<Self> {
         let end_seconds = note.end_seconds?;
-        let duration_seconds = (end_seconds - note.seconds) * SEGMENT_LASER_DURATION_SCALE;
+        let duration_seconds = (end_seconds - note.seconds) * settings.lasers.duration_scale;
         let clock = playback.position_seconds().unwrap_or(note.seconds);
         if !duration_seconds.is_finite()
             || duration_seconds <= 0.0
             // Use the original MIDI interval, independently of the travel scale.
-            || end_seconds <= note.seconds + SEGMENT_LASER_MIN_NOTE_SECONDS
+            || end_seconds <= note.seconds + settings.lasers.min_note_seconds
             || clock < note.seconds
             || clock >= note.seconds + duration_seconds
         {
@@ -173,7 +189,7 @@ impl PitchLaser {
             clock,
             duration_seconds,
             peak_lightness: octave_lightness(note.key),
-            direction: if pitch < PITCH_CLASSES / 2 {
+            direction: if pitch < usize::from(settings.lasers.direction_split) {
                 LaserDirection::Increasing
             } else {
                 LaserDirection::Decreasing
@@ -200,18 +216,23 @@ impl PitchLaser {
         start + (edge - start) * self.progress().clamp(0.0, 1.0)
     }
 
-    fn dimensions(&self, size: Vec2) -> Vec2 {
+    fn dimensions_with(&self, size: Vec2, settings: &VisualSettings) -> Vec2 {
         let layout = PitchLayout::new(size);
         // Grow out of the source, then keep the original fixed bolt dimensions.
         let length = (self.head_along(layout.along) - self.origin_along(layout.along))
             .abs()
-            .clamp(0.001, SEGMENT_LASER_LENGTH);
-        Vec2::new(length, SEGMENT_LASER_WIDTH)
+            .clamp(0.001, settings.lasers.length);
+        Vec2::new(length, settings.lasers.width)
     }
 
+    #[cfg(test)]
     fn transform(&self, size: Vec2) -> Transform {
+        self.transform_with(size, &VisualSettings::default())
+    }
+
+    fn transform_with(&self, size: Vec2, settings: &VisualSettings) -> Transform {
         let layout = PitchLayout::new(size);
-        let dimensions = self.dimensions(size);
+        let dimensions = self.dimensions_with(size, settings);
         let center = layout.point(
             self.head_along(layout.along) - self.direction.sign() * dimensions.x * 0.5,
             (self.cross_fraction - 0.5) * (layout.across - dimensions.y).max(0.0),
@@ -224,12 +245,30 @@ impl PitchLaser {
         }
     }
 
+    #[cfg(test)]
     fn material(&self, size: Vec2, palette: ScenePalette) -> LaserMaterial {
-        let dimensions = self.dimensions(size);
+        self.material_with(size, palette, &VisualSettings::default())
+    }
+
+    fn material_with(
+        &self,
+        size: Vec2,
+        palette: ScenePalette,
+        settings: &VisualSettings,
+    ) -> LaserMaterial {
+        let dimensions = self.dimensions_with(size, settings);
         LaserMaterial {
-            color: segment_color(self.peak_lightness + SEGMENT_LASER_LIGHTNESS_BOOST, palette)
-                .to_linear(),
-            geometry: Vec4::new(dimensions.x, dimensions.y, 0.0, 0.0),
+            color: segment_color(
+                self.peak_lightness + settings.lasers.lightness_boost,
+                palette,
+            )
+            .to_linear(),
+            geometry: Vec4::new(
+                dimensions.x,
+                dimensions.y,
+                settings.lasers.tail_fraction,
+                settings.lasers.edge_softness,
+            ),
         }
     }
 }
@@ -377,9 +416,11 @@ fn spawn_lasers(
     mut notes: MessageReader<MidiNoteEvent>,
     playbacks: Query<&MidiPlayback>,
     flashes: Res<PitchFlashes>,
-    mesh: Res<LaserMesh>,
+    scene: (Res<LaserMesh>, Option<Res<VisualSettings>>),
     mut materials: ResMut<Assets<LaserMaterial>>,
 ) {
+    let (mesh, settings) = scene;
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     for note in notes.read() {
         let Ok(playback) = playbacks.get(note.song) else {
             continue;
@@ -387,7 +428,7 @@ fn spawn_lasers(
         if !flashes.accepts_note(note, playback) {
             continue;
         }
-        let Some(laser) = PitchLaser::new(note, playback) else {
+        let Some(laser) = PitchLaser::with_settings(note, playback, &settings) else {
             continue;
         };
         // Every onset owns its material and clock, even simultaneous/unison notes.
@@ -412,7 +453,11 @@ fn animate_lasers(
     windows: Query<&Window, With<PrimaryWindow>>,
     playbacks: Query<&MidiPlayback>,
     time: Res<Time<Real>>,
-    scene: (Res<PitchFlashes>, Res<ScenePalette>),
+    scene: (
+        Res<PitchFlashes>,
+        Res<ScenePalette>,
+        Option<Res<VisualSettings>>,
+    ),
     mut lasers: Query<(
         Entity,
         &mut PitchLaser,
@@ -421,7 +466,8 @@ fn animate_lasers(
     )>,
     mut materials: ResMut<Assets<LaserMaterial>>,
 ) {
-    let (flashes, palette) = scene;
+    let (flashes, palette, settings) = scene;
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     let size = windows
         .single()
         .ok()
@@ -440,9 +486,14 @@ fn animate_lasers(
         let Some(size) = size else {
             continue;
         };
-        *transform = laser.transform(size);
+        laser.direction = if laser.pitch < usize::from(settings.lasers.direction_split) {
+            LaserDirection::Increasing
+        } else {
+            LaserDirection::Decreasing
+        };
+        *transform = laser.transform_with(size, &settings);
         if let Some(mut material) = materials.get_mut(&material.0) {
-            let next = laser.material(size, *palette);
+            let next = laser.material_with(size, *palette, &settings);
             if material.color != next.color || material.geometry != next.geometry {
                 *material = next;
             }
@@ -503,6 +554,91 @@ mod tests {
     use super::*;
     use crate::midi::{LoudestTracks, MidiSequence};
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn settings_resize_active_lasers_without_changing_their_travel_deadline() {
+        use crate::settings::VisualSettings;
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<LaserMaterial>>()
+            .init_resource::<ScenePalette>()
+            .init_resource::<Time<Real>>()
+            .add_message::<MidiNoteEvent>()
+            .add_systems(Update, (spawn_lasers, animate_lasers).chain());
+        let song = app.world_mut().spawn(playback()).id();
+        app.insert_resource(PitchFlashes {
+            song: Some(song),
+            ..default()
+        });
+        app.world_mut().spawn((
+            Window {
+                resolution: (1200, 600).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.world_mut().run_system_once(setup_lasers).unwrap();
+        app.world_mut().write_message(MidiNoteEvent {
+            song,
+            ..note(0.0, 60, 2)
+        });
+        app.update();
+        let entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PitchLaser>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut().get_mut::<PitchLaser>(entity).unwrap().clock = 0.25;
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<Transform>(entity)
+                .unwrap()
+                .scale
+                .truncate(),
+            Vec2::new(75.0, 10.0)
+        );
+        let cross = app
+            .world()
+            .get::<PitchLaser>(entity)
+            .unwrap()
+            .cross_fraction;
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.lasers.length = 120.0;
+            settings.lasers.width = 18.0;
+            settings.lasers.duration_scale = 9.0;
+            settings.lasers.tail_fraction = 0.6;
+        }
+        app.update();
+        let laser = app.world().get::<PitchLaser>(entity).unwrap();
+        assert_eq!(laser.duration_seconds, 0.5);
+        assert_eq!(laser.clock, 0.25);
+        assert_eq!(laser.cross_fraction, cross);
+        assert_eq!(
+            app.world()
+                .get::<Transform>(entity)
+                .unwrap()
+                .scale
+                .truncate(),
+            Vec2::new(120.0, 18.0)
+        );
+        let material = &app
+            .world()
+            .get::<MeshMaterial2d<LaserMaterial>>(entity)
+            .unwrap()
+            .0;
+        assert_eq!(
+            app.world()
+                .resource::<Assets<LaserMaterial>>()
+                .get(material)
+                .unwrap()
+                .geometry
+                .z,
+            0.6
+        );
+    }
 
     fn playback() -> MidiPlayback {
         MidiPlayback::new(MidiSequence {
