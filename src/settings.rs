@@ -1,3 +1,4 @@
+use crate::scene_theme::ScenePalette;
 use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy_egui::egui;
 
@@ -15,6 +16,7 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
+    pub palettes: PaletteSettings,
     pub dancer: DancerVisualSettings,
     pub shapes: ShapeSettings,
     pub background: BackgroundSettings,
@@ -34,6 +36,7 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
+            palettes: PaletteSettings::default(),
             dancer: DancerVisualSettings::default(),
             shapes: ShapeSettings::default(),
             background: BackgroundSettings::default(),
@@ -278,6 +281,39 @@ impl Default for DancerVisualSettings {
     }
 }
 
+const DEFAULT_PALETTE_COLORS: [[[u8; 3]; 3]; 10] = [
+    [[0, 229, 255], [255, 79, 163], [255, 209, 102]],
+    [[92, 255, 209], [179, 136, 255], [255, 125, 125]],
+    [[197, 255, 61], [170, 119, 255], [77, 202, 255]],
+    [[255, 150, 61], [255, 92, 147], [153, 149, 255]],
+    [[255, 77, 94], [86, 245, 140], [92, 157, 255]],
+    [[50, 230, 196], [255, 155, 84], [225, 140, 255]],
+    [[64, 232, 160], [102, 159, 255], [255, 204, 102]],
+    [[255, 142, 212], [118, 228, 255], [255, 240, 128]],
+    [[189, 155, 255], [140, 242, 255], [255, 179, 138]],
+    [[255, 90, 79], [71, 222, 255], [255, 241, 206]],
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaletteSettings {
+    pub colors: [[[u8; 3]; 3]; 10],
+    pub minimum_distance: f32,
+    pub distance_weights: [f32; 3],
+    pub idle_palette: ScenePalette,
+    pub note_brightness_gain: f32,
+}
+impl Default for PaletteSettings {
+    fn default() -> Self {
+        Self {
+            colors: DEFAULT_PALETTE_COLORS,
+            minimum_distance: 0.22,
+            distance_weights: [0.5, 0.25, 0.25],
+            idle_palette: ScenePalette::Neon,
+            note_brightness_gain: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaserSettings {
     pub lightness_boost: f32,
@@ -309,6 +345,7 @@ impl Default for LaserSettings {
 pub enum SettingsCategory {
     #[default]
     General,
+    Palettes,
     Dancer,
     Shapes,
     Background,
@@ -316,8 +353,9 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
+        Self::Palettes,
         Self::Dancer,
         Self::Shapes,
         Self::Background,
@@ -326,6 +364,7 @@ impl SettingsCategory {
     fn label(self) -> &'static str {
         match self {
             Self::General => "Playback and strokes",
+            Self::Palettes => "Palettes",
             Self::Dancer => "Dancer",
             Self::Shapes => "Note shapes",
             Self::Background => "Background",
@@ -628,6 +667,91 @@ fn dancer_controls(ui: &mut egui::Ui, s: &mut DancerVisualSettings) {
     ui.small("Flash decay applies to new hits. Outline, fit and brightness update live.");
 }
 
+fn color_editor(ui: &mut egui::Ui, label: &str, color: &mut [u8; 3]) {
+    ui.push_id(label, |ui| {
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgb(color);
+            let id = ui.make_persistent_id("hex");
+            let current = format!("{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+            let mut hex = if ui.memory(|m| m.has_focus(id)) {
+                ui.data(|d| d.get_temp::<String>(id))
+                    .unwrap_or_else(|| current.clone())
+            } else {
+                current
+            };
+            ui.label("#");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut hex)
+                    .id(id)
+                    .desired_width(75.0)
+                    .char_limit(6),
+            );
+            if response.changed()
+                && hex.len() == 6
+                && let Ok(rgb) = u32::from_str_radix(&hex, 16)
+            {
+                *color = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
+            }
+            ui.data_mut(|d| d.insert_temp(id, hex));
+            response.labelled_by(ui.label(label).id);
+        });
+    });
+}
+
+fn palettes_controls(ui: &mut egui::Ui, s: &mut PaletteSettings) {
+    number(
+        ui,
+        "Minimum palette distance",
+        &mut s.minimum_distance,
+        0.0..=1.0,
+        "",
+    );
+    number(
+        ui,
+        "Note brightness multiplier",
+        &mut s.note_brightness_gain,
+        0.0..=16.0,
+        " ×",
+    );
+    ui.small("Colors update live. Distance and weights affect the next song's shuffled order.");
+    let previous = s.distance_weights;
+    for (i, role) in [
+        "Primary distance weight",
+        "Low-note distance weight",
+        "High-note distance weight",
+    ]
+    .iter()
+    .enumerate()
+    {
+        number(ui, role, &mut s.distance_weights[i], 0.0..=1.0, "");
+    }
+    if s.distance_weights.iter().sum::<f32>() <= f32::EPSILON {
+        s.distance_weights = previous;
+    }
+    egui::ComboBox::from_label("Initial idle palette")
+        .selected_text(s.idle_palette.name())
+        .show_ui(ui, |ui| {
+            for palette in ScenePalette::ALL {
+                ui.selectable_value(&mut s.idle_palette, palette, palette.name());
+            }
+        });
+    for (i, palette) in ScenePalette::ALL.into_iter().enumerate() {
+        ui.push_id(i, |ui| {
+            ui.collapsing(palette.name(), |ui| {
+                for (role, color) in ["Background / dancer", "Low note", "High note"]
+                    .into_iter()
+                    .zip(&mut s.colors[i])
+                {
+                    color_editor(ui, role, color);
+                }
+                if ui.button("Restore palette colors").clicked() {
+                    s.colors[i] = DEFAULT_PALETTE_COLORS[i];
+                }
+            });
+        });
+    }
+}
+
 fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
     ui.small(
         "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
@@ -710,6 +834,7 @@ pub fn show_settings(
             egui::ScrollArea::vertical().max_height((ui.available_height() - 45.0).max(120.0)).show(ui, |ui| {
                 match panel.category {
                     SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
+                    SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
                     SettingsCategory::Dancer => dancer_controls(ui, &mut settings.dancer),
                     SettingsCategory::Shapes => shapes_controls(ui, &mut settings.shapes),
                     SettingsCategory::Background => background_controls(ui, &mut settings.background),
@@ -762,6 +887,7 @@ pub fn show_settings(
                     let defaults = VisualSettings::default();
                     match panel.category {
                         SettingsCategory::Lasers => settings.lasers = defaults.lasers,
+                        SettingsCategory::Palettes => settings.palettes = defaults.palettes,
                         SettingsCategory::Dancer => settings.dancer = defaults.dancer,
                         SettingsCategory::Shapes => settings.shapes = defaults.shapes,
                         SettingsCategory::Background => settings.background = defaults.background,

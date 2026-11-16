@@ -95,7 +95,7 @@ impl BassFlash {
         self.color_with(palette, &VisualSettings::default())
     }
     fn color_with(&self, palette: ScenePalette, settings: &VisualSettings) -> Color {
-        let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_srgb());
+        let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_with(&settings.palettes));
         // Preserve the palette's complete baseline color. Bright palettes still
         // have headroom to flash without a hard cap dimming their resting pose.
         color.lightness += (1.0 - color.lightness) * self.strength * settings.dancer.flash_headroom;

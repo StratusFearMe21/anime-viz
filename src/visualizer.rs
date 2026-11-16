@@ -223,11 +223,19 @@ fn apply_palette(
     }
     let settings = settings.as_deref().cloned().unwrap_or_default();
     for (mut shape, blend) in &mut shapes {
-        shape.color = palette.note_color(blend.value(&settings), shape.note.velocity);
+        shape.color = palette.note_color_with(
+            blend.value(&settings),
+            shape.note.velocity,
+            &settings.palettes,
+        );
     }
     for (pulse, gizmo, blend) in &rings {
         let rgb = palette
-            .note_color(blend.value(&settings), pulse.note.velocity)
+            .note_color_with(
+                blend.value(&settings),
+                pulse.note.velocity,
+                &settings.palettes,
+            )
             .to_linear();
         let changed = assets.get(&gizmo.handle).is_some_and(|asset| {
             asset.strip_colors.iter().any(|c| {
@@ -297,7 +305,11 @@ fn spawn_geometry(
                 note,
                 clock,
                 edge_fraction: rand::random::<f32>(),
-                color: palette.note_color(blend.value(&settings), note.velocity),
+                color: palette.note_color_with(
+                    blend.value(&settings),
+                    note.velocity,
+                    &settings.palettes,
+                ),
                 phase: GeometryPhase::Triangle,
             },
             blend,
@@ -345,7 +357,8 @@ fn spawn_bass_rings(
                 .pitch_blend_option_at(note.seconds, note.key)
                 .unwrap_or(f32::NAN),
         );
-        let color = palette.note_color(blend.value(&settings), note.velocity);
+        let color =
+            palette.note_color_with(blend.value(&settings), note.velocity, &settings.palettes);
         let mut geometry = GizmoAsset::new();
         let mut drum_offset = None;
         let (name, rotation) = if note.channel == DRUM_CHANNEL {
@@ -699,6 +712,42 @@ mod tests {
             .advance_by(Duration::from_secs_f64(1.71));
         app.world_mut().run_system_once(animate_geometry).unwrap();
         assert!(app.world().get_entity(entity).is_err());
+    }
+
+    #[test]
+    fn editing_palette_colors_recolors_active_shapes_without_switching_palette_or_phase() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>()
+            .init_resource::<Assets<GizmoAsset>>()
+            .add_systems(Update, apply_palette);
+        let entity = app
+            .world_mut()
+            .spawn((
+                NoteGeometry {
+                    note: note(60, 0),
+                    edge_fraction: 0.4,
+                    color: Color::WHITE,
+                    phase: GeometryPhase::Diamond,
+                    clock: 0.25,
+                },
+                PitchBlend(0.0),
+            ))
+            .id();
+        app.update();
+        let before = app.world().get::<NoteGeometry>(entity).unwrap().color;
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .palettes
+            .colors[0][1] = [0, 255, 0];
+        app.update();
+        let shape = app.world().get::<NoteGeometry>(entity).unwrap();
+        assert_ne!(shape.color, before);
+        let color = shape.color.to_linear();
+        assert!(color.green > 0.7 && color.red.abs() < 0.0001 && color.blue.abs() < 0.0001);
+        assert_eq!(shape.clock, 0.25);
+        assert_eq!(shape.phase, GeometryPhase::Diamond);
+        assert_eq!(*app.world().resource::<ScenePalette>(), ScenePalette::Neon);
     }
 
     fn note(key: u8, channel: u8) -> MidiNoteEvent {

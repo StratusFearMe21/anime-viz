@@ -263,10 +263,11 @@ impl PitchLaser {
     ) -> LaserMaterial {
         let dimensions = self.dimensions_with(size, settings);
         LaserMaterial {
-            color: segment_color(
+            color: segment_color_with(
                 restyle_lightness(self.peak_lightness, &settings.background)
                     + settings.lasers.lightness_boost,
                 palette,
+                settings,
             )
             .to_linear(),
             geometry: Vec4::new(
@@ -349,11 +350,15 @@ fn restyle_lightness(peak: f32, settings: &BackgroundSettings) -> f32 {
         .clamp(0.0, 1.0)
 }
 
+#[cfg(test)]
 fn segment_color(lightness: f32, palette: ScenePalette) -> Color {
+    segment_color_with(lightness, palette, &VisualSettings::default())
+}
+fn segment_color_with(lightness: f32, palette: ScenePalette, settings: &VisualSettings) -> Color {
     if lightness <= 0.0 {
         return Color::BLACK;
     }
-    let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_srgb());
+    let mut color: Okhsl<f32> = Okhsl::from_color(palette.primary_with(&settings.palettes));
     color.lightness = lightness.clamp(0.0, 1.0);
     let rgb: Srgb<f32> = Srgb::from_color(color);
     Color::srgb(rgb.red, rgb.green, rgb.blue)
@@ -581,7 +586,7 @@ fn draw_background(
         let lightness = flashes.hits[strip.0].map_or(0.0, |hit| {
             hit.lightness_with(hit.clock, &settings.background)
         });
-        let color = segment_color(lightness, *palette);
+        let color = segment_color_with(lightness, *palette, &settings);
         let size = Some(layout.strip_size());
         if sprite.color != color || sprite.custom_size != size {
             sprite.color = color;

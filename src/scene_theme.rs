@@ -15,6 +15,7 @@ use rand::{Rng, seq::SliceRandom};
 use crate::{
     midi_playback::{MidiPlayback, MidiPlaybackSystems, MidiSongStageEvent},
     player::MusicPlayer,
+    settings::{PaletteSettings, VisualSettings},
 };
 
 /// Total musical beats for the star's growth/fade-in and covering fade-out.
@@ -25,6 +26,7 @@ const STAR_FADE_BRIGHTNESS: f32 = 0.5;
 const STAR_BRIGHTNESS: f32 = 4.0;
 const STAR_HDR_BOOST_START: f32 = 0.9;
 /// Preferred minimum weighted Oklab distance between neighboring scene palettes.
+#[cfg(test)]
 const MIN_PALETTE_DISTANCE: f32 = 0.22;
 
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,34 +58,53 @@ impl ScenePalette {
         Self::FlameAndIce,
     ];
 
+    #[cfg(test)]
     fn colors(self) -> [Srgb<f32>; 3] {
-        let hex = match self {
-            Self::Neon => [0x00E5FF, 0xFF4FA3, 0xFFD166],
-            Self::Aurora => [0x5CFFD1, 0xB388FF, 0xFF7D7D],
-            Self::Electric => [0xC5FF3D, 0xAA77FF, 0x4DCAFF],
-            Self::Sunset => [0xFF963D, 0xFF5C93, 0x9995FF],
-            Self::Arcade => [0xFF4D5E, 0x56F58C, 0x5C9DFF],
-            Self::Tropical => [0x32E6C4, 0xFF9B54, 0xE18CFF],
-            Self::Jewel => [0x40E8A0, 0x669FFF, 0xFFCC66],
-            Self::Candy => [0xFF8ED4, 0x76E4FF, 0xFFF080],
-            Self::Cosmic => [0xBD9BFF, 0x8CF2FF, 0xFFB38A],
-            Self::FlameAndIce => [0xFF5A4F, 0x47DEFF, 0xFFF1CE],
-        };
-        hex.map(|rgb| {
+        self.colors_with(&PaletteSettings::default())
+    }
+
+    fn colors_with(self, settings: &PaletteSettings) -> [Srgb<f32>; 3] {
+        settings.colors[self as usize].map(|rgb| {
             Srgb::new(
-                ((rgb >> 16) & 0xff) as f32 / 255.0,
-                ((rgb >> 8) & 0xff) as f32 / 255.0,
-                (rgb & 0xff) as f32 / 255.0,
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
             )
         })
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Neon => "Neon",
+            Self::Aurora => "Aurora",
+            Self::Electric => "Electric",
+            Self::Sunset => "Sunset",
+            Self::Arcade => "Arcade",
+            Self::Tropical => "Tropical",
+            Self::Jewel => "Jewel",
+            Self::Candy => "Candy",
+            Self::Cosmic => "Cosmic",
+            Self::FlameAndIce => "Flame & ice",
+        }
+    }
+
     /// Compare matching color roles, prioritizing the background/dancer color.
+    #[cfg(test)]
     fn perceptual_distance(self, other: Self) -> f32 {
-        self.colors()
+        self.distance_with(other, &PaletteSettings::default())
+    }
+    fn distance_with(self, other: Self, settings: &PaletteSettings) -> f32 {
+        self.colors_with(settings)
             .into_iter()
-            .zip(other.colors())
-            .zip([0.5, 0.25, 0.25])
+            .zip(other.colors_with(settings))
+            .zip(settings.distance_weights.map(|weight| {
+                weight
+                    / settings
+                        .distance_weights
+                        .iter()
+                        .sum::<f32>()
+                        .max(f32::EPSILON)
+            }))
             .map(|((first, second), weight)| {
                 let first: Oklab<f32> = Oklab::from_color(first);
                 let second: Oklab<f32> = Oklab::from_color(second);
@@ -96,34 +117,59 @@ impl ScenePalette {
             .sqrt()
     }
 
+    #[cfg(test)]
     pub fn primary_srgb(self) -> Srgb<f32> {
-        self.colors()[0]
+        self.primary_with(&PaletteSettings::default())
+    }
+    pub fn primary_with(self, settings: &PaletteSettings) -> Srgb<f32> {
+        self.colors_with(settings)[0]
     }
 
+    #[cfg(test)]
     fn wipe_tint(self) -> LinearRgba {
-        let rgb = self.colors()[1].into_linear();
+        self.wipe_tint_with(&PaletteSettings::default())
+    }
+    fn wipe_tint_with(self, settings: &PaletteSettings) -> LinearRgba {
+        let rgb = self.colors_with(settings)[1].into_linear();
         LinearRgba::rgb(rgb.red, rgb.green, rgb.blue)
     }
 
     /// Region-relative pitch spans the Oklab gradient; velocity scales luminance
     /// in linear RGB, preserving the blended chromaticity and opaque stroke.
+    #[cfg(test)]
     pub fn note_color(self, pitch_blend: f32, velocity: u8) -> Color {
-        let [_, low, high] = self.colors();
+        self.note_color_with(pitch_blend, velocity, &PaletteSettings::default())
+    }
+    pub fn note_color_with(
+        self,
+        pitch_blend: f32,
+        velocity: u8,
+        settings: &PaletteSettings,
+    ) -> Color {
+        let [_, low, high] = self.colors_with(settings);
         let low: Oklab<f32> = Oklab::from_color(low);
         let high: Oklab<f32> = Oklab::from_color(high);
         let mixed = low.mix(high, pitch_blend.clamp(0.0, 1.0));
         let rgb: LinSrgb<f32> = LinSrgb::from_color(mixed);
-        let gain = f32::from(velocity.min(127)) / 127.0;
+        let gain = f32::from(velocity.min(127)) / 127.0 * settings.note_brightness_gain;
         Color::linear_rgb(rgb.red * gain, rgb.green * gain, rgb.blue * gain)
     }
 }
 
 const PALETTE_COUNT: usize = ScenePalette::ALL.len();
 
+#[cfg(test)]
 fn shuffled_palettes(minimum: f32, rng: &mut impl Rng) -> [ScenePalette; PALETTE_COUNT] {
+    shuffled_palettes_with(minimum, rng, &PaletteSettings::default())
+}
+fn shuffled_palettes_with(
+    minimum: f32,
+    rng: &mut impl Rng,
+    settings: &PaletteSettings,
+) -> [ScenePalette; PALETTE_COUNT] {
     let distances: [[f32; PALETTE_COUNT]; PALETTE_COUNT] = std::array::from_fn(|first| {
         std::array::from_fn(|second| {
-            ScenePalette::ALL[first].perceptual_distance(ScenePalette::ALL[second])
+            ScenePalette::ALL[first].distance_with(ScenePalette::ALL[second], settings)
         })
     });
     let mut order: [usize; PALETTE_COUNT] = std::array::from_fn(|index| index);
@@ -190,6 +236,7 @@ struct Wipe {
     start_seconds: f64,
     elapsed_beats: f64,
     color: LinearRgba,
+    source: ScenePalette,
     target: ScenePalette,
     switched: bool,
 }
@@ -220,7 +267,17 @@ impl Default for StageTheme {
 }
 
 impl StageTheme {
+    #[cfg(test)]
     fn sync_song(&mut self, song: Option<Entity>, palette: &mut ScenePalette, rng: &mut impl Rng) {
+        self.sync_song_with(song, palette, rng, &PaletteSettings::default());
+    }
+    fn sync_song_with(
+        &mut self,
+        song: Option<Entity>,
+        palette: &mut ScenePalette,
+        rng: &mut impl Rng,
+        settings: &PaletteSettings,
+    ) {
         if let Some(song) = song
             && self.song != Some(song)
         {
@@ -228,7 +285,7 @@ impl StageTheme {
                 song: Some(song),
                 ..default()
             };
-            self.palette_order = shuffled_palettes(MIN_PALETTE_DISTANCE, rng);
+            self.palette_order = shuffled_palettes_with(settings.minimum_distance, rng, settings);
             *palette = self.palette_order[0];
         }
     }
@@ -264,7 +321,8 @@ impl StageTheme {
         self.wipes.push_back(Wipe {
             start_seconds: event.seconds,
             elapsed_beats: 0.0,
-            color: source.wipe_tint(),
+            color: source.wipe_tint_with(&PaletteSettings::default()),
+            source,
             target: self.next_palette(source),
             switched: false,
         });
@@ -318,7 +376,8 @@ impl StageTheme {
         self.wipes.push_back(Wipe {
             start_seconds: self.clock,
             elapsed_beats: progress * STAR_WIPE_BEATS,
-            color: palette.wipe_tint(),
+            color: palette.wipe_tint_with(&PaletteSettings::default()),
+            source: palette,
             target: self.next_palette(palette),
             switched: false,
         });
@@ -332,9 +391,20 @@ fn update_theme(
     time: Res<Time<Real>>,
     mut theme: ResMut<StageTheme>,
     mut palette: ResMut<ScenePalette>,
+    settings: Option<Res<VisualSettings>>,
 ) {
-    let mut next_palette = *palette;
-    theme.sync_song(player.song_entity(), &mut next_palette, &mut rand::rng());
+    let settings = settings.as_deref().cloned().unwrap_or_default();
+    let mut next_palette = if theme.song.is_none() && player.song_entity().is_none() {
+        settings.palettes.idle_palette
+    } else {
+        *palette
+    };
+    theme.sync_song_with(
+        player.song_entity(),
+        &mut next_palette,
+        &mut rand::rng(),
+        &settings.palettes,
+    );
     for stage in stages.read() {
         theme.stage(stage, next_palette);
     }
@@ -432,7 +502,9 @@ fn draw_star(
         With<StarWipe>,
     >,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    settings: Option<Res<VisualSettings>>,
 ) {
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     let Ok(window) = windows.single() else {
         return;
     };
@@ -445,7 +517,7 @@ fn draw_star(
         transform.scale = Vec3::new(radius, radius, 1.0);
         *visibility = Visibility::Inherited;
         if let Some(mut material) = materials.get_mut(&material.0) {
-            material.color = wipe_color(wipe.color, opacity);
+            material.color = wipe_color(wipe.source.wipe_tint_with(&settings.palettes), opacity);
         }
     }
 }
