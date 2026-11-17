@@ -12,8 +12,9 @@ use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEven
 /// MIDI channel 10, using zero-based channel indices.
 pub const DRUM_CHANNEL: u8 = 9;
 
-/// Resolution of the constant-tempo clock used by offline processing.
+/// Resolution of the beat-tracked clock used by offline processing.
 pub const MERGED_PPQ: u16 = 1_920;
+const MIN_TRACKED_BPM: f64 = 105.0;
 pub const SONGFORMER_TRACK_NAME: &[u8] = b"Oscili SongFormer segments";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,132 @@ pub struct MidiSequence {
     pub drum_velocity_ranks: DrumVelocityRanks,
     /// First explicit MIDI tempo, in BPM; absent when the file has no tempo event.
     pub bpm: Option<f64>,
+    pub tempos: Vec<SongTempo>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SongTempo {
+    pub seconds: f64,
+    pub bpm: f64,
+    beat: f64,
+}
+
+/// The serialized tempo clock, shared by merging and native loudness analysis.
+/// All conversions use the rounded MIDI tempos, avoiding a second drifting clock.
+#[derive(Debug)]
+pub struct MergedTempoMap(Vec<MergedTempoPoint>);
+
+#[derive(Debug)]
+struct MergedTempoPoint {
+    tick: u64,
+    seconds: f64,
+    micros: u32,
+}
+
+impl MergedTempoMap {
+    pub fn from_beats(beats: &[f64]) -> Result<Self, String> {
+        if beats.len() < 2 || beats.iter().any(|t| !t.is_finite() || *t < 0.0) {
+            return Err("Beat This! must return at least two finite, nonnegative beats".into());
+        }
+        let max_micros = tempo_micros(MIN_TRACKED_BPM)?;
+        for pair in beats.windows(2) {
+            if pair[1] <= pair[0] || pair[1] - pair[0] > 60.0 / MIN_TRACKED_BPM + 1e-9 {
+                return Err(format!(
+                    "Beat This! beats must increase and respect the {MIN_TRACKED_BPM} BPM minimum"
+                ));
+            }
+        }
+        let first_duration = beats[1] - beats[0];
+        let opening_beats = (beats[0] / first_duration).ceil();
+        if opening_beats >= (u64::MAX / u64::from(MERGED_PPQ)) as f64 {
+            return Err("Beat grid exceeds MIDI clock range".into());
+        }
+        let opening_duration = if opening_beats > 0.0 {
+            beats[0] / opening_beats
+        } else {
+            first_duration
+        };
+        tempo_micros(60.0 / opening_duration)?;
+        // The shortened opening interval places the first detection on an
+        // integer quarter note without shifting any audio. Round upwards here
+        // so the final opening beat can correct the tiny accumulated error.
+        let micros = (opening_duration * 1_000_000.0)
+            .ceil()
+            .min(f64::from(max_micros)) as u32;
+        let mut map = Self(vec![MergedTempoPoint {
+            tick: 0,
+            seconds: 0.0,
+            micros,
+        }]);
+        let first_tick = opening_beats as u64 * u64::from(MERGED_PPQ);
+        if opening_beats > 1.0 {
+            let tick = first_tick - u64::from(MERGED_PPQ);
+            let seconds = map.seconds_at_beat(opening_beats - 1.0);
+            let micros = tempo_micros(60.0 / (beats[0] - seconds))?.min(max_micros);
+            if micros != map.0[0].micros {
+                map.0.push(MergedTempoPoint {
+                    tick,
+                    seconds,
+                    micros,
+                });
+            }
+        }
+        // Every detected beat is now an integer quarter note, one PPQ apart.
+        for (index, pair) in beats.windows(2).enumerate() {
+            let tick = first_tick
+                .checked_add(
+                    (index as u64)
+                        .checked_mul(u64::from(MERGED_PPQ))
+                        .ok_or("Beat grid exceeds MIDI clock range")?,
+                )
+                .ok_or("Beat grid exceeds MIDI clock range")?;
+            let seconds = map.seconds_at_beat(tick as f64 / f64::from(MERGED_PPQ));
+            // Compensate integer-microsecond rounding at every beat, so drift
+            // cannot accumulate over a long recording.
+            let micros = tempo_micros(60.0 / (pair[1] - seconds))?.min(max_micros);
+            if tick == 0 {
+                map.0[0].micros = micros;
+            } else if micros != map.0.last().expect("opening tempo").micros {
+                map.0.push(MergedTempoPoint {
+                    tick,
+                    seconds,
+                    micros,
+                });
+            }
+        }
+        Ok(map)
+    }
+
+    #[cfg(test)]
+    pub fn constant(bpm: f64) -> Result<Self, String> {
+        Ok(Self(vec![MergedTempoPoint {
+            tick: 0,
+            seconds: 0.0,
+            micros: tempo_micros(bpm)?,
+        }]))
+    }
+
+    fn tick_at_seconds(&self, seconds: f64) -> u64 {
+        let index = self
+            .0
+            .partition_point(|p| p.seconds <= seconds)
+            .saturating_sub(1);
+        let p = &self.0[index];
+        (p.tick as f64
+            + (seconds - p.seconds) * 1_000_000.0 * f64::from(MERGED_PPQ) / f64::from(p.micros))
+        .round() as u64
+    }
+
+    pub fn seconds_at_beat(&self, beat: f64) -> f64 {
+        let tick = beat * f64::from(MERGED_PPQ);
+        let index = self
+            .0
+            .partition_point(|p| p.tick as f64 <= tick)
+            .saturating_sub(1);
+        let p = &self.0[index];
+        p.seconds
+            + (tick - p.tick as f64) * f64::from(p.micros) / (1_000_000.0 * f64::from(MERGED_PPQ))
+    }
 }
 
 /// Simultaneous `loudest` markers replace the selected tracks until the next change.
@@ -236,13 +363,10 @@ pub struct Transcription<'a> {
 pub fn merge_transcriptions(
     transcriptions: &[Transcription<'_>],
     sections: &[SongSection],
-    bpm: f64,
+    tempo: &MergedTempoMap,
     loudest: &[LoudestMoment],
 ) -> Result<Vec<u8>, String> {
-    // Embed the detected musical tempo and convert original seconds onto that
-    // clock. Changing only the Tempo event would shift every note and marker.
-    let micros_per_beat = tempo_micros(bpm)?;
-    let ticks_per_second = f64::from(MERGED_PPQ) * 1_000_000.0 / f64::from(micros_per_beat);
+    // Convert original seconds through the full detected tempo map.
     let loudest_ticks = loudest_marker_ticks(loudest, transcriptions.len(), MERGED_PPQ)?;
     let mut tracks = vec![Vec::new()];
     let mut time_signatures = Vec::new();
@@ -284,8 +408,7 @@ pub fn merge_transcriptions(
                 if matches!(kind, TrackEventKind::Meta(MetaMessage::Tempo(_))) {
                     continue;
                 }
-                let tick = ((offset + map.seconds_at(source_tick as f64)) * ticks_per_second)
-                    .round() as u64;
+                let tick = tempo.tick_at_seconds(offset + map.seconds_at(source_tick as f64));
                 if let TrackEventKind::Meta(MetaMessage::TimeSignature(n, d, c, b)) = kind {
                     time_signatures.push((tick, [n, d, c, b]));
                     continue;
@@ -361,7 +484,7 @@ pub fn merge_transcriptions(
             {
                 return Err(format!("Invalid SongFormer section: {section:?}"));
             }
-            let tick = (section.start * ticks_per_second).round() as u64;
+            let tick = tempo.tick_at_seconds(section.start);
             let delta = u32::try_from(tick - previous_tick)
                 .ok()
                 .and_then(midly::num::u28::try_from)
@@ -379,7 +502,7 @@ pub fn merge_transcriptions(
         });
         tracks.push(markers);
     }
-    tracks[0] = conductor_track(micros_per_beat, time_signatures)?;
+    tracks[0] = conductor_track(tempo, time_signatures)?;
     let merged = Smf {
         header: midly::Header::new(Format::Parallel, Timing::Metrical(MERGED_PPQ.into())),
         tracks,
@@ -464,20 +587,25 @@ fn insert_loudest_markers(track: &mut Vec<TrackEvent<'_>>, ticks: &[u64]) -> Res
 
 /// Format 1 stores the global tempo and meter map in its first track.
 fn conductor_track(
-    micros_per_beat: u32,
+    tempo: &MergedTempoMap,
     mut signatures: Vec<(u64, [u8; 4])>,
 ) -> Result<Vec<TrackEvent<'static>>, String> {
     signatures.sort_by_key(|(tick, _)| *tick);
     if signatures.first().is_none_or(|(tick, _)| *tick > 0) {
         signatures.insert(0, (0, [4, 2, 24, 8]));
     }
-    let mut track = vec![TrackEvent {
-        delta: 0.into(),
-        kind: TrackEventKind::Meta(MetaMessage::Tempo(micros_per_beat.into())),
-    }];
+    let mut events: Vec<_> = tempo
+        .0
+        .iter()
+        .map(|p| {
+            (
+                p.tick,
+                TrackEventKind::Meta(MetaMessage::Tempo(p.micros.into())),
+            )
+        })
+        .collect();
     let mut previous_signature = None;
     let mut previous_source_tick = None;
-    let mut previous_tick = 0;
     for (tick, signature) in signatures {
         if previous_source_tick == Some(tick) && previous_signature != Some(signature) {
             return Err(format!(
@@ -488,16 +616,22 @@ fn conductor_track(
         if previous_signature == Some(signature) {
             continue;
         }
+        let [n, d, c, b] = signature;
+        events.push((
+            tick,
+            TrackEventKind::Meta(MetaMessage::TimeSignature(n, d, c, b)),
+        ));
+        previous_signature = Some(signature);
+    }
+    events.sort_by_key(|(tick, _)| *tick);
+    let mut previous_tick = 0;
+    let mut track = Vec::with_capacity(events.len() + 1);
+    for (tick, kind) in events {
         let delta = u32::try_from(tick - previous_tick)
             .ok()
             .and_then(midly::num::u28::try_from)
-            .ok_or("Merged MIDI time signature gap exceeds the MIDI delta limit")?;
-        let [n, d, c, b] = signature;
-        track.push(TrackEvent {
-            delta,
-            kind: TrackEventKind::Meta(MetaMessage::TimeSignature(n, d, c, b)),
-        });
-        previous_signature = Some(signature);
+            .ok_or("Merged MIDI conductor gap exceeds the MIDI delta limit")?;
+        track.push(TrackEvent { delta, kind });
         previous_tick = tick;
     }
     track.push(TrackEvent {
@@ -656,7 +790,11 @@ impl MidiSequence {
             events.sort_by_key(|event| event.tick);
             sequence.append_events(events, end, smf.header.timing, 0.0)?;
         }
-        sequence.set_visual_bpm(sequence.bpm.unwrap_or(120.0));
+        for index in 0..sequence.notes.len() {
+            let seconds = sequence.notes[index].seconds;
+            sequence.notes[index].approach_seconds =
+                sequence.seconds_at_beat(sequence.beats_at_seconds(seconds) - 1.0);
+        }
         sequence.ensure_pitch_ranges();
         sequence.ensure_drum_velocity_ranks();
         Ok(sequence)
@@ -690,12 +828,49 @@ impl MidiSequence {
     }
 
     /// Adjust visual lead times without changing decoded note timestamps.
+    #[cfg(test)]
     pub fn set_visual_bpm(&mut self, bpm: f64) {
         if bpm.is_finite() && bpm > 0.0 {
             for note in &mut self.notes {
                 note.approach_seconds = note.seconds - 60.0 / bpm;
             }
         }
+    }
+
+    pub fn bpm_at_seconds(&self, seconds: f64) -> f64 {
+        let index = self
+            .tempos
+            .partition_point(|p| p.seconds <= seconds)
+            .saturating_sub(1);
+        self.tempos.get(index).map_or(120.0, |p| p.bpm)
+    }
+
+    pub fn beats_at_seconds(&self, seconds: f64) -> f64 {
+        let index = self
+            .tempos
+            .partition_point(|p| p.seconds <= seconds)
+            .saturating_sub(1);
+        self.tempos.get(index).map_or(seconds * 2.0, |p| {
+            p.beat + (seconds - p.seconds) * p.bpm / 60.0
+        })
+    }
+
+    pub fn seconds_at_beat(&self, beat: f64) -> f64 {
+        let index = self
+            .tempos
+            .partition_point(|p| p.beat <= beat)
+            .saturating_sub(1);
+        self.tempos
+            .get(index)
+            .map_or(beat * 0.5, |p| p.seconds + (beat - p.beat) * 60.0 / p.bpm)
+    }
+
+    fn push_tempo(&mut self, seconds: f64, bpm: f64) {
+        let beat = self.beats_at_seconds(seconds);
+        if self.tempos.last().is_some_and(|p| p.seconds == seconds) {
+            self.tempos.pop();
+        }
+        self.tempos.push(SongTempo { seconds, bpm, beat });
     }
 
     pub fn preroll_seconds(&self) -> f64 {
@@ -724,6 +899,7 @@ impl MidiSequence {
         offset: f64,
     ) -> Result<f64, String> {
         let map = TempoMap::new(&events, timing)?;
+        self.push_tempo(offset, 120.0);
         for event in events {
             if let TickEventKind::Stage(ref label) = event.kind {
                 self.stages.push(SongStage {
@@ -736,6 +912,10 @@ impl MidiSequence {
                     return Err("MIDI tempo must be greater than zero".into());
                 }
                 self.bpm.get_or_insert(60_000_000.0 / f64::from(tempo));
+                self.push_tempo(
+                    offset + map.seconds_at(event.tick as f64),
+                    60_000_000.0 / f64::from(tempo),
+                );
             }
             if let TickEventKind::Loudest = event.kind {
                 let seconds = offset + map.seconds_at(event.tick as f64);
@@ -892,6 +1072,134 @@ fn seconds_per_tick(timing: Timing, tempo: u32) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_tempo_map_keeps_beats_and_original_event_seconds() {
+        let beats = [0.2, 0.7, 1.0, 1.55, 2.0];
+        let clock = MergedTempoMap::from_beats(&beats).unwrap();
+        let source = encode(
+            Format::SingleTrack,
+            Timing::Metrical(1000.into()),
+            vec![vec![
+                tempo(0, 500_000),
+                note(1300, 60, 91),
+                note(900, 60, 0),
+                end(2800),
+            ]],
+        );
+        let sections = [SongSection {
+            start: 0.9,
+            end: 2.5,
+            label: "verse".into(),
+        }];
+        let bytes = merge_transcriptions(
+            &[Transcription {
+                bytes: &source,
+                routing: StemRouting::Piano,
+            }],
+            &sections,
+            &clock,
+            &[],
+        )
+        .unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let sequence = MidiSequence::parse(&bytes).unwrap();
+        assert!((sequence.notes[0].seconds - 0.65).abs() < 0.00016);
+        assert!((sequence.notes[1].seconds - 1.1).abs() < 0.00016);
+        assert_eq!(sequence.notes[0].velocity, 91);
+        assert!((sequence.stages[0].seconds - 0.9).abs() < 0.00016);
+        assert!(
+            smf.tracks[0]
+                .iter()
+                .filter(|event| matches!(event.kind, TrackEventKind::Meta(MetaMessage::Tempo(_))))
+                .count()
+                >= 4
+        );
+        assert!(
+            smf.tracks[1..]
+                .iter()
+                .flatten()
+                .all(|event| !matches!(event.kind, TrackEventKind::Meta(MetaMessage::Tempo(_))))
+        );
+        let first_tick = clock.tick_at_seconds(beats[0]);
+        assert_eq!(first_tick % u64::from(MERGED_PPQ), 0);
+        for (index, expected) in beats.iter().enumerate() {
+            let beat = first_tick as f64 / f64::from(MERGED_PPQ) + index as f64;
+            assert!((clock.seconds_at_beat(beat) - expected).abs() < 0.00016);
+        }
+        // Tail notes and silence extend the last detected tempo unchanged.
+        assert!(
+            (clock.seconds_at_beat(first_tick as f64 / f64::from(MERGED_PPQ) + 5.0) - 2.45).abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn beat_clock_rounding_does_not_accumulate_over_a_long_performance() {
+        let mut beats = vec![0.123456];
+        for index in 0..20_000 {
+            beats.push(beats.last().unwrap() + if index % 2 == 0 { 0.4999997 } else { 0.3333333 });
+        }
+        let clock = MergedTempoMap::from_beats(&beats).unwrap();
+        let first = clock.tick_at_seconds(beats[0]) as f64 / f64::from(MERGED_PPQ);
+        for (index, seconds) in beats.iter().enumerate().skip(1) {
+            assert!((clock.seconds_at_beat(first + index as f64) - seconds).abs() <= 0.00000051);
+        }
+    }
+
+    #[test]
+    fn tracked_beats_reject_missing_unordered_and_sub_minimum_tempos() {
+        for beats in [
+            vec![],
+            vec![0.0],
+            vec![0.0, 0.0],
+            vec![0.5, 0.2],
+            vec![-0.1, 0.3],
+            vec![0.0, f64::NAN],
+            vec![0.0, f64::INFINITY],
+            vec![0.0, 0.6],
+            vec![0.0, 0.58],
+            vec![0.0, 60.0 / 104.9],
+            vec![0.0, 0.0000001],
+        ] {
+            assert!(MergedTempoMap::from_beats(&beats).is_err(), "{beats:?}");
+        }
+        let period = 60.0 / MIN_TRACKED_BPM;
+        let clock =
+            MergedTempoMap::from_beats(&[0.123456, 0.123456 + period, 0.123456 + 2.0 * period])
+                .unwrap();
+        assert!(
+            clock
+                .0
+                .iter()
+                .all(|p| p.micros <= tempo_micros(MIN_TRACKED_BPM).unwrap())
+        );
+    }
+
+    #[test]
+    fn note_approaches_and_musical_clock_integrate_across_tempo_changes() {
+        let sequence = parse(
+            Format::SingleTrack,
+            Timing::Metrical(1000.into()),
+            vec![vec![
+                tempo(0, 500_000),
+                tempo(1000, 300_000),
+                note(500, 60, 90),
+                tempo(500, 600_000),
+                note(500, 64, 90),
+                end(0),
+            ]],
+        )
+        .unwrap();
+        assert!((sequence.notes[0].seconds - 0.65).abs() < 1e-9);
+        assert!((sequence.notes[0].approach_seconds - 0.25).abs() < 1e-9);
+        assert!((sequence.notes[1].seconds - 1.1).abs() < 1e-9);
+        assert!((sequence.notes[1].approach_seconds - 0.65).abs() < 1e-9);
+        assert!((sequence.beats_at_seconds(1.1) - 2.5).abs() < 1e-9);
+        assert_eq!(sequence.bpm_at_seconds(0.5), 200.0);
+        assert_eq!(sequence.bpm_at_seconds(0.8), 100.0);
+        assert!((sequence.seconds_at_beat(3.0) - 1.4).abs() < 1e-9);
+    }
 
     fn event(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {
         TrackEvent {
@@ -1261,7 +1569,7 @@ mod tests {
                 },
             ],
             sections,
-            120.0,
+            &MergedTempoMap::constant(120.0).unwrap(),
             &[],
         )
     }
@@ -1351,7 +1659,9 @@ mod tests {
                     routing,
                 },
             ];
-            let bytes = merge_transcriptions(&stems, &[], 96.0, &[]).unwrap();
+            let bytes =
+                merge_transcriptions(&stems, &[], &MergedTempoMap::constant(96.0).unwrap(), &[])
+                    .unwrap();
             let smf = Smf::parse(&bytes).unwrap();
             let tick_seconds = merged_tick_seconds(&smf);
             let mut tick = 0u64;
@@ -1449,7 +1759,13 @@ mod tests {
             end: 3.0,
             label: "intro".into(),
         }];
-        let bytes = merge_transcriptions(&stems, &sections, 120.0, &[]).unwrap();
+        let bytes = merge_transcriptions(
+            &stems,
+            &sections,
+            &MergedTempoMap::constant(120.0).unwrap(),
+            &[],
+        )
+        .unwrap();
         let sequence = MidiSequence::parse(&bytes).unwrap();
         let smf = Smf::parse(&bytes).unwrap();
         assert_eq!(smf.tracks.len(), 8);
@@ -1491,13 +1807,16 @@ mod tests {
                 routing: StemRouting::Preserve,
             })
             .collect();
-        assert!(merge_transcriptions(&stems, &[], 120.0, &[]).is_ok());
+        assert!(
+            merge_transcriptions(&stems, &[], &MergedTempoMap::constant(120.0).unwrap(), &[])
+                .is_ok()
+        );
         stems.push(Transcription {
             bytes: &source,
             routing: StemRouting::Preserve,
         });
         assert!(
-            merge_transcriptions(&stems, &[], 120.0, &[])
+            merge_transcriptions(&stems, &[], &MergedTempoMap::constant(120.0).unwrap(), &[])
                 .unwrap_err()
                 .contains("15 available melodic channels")
         );
@@ -1591,7 +1910,7 @@ mod tests {
                 },
             ],
             &[],
-            120.0,
+            &MergedTempoMap::constant(120.0).unwrap(),
             &[],
         )
         .unwrap();
@@ -1700,7 +2019,7 @@ mod tests {
                     routing,
                 }],
                 &[],
-                120.0,
+                &MergedTempoMap::constant(120.0).unwrap(),
                 &[],
             )
             .unwrap();
@@ -1808,8 +2127,16 @@ mod tests {
                 stems: [2, 5],
             }, // Beyond source EndOfTrack.
         ];
-        let baseline = merge_transcriptions(&stems, &[], 130.0, &[]).unwrap();
-        let marked = merge_transcriptions(&stems, &[], 130.0, &moments).unwrap();
+        let baseline =
+            merge_transcriptions(&stems, &[], &MergedTempoMap::constant(130.0).unwrap(), &[])
+                .unwrap();
+        let marked = merge_transcriptions(
+            &stems,
+            &[],
+            &MergedTempoMap::constant(130.0).unwrap(),
+            &moments,
+        )
+        .unwrap();
         let smf = Smf::parse(&marked).unwrap();
         assert_eq!(smf.tracks.len(), 7); // Six stems and the conductor track.
         let original = Smf::parse(&baseline).unwrap();
@@ -1893,7 +2220,13 @@ mod tests {
             beat: 0.0,
             stems: [0, 1],
         };
-        let bytes = merge_transcriptions(&stems, &[], 120.0, &[first()]).unwrap();
+        let bytes = merge_transcriptions(
+            &stems,
+            &[],
+            &MergedTempoMap::constant(120.0).unwrap(),
+            &[first()],
+        )
+        .unwrap();
         let smf = Smf::parse(&bytes).unwrap();
         for track in &smf.tracks[1..] {
             assert_eq!(
@@ -1933,9 +2266,25 @@ mod tests {
                 stems: [0, 1],
             },
         ] {
-            assert!(merge_transcriptions(&stems, &[], 120.0, &[moment]).is_err());
+            assert!(
+                merge_transcriptions(
+                    &stems,
+                    &[],
+                    &MergedTempoMap::constant(120.0).unwrap(),
+                    &[moment]
+                )
+                .is_err()
+            );
         }
-        assert!(merge_transcriptions(&stems, &[], 120.0, &[first(), first()]).is_err());
+        assert!(
+            merge_transcriptions(
+                &stems,
+                &[],
+                &MergedTempoMap::constant(120.0).unwrap(),
+                &[first(), first()]
+            )
+            .is_err()
+        );
         // A changed pair with an unrepresentable delta is an error, not truncation.
         let third_stem = [
             Transcription {
@@ -1955,7 +2304,7 @@ mod tests {
             merge_transcriptions(
                 &third_stem,
                 &[],
-                120.0,
+                &MergedTempoMap::constant(120.0).unwrap(),
                 &[
                     first(),
                     LoudestMoment {
@@ -2300,7 +2649,7 @@ mod tests {
                     routing: StemRouting::Preserve,
                 }],
                 &sections,
-                bpm,
+                &MergedTempoMap::constant(bpm).unwrap(),
                 &[],
             )
             .unwrap();
@@ -2324,7 +2673,7 @@ mod tests {
             }
         }
         for bpm in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-9, 120_000_000.0] {
-            assert!(merge_transcriptions(&[], &[], bpm, &[]).is_err());
+            assert!(MergedTempoMap::constant(bpm).is_err());
         }
     }
 

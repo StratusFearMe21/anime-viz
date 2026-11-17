@@ -340,12 +340,23 @@ impl StageTheme {
     fn advance_to(&mut self, clock: f64, bpm: f64, palette: &mut ScenePalette) {
         self.advance_with(clock, bpm, palette, &TransitionSettings::default());
     }
+    #[cfg(test)]
     fn advance_with(
         &mut self,
         clock: f64,
         bpm: f64,
         palette: &mut ScenePalette,
         settings: &TransitionSettings,
+    ) {
+        self.advance_on_clock(clock, bpm, palette, settings, None);
+    }
+    fn advance_on_clock(
+        &mut self,
+        clock: f64,
+        bpm: f64,
+        palette: &mut ScenePalette,
+        settings: &TransitionSettings,
+        playback: Option<&MidiPlayback>,
     ) {
         if !clock.is_finite() || !bpm.is_finite() || bpm <= 0.0 {
             return;
@@ -358,7 +369,10 @@ impl StageTheme {
             // duration in seconds. BPM edits change speed without changing phase.
             // A queued wipe starts after both its own marker and the prior wipe.
             cursor = cursor.max(wipe.start_seconds);
-            let available_beats = (self.clock - cursor).max(0.0) * beats_per_second;
+            let available_beats = playback
+                .map_or((self.clock - cursor).max(0.0) * beats_per_second, |p| {
+                    (p.beats_at_seconds(self.clock) - p.beats_at_seconds(cursor)).max(0.0)
+                });
             #[cfg(test)]
             let available_beats = if self.preview { 0.0 } else { available_beats };
             let (duration, cover) = *wipe
@@ -378,7 +392,9 @@ impl StageTheme {
             if !finished {
                 break;
             }
-            cursor += remaining_beats / beats_per_second;
+            cursor = playback.map_or(cursor + remaining_beats / beats_per_second, |p| {
+                p.seconds_at_beat(p.beats_at_seconds(cursor) + remaining_beats)
+            });
             self.wipes.pop_front();
         }
     }
@@ -441,7 +457,14 @@ fn update_theme(
         theme.clock + time.delta_secs_f64()
     };
     let bpm = player.tempo().map_or(120.0, |(bpm, _)| bpm);
-    theme.advance_with(clock, bpm, &mut next_palette, &settings.transitions);
+    let playback = theme.song.and_then(|song| playbacks.get(song).ok());
+    theme.advance_on_clock(
+        clock,
+        bpm,
+        &mut next_palette,
+        &settings.transitions,
+        playback,
+    );
     if next_palette != *palette {
         *palette = next_palette;
     }
@@ -1024,6 +1047,37 @@ mod tests {
             theme.advance_to(clock, bpm * 0.5, &mut palette);
             assert!(theme.wipes.is_empty());
         }
+    }
+
+    #[test]
+    fn queued_wipes_integrate_the_map_and_catch_up_across_multiple_tempo_changes() {
+        use crate::midi::{MergedTempoMap, MidiSequence, merge_transcriptions};
+        let map = MergedTempoMap::from_beats(&[0.0, 0.5, 0.8, 1.3]).unwrap();
+        let bytes = merge_transcriptions(&[], &[], &map, &[]).unwrap();
+        let playback = MidiPlayback::new(MidiSequence::parse(&bytes).unwrap());
+        let (mut theme, mut palette) = song_theme();
+        theme.stage(&event(0.0, "intro"), palette);
+        theme.stage(&event(0.0, "verse"), palette);
+        theme.stage(&event(0.4, "chorus"), palette);
+        theme.advance_on_clock(
+            1.05,
+            120.0,
+            &mut palette,
+            &TransitionSettings::default(),
+            Some(&playback),
+        );
+        // The first wipe consumed two beats by 0.8 s; the queued wipe has
+        // consumed half a beat by 1.05 s, even after crossing both tempo changes.
+        assert_eq!(theme.wipes.len(), 1);
+        assert!((theme.progress().unwrap() - 0.25).abs() < 1e-9);
+        theme.advance_on_clock(
+            1.05,
+            120.0,
+            &mut palette,
+            &TransitionSettings::default(),
+            Some(&playback),
+        );
+        assert!((theme.progress().unwrap() - 0.25).abs() < 1e-9);
     }
 
     #[test]

@@ -40,7 +40,7 @@ class DevicePolicyTests(unittest.TestCase):
                 self.assertEqual(policy.torch_device(torch, stage, "cuda"), expected)
 
     def test_legacy_overrides_cannot_gate_other_stages_or_bypass_songformer_floor(self):
-        overrides = dict.fromkeys(policy.STAGES, 1024)
+        overrides = dict.fromkeys((*policy.STAGES, "bpm"), 1024)
         overrides["sections"] = 1
         with patch.dict(os.environ, {"OSCILI_VRAM_GIB": json.dumps(overrides)}):
             self.assertEqual(policy.required_bytes("sections"), 8 * policy.GIB + 1)
@@ -85,7 +85,7 @@ class DevicePolicyTests(unittest.TestCase):
     def test_failed_hardware_probe_defers_to_worker_and_absent_cuda_is_skipped(self):
         for inventory, expected in [(None, ["cuda", "cpu"]), ([], ["cpu"])]:
             with patch.object(policy, "cuda_inventory", return_value=inventory):
-                self.assertEqual(list(policy.backend_candidates("bpm")), expected)
+                self.assertEqual(list(policy.backend_candidates("drums")), expected)
 
     def test_failed_runtime_memory_query_only_excludes_songformer(self):
         for stage in policy.STAGES:
@@ -127,6 +127,15 @@ class InferenceRunnerTests(unittest.TestCase):
         self.assertIn("--locked", xpu)
         self.assertIn("torch==2.13.0+xpu", xpu)
         self.assertIn("torchaudio==2.11.0+xpu", xpu)
+
+    def test_beats_uses_the_tools_project_on_each_backend(self):
+        for backend in ("cuda", "xpu", "mps", "cpu"):
+            with self.subTest(backend=backend):
+                command, _ = runner.worker_command("beats", backend, ["song.wav"])
+                self.assertEqual(command[command.index("--project") + 1], str(runner.TOOLS))
+                self.assertIn("--locked", command)
+                self.assertNotIn("--no-sync", command)
+                self.assertNotIn("beats", policy.CUDA_CPU_ONLY)
 
     def test_retry_runs_fresh_processes_and_preserves_json_stdout(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -4,7 +4,7 @@ From the repository root, install the locked dependencies with
 `uv sync --project tools --locked`. Python 3.11 is selected by `.python-version`.
 
 ```sh
-uv run --project tools --extra xpu --locked python tools/estimate_bpm.py song.flac
+uv run --project tools --extra xpu --locked python tools/track_beats.py song.flac
 uv run --project tools python tools/mark_song_segments.py song.flac song.mid
 uv run --project tools --extra xpu python tools/mark_song_segments.py song.flac --json
 uv run --project tools --extra xpu --locked python tools/render_loudest_stems.py songs/song/song.flac
@@ -92,29 +92,32 @@ After building the app, enable native pipeline tests with deterministic model
 subprocesses by adding `OSCILI_PROCESS_BINARY="$PWD/target/debug/oscili-bevy"`
 to the test command. These tests use temporary files and do not download models.
 
-`estimate_bpm.py SONG` uses Essentia `TempoCNN` with the official
-`deeptemp-k16-3` graph, majority aggregation, mono audio at 11,025 Hz, and the
-final partial patch repeated. Leading silence below −80 dBFS is trimmed from the
-analysis buffer. It emits `{"bpm": ..., "confidence": ..., "device": ...}` JSON,
-with diagnostics on stderr. Confidence is the mean local prediction probability.
-Invalid/silent audio, missing predictions, and model/download errors fail processing.
+`track_beats.py SONG` uses Beat This!'s `final0` model on the full, untrimmed audio.
+Its upstream DBN postprocessor is configured for 105–215 BPM, with peak correction
+disabled and quiet frames retained. This enforces a minimum of 105 BPM in the
+beat grid instead of doubling tempo during playback. Round the maximum interval
+down before configuring madmom to prevent nearest-frame rounding below the floor.
+At 50 Hz, the longest allowed interval is 28 frames (0.56 seconds, about 107.1 BPM).
+Neural inference follows
+the CUDA → XPU → MPS → CPU dispatcher; DBN decoding uses CPU logits.
 
-The 1.3 MB graph downloads on first use into ignored `tools/checkpoints/tempocnn/`.
-Its pinned SHA-256 is verified before atomically replacing the cache. Supply
-`--model PATH` for a local graph. The locked `essentia-tensorflow` wheel supplies
-TensorFlow 2.5; compatible CUDA 11/cuDNN 8 wheels are included on Linux x86-64.
+Output is `{"beats": [seconds, ...], "device": ...}` JSON, with progress on stderr.
+At least two finite, increasing, nonnegative beats are required. Invalid audio,
+invalid intervals and inference failures preserve the previous merged companion.
+`--model PATH` uses local weights; the default checkpoint downloads into Torch's
+checkpoint cache on first use. `beat-this==1.1.0` and a pinned upstream `madmom`
+revision supporting Python 3.11/NumPy 2 are locked in the tools project.
 
-Device defaults to `auto`, preferring CUDA. The script probes Essentia's actual
-TensorFlow runtime and exposes the NVIDIA wheel libraries before importing it.
-`--device cuda` requires CUDA; `--device cpu` explicitly disables GPUs. Otherwise
-`CUDA_VISIBLE_DEVICES` is preserved. CPU fallback works without an NVIDIA GPU;
-SongFormer's XPU environment does not determine this choice.
+Rust `process` reruns tracking even with cached stems/transcriptions. It writes
+successive beat intervals as a standard MIDI tempo map at PPQ 1920 and converts
+notes, controllers, time signatures, source markers and section starts through
+that map without shifting their audio times. Native loudness comparisons follow
+the same map. Detected beats align to quarter-note boundaries, with the opening tempo
+accounting for the initial partial beat. Leading silence is preserved and the
+final tempo extends through the tail, and rounding is corrected each beat to avoid drift. Playback uses the full
+map for approaches, dancer phase and wipes, without Python, doubling or a manual
+BPM control. Missing tempo/audio-only playback uses 120 BPM. Live-performance
+recordings are supported; microphone streaming is outside this processing workflow.
 
-The Rust `process` command reruns BPM estimation even with cached transcriptions
-and embeds the BPM as a standard Tempo meta event during merging. The shared
-high-resolution clock uses that tempo; notes and markers keep their original
-seconds. Analysis failures preserve the previous merged companion. Playback uses
-the first explicit MIDI tempo, doubled once for visuals when at or below 100 BPM
-(including 100 → 200 BPM), without invoking Python. Missing tempo uses 120 BPM.
-Manual visual BPM entries are used directly without doubling. These visual tempo
-choices leave the MIDI file and note/marker timestamps unchanged.
+Tests run without model downloads:
+`tools/.venv/bin/python -m unittest discover -s tools -p 'test_track_beats.py'`.

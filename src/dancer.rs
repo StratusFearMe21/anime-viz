@@ -248,7 +248,7 @@ impl OutlineDancer {
         self.advance_with(
             song,
             position,
-            bpm,
+            (bpm, None),
             delta,
             playing,
             &DancerVisualSettings::default(),
@@ -258,7 +258,7 @@ impl OutlineDancer {
         &mut self,
         song: Option<Entity>,
         position: Option<f64>,
-        bpm: f64,
+        tempo: (f64, Option<&MidiPlayback>),
         delta: f64,
         playing: bool,
         settings: &DancerVisualSettings,
@@ -289,8 +289,15 @@ impl OutlineDancer {
                 + (position - predicted)
                     * (1.0 - (-delta / settings.clock_correction_seconds).exp());
         }
+        let (bpm, playback) = tempo;
         if bpm.is_finite() && bpm > 0.0 {
-            self.beats += (position - self.last_position).max(0.0) * bpm / 60.0;
+            self.beats += playback.map_or(
+                (position - self.last_position).max(0.0) * bpm / 60.0,
+                |clock| {
+                    (clock.beats_at_seconds(position) - clock.beats_at_seconds(self.last_position))
+                        .max(0.0)
+                },
+            );
         }
         self.last_position = position.max(self.last_position);
         self.clock_started = true;
@@ -341,7 +348,7 @@ fn advance_dancer(
         dancer.advance_with(
             song,
             position,
-            bpm,
+            (bpm, song.and_then(|entity| clocks.get(entity).ok())),
             time.delta_secs_f64(),
             playing,
             &settings.dancer,
@@ -383,6 +390,9 @@ fn draw_dancer(
     flash: Res<BassFlash>,
     palette: Res<ScenePalette>,
 ) {
+    if !settings.dancer.enabled {
+        return;
+    }
     let Ok(window) = windows.single() else {
         return;
     };
@@ -614,6 +624,43 @@ mod tests {
         assert_eq!(dancer.source_seconds(120.0), 1.0);
         dancer.advance(song, Some(1.5), 240.0, 0.5, true);
         assert_eq!(dancer.source_seconds(120.0), 2.0);
+    }
+
+    #[test]
+    fn dancer_counts_all_tempo_segments_when_a_frame_crosses_multiple_changes() {
+        use crate::midi::{MergedTempoMap, MidiSequence, merge_transcriptions};
+        let map = MergedTempoMap::from_beats(&[0.0, 0.5, 0.8, 1.3]).unwrap();
+        let bytes = merge_transcriptions(&[], &[], &map, &[]).unwrap();
+        let playback = MidiPlayback::new(MidiSequence::parse(&bytes).unwrap());
+        let mut dancer = OutlineDancer::default();
+        let song = Some(Entity::PLACEHOLDER);
+        let settings = DancerVisualSettings::default();
+        dancer.advance_with(
+            song,
+            Some(0.4),
+            (120.0, Some(&playback)),
+            0.4,
+            true,
+            &settings,
+        );
+        dancer.advance_with(
+            song,
+            Some(1.05),
+            (120.0, Some(&playback)),
+            0.65,
+            true,
+            &settings,
+        );
+        assert!((dancer.beats - 2.5).abs() < 1e-9);
+        dancer.advance_with(
+            song,
+            Some(1.05),
+            (120.0, Some(&playback)),
+            1.0,
+            false,
+            &settings,
+        );
+        assert!((dancer.beats - 2.5).abs() < 1e-9);
     }
 
     #[test]

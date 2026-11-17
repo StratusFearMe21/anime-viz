@@ -591,7 +591,12 @@ fn draw_background(
     flashes: Res<PitchFlashes>,
     palette: Res<ScenePalette>,
     settings: Option<Res<VisualSettings>>,
-    mut strips: Query<(&BackgroundStrip, &mut Sprite, &mut Transform)>,
+    mut strips: Query<(
+        &BackgroundStrip,
+        &mut Sprite,
+        &mut Transform,
+        &mut Visibility,
+    )>,
 ) {
     let Ok(window) = windows.single() else {
         return;
@@ -601,7 +606,12 @@ fn draw_background(
         Vec2::new(window.width(), window.height()),
         &settings.background,
     );
-    for (strip, mut sprite, mut transform) in &mut strips {
+    for (strip, mut sprite, mut transform, mut visibility) in &mut strips {
+        visibility.set_if_neq(if settings.background.enabled {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
         let lightness = flashes.hits[strip.0].map_or(0.0, |hit| {
             hit.lightness_with(hit.clock, &settings.background)
         });

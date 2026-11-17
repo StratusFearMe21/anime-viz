@@ -6,7 +6,7 @@ use biquad::{Biquad, Coefficients, DirectForm2Transposed};
 use rayon::prelude::*;
 use symphonium::{DecodeConfig, DecodedAudioF32};
 
-use crate::midi::{LoudestMoment, MERGED_PPQ};
+use crate::midi::{LoudestMoment, MERGED_PPQ, MergedTempoMap};
 
 // Indices in process::STEM_MODELS: piano, guitar, other, bass (no drums or vocals).
 // Keep original source indices so markers still target the correct MIDI tracks.
@@ -70,16 +70,11 @@ impl KWeighting {
 /// audio after analysis. Drum and vocal stems are never decoded or ranked.
 pub fn analyze(
     paths: &[&Path; 6],
-    micros_per_beat: u32,
+    tempo: &MergedTempoMap,
     interval_beats: f64,
 ) -> Result<Vec<LoudestMoment>, String> {
-    let interval_seconds = f64::from(micros_per_beat) / 1_000_000.0 * interval_beats;
-    if !(1..=0xFF_FFFF).contains(&micros_per_beat)
-        || !interval_beats.is_finite()
-        || interval_beats < 1.0 / f64::from(MERGED_PPQ)
-        || !interval_seconds.is_finite()
-    {
-        return Err("Invalid stem loudness tempo or interval (minimum one MIDI tick)".into());
+    if !interval_beats.is_finite() || interval_beats < 1.0 / f64::from(MERGED_PPQ) {
+        return Err("Invalid stem loudness interval (minimum one MIDI tick)".into());
     }
     let summaries: Result<Vec<_>, String> = LOUDNESS_STEM_INDICES
         .par_iter()
@@ -99,22 +94,23 @@ pub fn analyze(
                 None,
             )
             .map_err(|error| format!("Decode stem audio {}: {error}", path.display()))?;
-            summarize(&audio, interval_seconds)
+            summarize(&audio, tempo, interval_beats)
                 .map_err(|error| format!("Analyze stem audio {}: {error}", path.display()))
         })
         .collect();
-    Ok(rank_pairs(&summaries?, interval_beats, interval_seconds))
+    Ok(rank_pairs(&summaries?, interval_beats, tempo))
 }
 
-fn summarize(audio: &DecodedAudioF32, interval_seconds: f64) -> Result<StemEnergy, String> {
+fn summarize(
+    audio: &DecodedAudioF32,
+    tempo: &MergedTempoMap,
+    interval_beats: f64,
+) -> Result<StemEnergy, String> {
     let frames = audio.data.first().map_or(0, Vec::len);
     if frames == 0 || audio.data.iter().any(|channel| channel.len() != frames) {
         return Err("Empty or inconsistent audio channels".into());
     }
     let sample_rate = f64::from(audio.sample_rate.get());
-    if interval_seconds * sample_rate < 1.0 {
-        return Err("Loudness interval is shorter than one audio sample".into());
-    }
     // Filter continuously from time zero; resetting at beat boundaries would
     // create artificial transients. Never share state between audio channels.
     let mut filters = vec![KWeighting::new(sample_rate)?; audio.channels()];
@@ -122,12 +118,16 @@ fn summarize(audio: &DecodedAudioF32, interval_seconds: f64) -> Result<StemEnerg
     loop {
         // Compute boundaries from absolute time instead of accumulating rounded
         // samples per beat. Include a partial last interval if it has samples.
-        let first = (sums.len() as f64 * interval_seconds * sample_rate).round() as usize;
+        let start = tempo.seconds_at_beat(sums.len() as f64 * interval_beats);
+        let end = tempo.seconds_at_beat((sums.len() + 1) as f64 * interval_beats);
+        if (end - start) * sample_rate < 1.0 {
+            return Err("Loudness interval is shorter than one audio sample".into());
+        }
+        let first = (start * sample_rate).round() as usize;
         if first >= frames {
             break;
         }
-        let last = (((sums.len() + 1) as f64 * interval_seconds * sample_rate).round() as usize)
-            .min(frames);
+        let last = ((end * sample_rate).round() as usize).min(frames);
         let mut sum = 0.0;
         for (channel, filter) in audio.data.iter().zip(&mut filters) {
             for &sample in &channel[first..last] {
@@ -153,15 +153,17 @@ fn summarize(audio: &DecodedAudioF32, interval_seconds: f64) -> Result<StemEnerg
 fn rank_pairs(
     stems: &[StemEnergy],
     interval_beats: f64,
-    interval_seconds: f64,
+    tempo: &MergedTempoMap,
 ) -> Vec<LoudestMoment> {
     let intervals = stems.iter().map(|stem| stem.sums.len()).max().unwrap_or(0);
     let duration = stems.iter().map(|stem| stem.duration).fold(0.0, f64::max);
     let mut changes = Vec::new();
     let mut previous = None;
     for index in 0..intervals {
-        let start = index as f64 * interval_seconds;
-        let end = ((index + 1) as f64 * interval_seconds).min(duration);
+        let start = tempo.seconds_at_beat(index as f64 * interval_beats);
+        let end = tempo
+            .seconds_at_beat((index + 1) as f64 * interval_beats)
+            .min(duration);
         let energies: [f64; LOUDNESS_STEM_INDICES.len()] = std::array::from_fn(|i| {
             let stem = &stems[i];
             // Missing audio is silence. All stems use the full comparison
@@ -196,6 +198,26 @@ mod tests {
 
     use super::*;
 
+    fn summarize(audio: &DecodedAudioF32, interval_seconds: f64) -> Result<StemEnergy, String> {
+        super::summarize(
+            audio,
+            &MergedTempoMap::constant(120.0).unwrap(),
+            interval_seconds * 2.0,
+        )
+    }
+
+    fn rank_pairs(
+        stems: &[StemEnergy],
+        interval_beats: f64,
+        interval_seconds: f64,
+    ) -> Vec<LoudestMoment> {
+        super::rank_pairs(
+            stems,
+            interval_beats,
+            &MergedTempoMap::constant(60.0 * interval_beats / interval_seconds).unwrap(),
+        )
+    }
+
     fn audio(data: Vec<Vec<f32>>, rate: u32) -> DecodedAudioF32 {
         let rate = NonZeroU32::new(rate).unwrap();
         DecodedAudioF32::new(data, rate, rate)
@@ -226,6 +248,41 @@ mod tests {
             .map(|&index| summarize(&data[index], seconds).unwrap())
             .collect::<Vec<_>>();
         rank_pairs(&summaries, interval_beats, seconds)
+    }
+
+    #[test]
+    fn comparisons_follow_each_tracked_beat_through_tempo_changes() {
+        let clock = MergedTempoMap::from_beats(&[0.0, 0.5, 0.8, 1.3]).unwrap();
+        let data = [
+            stem(&[(0.9, 0.8), (0.01, 0.6)]),
+            stem(&[(1.0, 1.4)]),
+            stem(&[(0.8, 0.5), (0.01, 0.9)]),
+            stem(&[(1.0, 1.4)]),
+            stem(&[(0.01, 0.5), (0.8, 0.9)]),
+            stem(&[(0.01, 0.8), (0.9, 0.6)]),
+        ];
+        let summaries = LOUDNESS_STEM_INDICES
+            .iter()
+            .map(|&i| super::summarize(&data[i], &clock, 1.0).unwrap())
+            .collect::<Vec<_>>();
+        let changes = super::rank_pairs(&summaries, 1.0, &clock);
+        assert_eq!(
+            changes,
+            vec![
+                LoudestMoment {
+                    beat: 0.0,
+                    stems: [0, 2]
+                },
+                LoudestMoment {
+                    beat: 1.0,
+                    stems: [0, 4]
+                },
+                LoudestMoment {
+                    beat: 2.0,
+                    stems: [4, 5]
+                },
+            ]
+        );
     }
 
     #[test]
@@ -443,8 +500,6 @@ mod tests {
     fn rejects_invalid_intervals_empty_and_nonfinite_audio_and_missing_files() {
         let paths = [Path::new("/does-not-exist/oscili-stem.wav"); 6];
         for (tempo, interval) in [
-            (0, 1.0),
-            (0x1000000, 1.0),
             (500000, 0.0),
             (500000, -1.0),
             (500000, f64::NAN),
@@ -452,13 +507,17 @@ mod tests {
             (500000, 0.0001),
         ] {
             assert!(
-                analyze(&paths, tempo, interval)
-                    .unwrap_err()
-                    .contains("Invalid")
+                analyze(
+                    &paths,
+                    &MergedTempoMap::constant(60_000_000.0 / f64::from(tempo)).unwrap(),
+                    interval
+                )
+                .unwrap_err()
+                .contains("Invalid")
             );
         }
         assert!(
-            analyze(&paths, 500_000, 1.0)
+            analyze(&paths, &MergedTempoMap::constant(120.0).unwrap(), 1.0)
                 .unwrap_err()
                 .contains("Probe stem audio")
         );

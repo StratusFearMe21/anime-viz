@@ -36,7 +36,7 @@ def worker_command(stage, backend, arguments):
             command += ["--prerelease", "allow"]
         command += ["--from", packages[stage]]
     else:
-        project = TOOLS if stage in {"sections", "bpm"} else TOOLS / "tsumugi"
+        project = TOOLS if stage in {"sections", "beats"} else TOOLS / "tsumugi"
         command = ["uv", "run", "--project", str(project), "--locked"]
         if project != TOOLS:
             command += ["--no-sync"]
@@ -44,12 +44,11 @@ def worker_command(stage, backend, arguments):
                 # An ephemeral overlay leaves upstream's CUDA lock and venv intact.
                 command += ["--with", "torch==2.13.0+xpu", "--with", "torchaudio==2.11.0+xpu",
                             "--index", "https://download.pytorch.org/whl/xpu"]
-        elif backend == "xpu" or (sys.platform != "darwin" and (stage == "bpm" or backend == "cpu")):
-            # TensorFlow is independent of the Torch wheel. Reuse the established
-            # tools environment for tempo inference, including on hybrid hosts.
+        elif backend == "xpu" or (sys.platform != "darwin" and backend == "cpu"):
+            # Reuse the established tools XPU environment for CPU workers.
             command += ["--extra", "xpu"]
         else:
-            # Keep CUDA/MPS SongFormer separate from the tools XPU environment.
+            # Keep CUDA/MPS workers separate from the tools XPU environment.
             environment["UV_PROJECT_ENVIRONMENT"] = str(TOOLS / ".venv-inference")
     command += ["python", str(Path(__file__).resolve()), "--worker", "--stage", stage,
                 "--backend", backend, "--", *arguments]
@@ -62,7 +61,7 @@ def run_stage(stage, arguments):
         print(f"{stage}: trying {backend}...", file=sys.stderr)
         # Inherit stdout so JSON remains untouched. Stream stderr live and retain
         # a bounded tail for tools which turn exceptions into CLI exit statuses.
-        with subprocess.Popen(command, cwd=TOOLS / "tsumugi" if stage not in {"separate", "piano", "drums", "sections", "bpm"} else None,
+        with subprocess.Popen(command, cwd=TOOLS / "tsumugi" if stage not in {"separate", "piano", "drums", "sections", "beats"} else None,
                               env=environment, stderr=subprocess.PIPE, text=True) as process:
             tail = ""
             for line in process.stderr:
@@ -122,14 +121,11 @@ def drums(arguments, device):
 def run_worker(stage, backend, arguments):
     if stage in CUDA_CPU_ONLY and backend not in {"cuda", "cpu"}:
         return RETRY_DEVICE
-    if stage == "bpm":
-        device = backend
-    else:
-        import torch
-        device = torch_device(torch, stage, backend)
-        if device is None:
-            print(f"{stage}: no suitable {backend} device in this Python environment", file=sys.stderr)
-            return RETRY_DEVICE
+    import torch
+    device = torch_device(torch, stage, backend)
+    if device is None:
+        print(f"{stage}: no suitable {backend} device in this Python environment", file=sys.stderr)
+        return RETRY_DEVICE
     print(f"{stage}: selected {device}", file=sys.stderr)
     if stage in {"separate", "drums"}:
         with redirect_stdout(sys.stderr):
@@ -141,7 +137,7 @@ def run_worker(stage, backend, arguments):
         with redirect_stdout(sys.stderr):
             main()
         return 0
-    scripts = {"sections": "mark_song_segments.py", "bpm": "estimate_bpm.py",
+    scripts = {"sections": "mark_song_segments.py", "beats": "track_beats.py",
                "velocity": "predict_stem_velocity.py"}
     if stage in scripts:
         sys.argv = [str(TOOLS / scripts[stage]), *arguments, "--device", device]

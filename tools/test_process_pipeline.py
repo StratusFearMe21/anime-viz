@@ -41,11 +41,11 @@ def write_midi(path, name):
     midi.save(path)
 if args == ["sync", "--locked"]:
     assert Path.cwd().name == "tsumugi"
-elif stage == "bpm":
+elif stage == "beats":
     assert Path(args[-1]) == root / "songs" / "Song with bass" / "Song with bass.wav"
-    if os.environ.get("OSCILI_TEST_FAIL_BPM"):
+    if os.environ.get("OSCILI_TEST_FAIL_BEATS"):
         sys.exit(3)
-    print(os.environ.get("OSCILI_TEST_BPM_OUTPUT", '{"bpm":130.0,"confidence":0.8,"device":"cuda"}'))
+    print(os.environ.get("OSCILI_TEST_BEATS_OUTPUT", '{"beats":[0.0,0.461538,0.923076,1.384614,1.846152],"device":"cuda"}'))
 elif stage == "sections":
     assert "--json" in args
     print(json.dumps([{"start": 0, "end": 1, "label": "intro"},
@@ -269,26 +269,76 @@ class ProcessPipelineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.calls()), 3)
         self.assertEqual(self.calls()[0], ["sync", "--locked"])
-        self.assertIn("bpm", self.calls()[1])
+        self.assertIn("beats", self.calls()[1])
         self.assertIn("--json", self.calls()[2])
 
-    def test_cached_merge_uses_fresh_bpm_and_estimation_failures_keep_previous_midi(self):
+    def test_cached_merge_uses_fresh_beats_and_tracking_failures_keep_previous_midi(self):
         self.assertEqual(self.run_process().returncode, 0)
         previous = self.output.read_bytes()
-        failure = self.run_process(OSCILI_TEST_FAIL_BPM="1")
+        failure = self.run_process(OSCILI_TEST_FAIL_BEATS="1")
         self.assertNotEqual(failure.returncode, 0)
-        self.assertIn("Essentia BPM estimation exited", failure.stderr)
+        self.assertIn("Beat This! tracking exited", failure.stderr)
         self.assertEqual(self.output.read_bytes(), previous)
-        for malformed in ["invalid JSON", "{}", '{"bpm":0}', '{"bpm":-1}', '{"bpm":null}', '{"bpm":1e-9}']:
+        for malformed in ["invalid JSON", "{}", '{"beats":[]}', '{"beats":[0]}', '{"beats":[0,0]}', '{"beats":[1,0]}', '{"beats":[-1,0]}', '{"beats":[0,1]}', '{"beats":[0,0.6]}', '{"beats":[0,0.58]}', '{"beats":[0,null]}']:
             with self.subTest(output=malformed):
-                failure = self.run_process(OSCILI_TEST_BPM_OUTPUT=malformed)
+                failure = self.run_process(OSCILI_TEST_BEATS_OUTPUT=malformed)
                 self.assertNotEqual(failure.returncode, 0)
                 self.assertEqual(self.output.read_bytes(), previous)
-        result = self.run_process(OSCILI_TEST_BPM_OUTPUT='{"bpm":96.0,"confidence":0.6,"device":"cuda"}')
+        result = self.run_process(OSCILI_TEST_BEATS_OUTPUT=json.dumps({"beats": [i * 60 / 105 for i in range(4)]}))
         self.assertEqual(result.returncode, 0, result.stderr)
         midi = mido.MidiFile(self.output)
         tempo = next(msg.tempo for track in midi.tracks for msg in track if msg.type == "set_tempo")
-        self.assertAlmostEqual(mido.tempo2bpm(tempo), 96, delta=0.001)
+        self.assertAlmostEqual(mido.tempo2bpm(tempo), 105, delta=0.001)
+
+    def test_variable_beat_map_preserves_audio_times_and_drives_loudness_boundaries(self):
+        result = self.run_process(OSCILI_TEST_BEATS_OUTPUT='{"beats":[0,0.4,0.9,1.2,1.7,2.1]}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        midi = mido.MidiFile(self.output)
+        tick, seconds, tempo = 0, 0.0, 500000
+        changes, notes, sections, loudest = [], [], [], []
+        for msg in mido.merge_tracks(midi.tracks):
+            seconds += mido.tick2second(msg.time, midi.ticks_per_beat, tempo)
+            tick += msg.time
+            if msg.type == "set_tempo":
+                tempo = msg.tempo
+                changes.append((tick, seconds, tempo))
+            elif msg.type in ("note_on", "note_off"):
+                notes.append((msg.type, msg.velocity, seconds))
+            elif msg.type == "marker":
+                (loudest if msg.text == "loudest" else sections).append(seconds)
+        self.assertEqual([t for t, _, _ in changes], [0, 1920, 3840, 5760, 7680])
+        for (_, seconds, tempo), expected in zip(changes, [0, .4, .9, 1.2, 1.7]):
+            self.assertAlmostEqual(seconds, expected, places=6)
+            self.assertGreaterEqual(mido.tempo2bpm(tempo), 105 - .001)
+        for kind, velocity, seconds in notes:
+            self.assertAlmostEqual(seconds, .5 if kind == "note_on" and velocity else 1.0,
+                                   delta=.00016)
+        self.assertEqual(len(notes), 12)
+        self.assertEqual(len(sections), 2)
+        self.assertAlmostEqual(sections[1], 1.0, delta=.00016)
+        self.assertEqual(len(loudest), 6)
+        for actual, expected in zip(loudest, [0, 0, .9, .9, 1.2, 1.2]):
+            self.assertAlmostEqual(actual, expected, places=6)
+
+    def test_first_detected_beat_keeps_leading_audio_and_aligns_to_a_quarter_note(self):
+        result = self.run_process(OSCILI_TEST_BEATS_OUTPUT='{"beats":[0.2,0.7,1.0,1.55]}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        midi = mido.MidiFile(self.output)
+        seconds, tick, tempo = 0.0, 0, 500000
+        changes, notes = [], []
+        for msg in mido.merge_tracks(midi.tracks):
+            seconds += mido.tick2second(msg.time, midi.ticks_per_beat, tempo)
+            tick += msg.time
+            if msg.type == "set_tempo":
+                tempo = msg.tempo
+                changes.append((tick, seconds))
+            elif msg.type == "note_on" and msg.velocity:
+                notes.append(seconds)
+        self.assertEqual([tick for tick, _ in changes], [0, 1920, 3840, 5760])
+        for (_, seconds), expected in zip(changes, [0, .2, .7, 1.0]):
+            self.assertAlmostEqual(seconds, expected, places=6)
+        self.assertEqual(len(notes), 6)
+        self.assertTrue(all(abs(seconds - .5) < .00016 for seconds in notes))
 
     def test_velocity_failure_preserves_previous_merge_and_cleans_partial_output(self):
         self.assertEqual(self.run_process().returncode, 0)

@@ -10,10 +10,10 @@ import sys
 GIB = 1024 ** 3
 STAGES = (
     "separate", "piano", "drums", "guitar", "vocals",
-    "other", "bass", "velocity", "sections", "bpm",
+    "other", "bass", "velocity", "sections", "beats",
 )
 SONGFORMER_CUDA_GIB = 8
-CUDA_CPU_ONLY = {"drums", "bpm"}
+CUDA_CPU_ONLY = {"drums"}
 
 
 def required_bytes(stage):
@@ -21,7 +21,7 @@ def required_bytes(stage):
     if stage != "sections":
         return 0
     overrides = json.loads(os.environ.get("OSCILI_VRAM_GIB", "{}"))
-    if not isinstance(overrides, dict) or overrides.keys() - set(STAGES):
+    if not isinstance(overrides, dict) or overrides.keys() - (set(STAGES) | {"bpm"}):
         raise ValueError("OSCILI_VRAM_GIB must be a JSON object with known inference stage names")
     # Accept legacy stage keys, but only the SongFormer override has an effect.
     budget = overrides.get("sections", SONGFORMER_CUDA_GIB)

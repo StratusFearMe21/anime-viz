@@ -35,7 +35,7 @@ mod visualizer;
 use background::PitchBackgroundPlugin;
 use bloom::SceneBloomPlugin;
 use dancer::DancerPlugin;
-use midi_playback::{MidiNoteEntity, MidiPlayback, MidiPlaybackPlugin};
+use midi_playback::{MidiNoteEntity, MidiPlaybackPlugin};
 use player::{MusicPlayer, MusicPlayerPlugin};
 use scene_theme::SceneThemePlugin;
 use settings::{SettingsUi, VisualSettings, VisualSettingsPlugin};
@@ -187,7 +187,6 @@ fn toolbar(
     mut contexts: EguiContexts,
     mut player: ResMut<MusicPlayer>,
     notes: Query<&MidiNoteEntity>,
-    mut playbacks: Query<&mut MidiPlayback>,
     mut settings: SettingsUi,
     // Creating a native macOS file dialog must happen on the main thread.
     _main_thread: NonSendMarker,
@@ -242,21 +241,6 @@ fn toolbar(
                             ));
                         }
                     });
-                if let Some((mut bpm, source)) = player.tempo() {
-                    ui.separator();
-                    ui.small("BPM");
-                    if ui.add(egui::DragValue::new(&mut bpm)
-                        .speed(0.1).range(20.0..=400.0).max_decimals(1))
-                        .on_hover_text("Read from the companion MIDI; tempos at or below 100 BPM are doubled for visuals. Adjust to control triangle travel time and dance speed. Note timestamps stay unchanged.")
-                        .changed() {
-                        player.set_visual_bpm(bpm);
-                        if let Some(song) = player.song_entity()
-                            && let Ok(mut playback) = playbacks.get_mut(song) {
-                            playback.set_visual_bpm(bpm);
-                        }
-                    }
-                    ui.small(source);
-                }
             }
         });
     });

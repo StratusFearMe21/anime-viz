@@ -9,7 +9,8 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "ema-pytorch>=0.8.3",
-    "essentia-tensorflow==2.1b6.dev1389",
+    "beat-this==1.1.0",
+    "madmom",
     "huggingface-hub>=0.30.1,<1.0",
     "librosa>=0.11.0",
     "loguru>=0.8.0",
@@ -17,14 +18,6 @@ dependencies = [
     "msaf>=0.1.82",
     "muq>=0.1.0",
     "numpy>=2.4.6",
-    # Essentia's bundled TensorFlow 2.5 uses the CUDA 11 / cuDNN 8 ABI.
-    "nvidia-cublas-cu11==11.11.3.6; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-cuda-runtime-cu11==11.8.89; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-cudnn-cu11==8.9.6.50; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-cufft-cu11==10.9.0.58; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-curand-cu11==10.3.0.86; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-cusolver-cu11==11.4.1.48; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "nvidia-cusparse-cu11==11.7.5.86; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "omegaconf>=2.4.0",
     "opencv-python-headless>=5.0.0.93",
     "safetensors>=0.8.0",
@@ -63,3 +56,6 @@ torch = { index = "pytorch-xpu", extra = "xpu" }
 torchaudio = { index = "pytorch-xpu", extra = "xpu" }
 torchvision = { index = "pytorch-xpu", extra = "xpu" }
 triton-xpu = { index = "pytorch-xpu", extra = "xpu" }
+
+# The released madmom predates Python 3.11 and NumPy 2 support.
+madmom = { git = "https://github.com/CPJKU/madmom", rev = "27f032e8947204902c675e5e341a3faf5dc86dae" }

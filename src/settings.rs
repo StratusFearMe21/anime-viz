@@ -183,6 +183,7 @@ pub enum LayoutMode {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackgroundSettings {
+    pub enabled: bool,
     pub attack_seconds: f64,
     pub attack_fraction: f64,
     pub lifetime_beats: f64,
@@ -194,6 +195,7 @@ pub struct BackgroundSettings {
 impl Default for BackgroundSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             attack_seconds: 0.02,
             attack_fraction: 0.1,
             lifetime_beats: 1.0,
@@ -209,6 +211,7 @@ impl Default for BackgroundSettings {
 pub struct ShapeSettings {
     pub triangles_enabled: bool,
     pub diamonds_enabled: bool,
+    pub bass_rings_enabled: bool,
     pub bass_cutoff: u8,
     pub bass_expansion_beats: f64,
     pub bass_expansion_curve: MotionCurve,
@@ -230,6 +233,7 @@ impl Default for ShapeSettings {
         Self {
             triangles_enabled: true,
             diamonds_enabled: true,
+            bass_rings_enabled: true,
             bass_cutoff: 48,
             bass_expansion_beats: 1.0,
             bass_expansion_curve: MotionCurve::CircularOut,
@@ -251,6 +255,7 @@ impl Default for ShapeSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DancerVisualSettings {
+    pub enabled: bool,
     pub full_outline: bool,
     pub min_height: f32,
     pub height_fraction: f32,
@@ -265,6 +270,7 @@ pub struct DancerVisualSettings {
 impl Default for DancerVisualSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             full_outline: false,
             min_height: 400.0,
             height_fraction: 0.72,
@@ -527,6 +533,8 @@ fn number<N: egui::emath::Numeric>(
 }
 
 fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
+    ui.checkbox(&mut s.enabled, "Enable background note segments")
+        .on_hover_text("Show pitch-class background flashes, independently of lasers.");
     ui.small("Appearance updates live. Envelope timing applies to new flashes.");
     number(
         ui,
@@ -588,6 +596,10 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         .on_hover_text("Show incoming triangles. Diamonds still appear at each note's onset.");
     ui.checkbox(&mut s.diamonds_enabled, "Enable diamonds")
         .on_hover_text("Show expanding diamonds at each note's onset, independently of triangles.");
+    ui.checkbox(&mut s.bass_rings_enabled, "Enable bass rings")
+        .on_hover_text(
+            "Show expanding bass circles and drum outlines. Dancer flashes continue independently.",
+        );
     number(ui, "Bass pitch cutoff", &mut s.bass_cutoff, 0..=128, "");
     number(
         ui,
@@ -688,6 +700,8 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
 }
 
 fn dancer_controls(ui: &mut egui::Ui, s: &mut DancerVisualSettings) {
+    ui.checkbox(&mut s.enabled, "Enable dancer")
+        .on_hover_text("Show the dancer. Its animation stays in sync while hidden.");
     number(ui, "Minimum height", &mut s.min_height, 0.0..=8192.0, " px");
     number(
         ui,

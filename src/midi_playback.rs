@@ -7,7 +7,7 @@ use bevy_seedling::prelude::{Audio, AudioTime};
 
 use crate::{
     midi::{MidiSequence, NoteKind, SongStage, TimedNote},
-    player::{MusicPlayerSystems, SongAudio},
+    player::{MusicPlayer, MusicPlayerSystems, SongAudio},
 };
 
 pub struct MidiPlaybackPlugin;
@@ -17,7 +17,8 @@ pub struct MidiPlaybackSystems;
 
 impl Plugin for MidiPlaybackPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<MidiNoteEvent>()
+        app.init_resource::<MusicPlayer>()
+            .add_message::<MidiNoteEvent>()
             .add_message::<MidiNoteApproachEvent>()
             .add_message::<MidiSongStageEvent>()
             .add_systems(
@@ -154,6 +155,7 @@ impl MidiPlayback {
     }
 
     /// Existing triangles retain their arrival deadline; future ones use the new beat length.
+    #[cfg(test)]
     pub fn set_visual_bpm(&mut self, bpm: f64) {
         self.sequence.set_visual_bpm(bpm);
         if bpm.is_finite() && bpm > 0.0 {
@@ -165,6 +167,18 @@ impl MidiPlayback {
 
     pub fn position_seconds(&self) -> Option<f64> {
         self.position
+    }
+
+    pub fn bpm_at_seconds(&self, seconds: f64) -> f64 {
+        self.sequence.bpm_at_seconds(seconds)
+    }
+
+    pub fn beats_at_seconds(&self, seconds: f64) -> f64 {
+        self.sequence.beats_at_seconds(seconds)
+    }
+
+    pub fn seconds_at_beat(&self, beat: f64) -> f64 {
+        self.sequence.seconds_at_beat(beat)
     }
 
     pub fn is_loudest_at(&self, track: usize, seconds: f64) -> bool {
@@ -260,6 +274,7 @@ fn dispatch_notes(
     mut events: MessageWriter<MidiNoteEvent>,
     mut approaches: MessageWriter<MidiNoteApproachEvent>,
     mut stages: MessageWriter<MidiSongStageEvent>,
+    mut player: ResMut<MusicPlayer>,
 ) {
     for (song, mut playback) in &mut players {
         if playback.paused {
@@ -272,6 +287,7 @@ fn dispatch_notes(
         let Some(position) = playback.position_seconds() else {
             continue;
         };
+        player.update_midi_tempo(song, playback.bpm_at_seconds(position));
         for stage in playback.due_stages(position) {
             stages.write(MidiSongStageEvent {
                 song,

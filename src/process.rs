@@ -174,15 +174,14 @@ pub fn process_song(file: &Path) -> Result<(), String> {
             },
         })
         .collect();
-    let bpm = estimate_song_bpm(&tools, &song)?;
+    let tempo = track_song_beats(&tools, &song)?;
     let sections = analyze_song_sections(&tools, &song)?;
     println!(
         "Analyze piano, guitar, other and bass K-weighted energy ({LOUDNESS_INTERVAL_BEATS} beat intervals)..."
     );
     let paths: [&Path; 6] = std::array::from_fn(|i| stems[i].audio.as_path());
-    let loudest =
-        stem_loudness::analyze(&paths, midi::tempo_micros(bpm)?, LOUDNESS_INTERVAL_BEATS)?;
-    let merged = midi::merge_transcriptions(&transcriptions, &sections, bpm, &loudest)?;
+    let loudest = stem_loudness::analyze(&paths, &tempo, LOUDNESS_INTERVAL_BEATS)?;
+    let merged = midi::merge_transcriptions(&transcriptions, &sections, &tempo, &loudest)?;
     let destination = song.with_extension("mid");
     fs::write(&destination, merged).map_err(|error| format!("Write merged MIDI: {error}"))?;
     println!("Merged MIDI: {}", destination.display());
@@ -254,27 +253,22 @@ fn analyze_song_sections(tools: &Path, song: &Path) -> Result<Vec<SongSection>, 
     Ok(sections)
 }
 
-fn estimate_song_bpm(tools: &Path, song: &Path) -> Result<f64, String> {
-    let output = inference_command(tools, "bpm")
+fn track_song_beats(tools: &Path, song: &Path) -> Result<midi::MergedTempoMap, String> {
+    let output = inference_command(tools, "beats")
         .arg(song)
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|error| format!("Failed to run Essentia: {error}"))?;
+        .map_err(|error| format!("Failed to run Beat This!: {error}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "Essentia BPM estimation exited with {}",
-            output.status
-        ));
+        return Err(format!("Beat This! tracking exited with {}", output.status));
     }
     #[derive(serde::Deserialize)]
-    struct SongTempo {
-        bpm: f64,
+    struct SongBeats {
+        beats: Vec<f64>,
     }
-    let tempo: SongTempo = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("Invalid Essentia BPM JSON: {error}"))?;
-    if !tempo.bpm.is_finite() || tempo.bpm <= 0.0 {
-        return Err("Essentia returned an invalid BPM".into());
-    }
-    println!("Essentia BPM: {:.3}", tempo.bpm);
-    Ok(tempo.bpm)
+    let result: SongBeats = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Invalid Beat This! JSON: {error}"))?;
+    let tempo = midi::MergedTempoMap::from_beats(&result.beats)?;
+    println!("Beat This!: {} beats", result.beats.len());
+    Ok(tempo)
 }

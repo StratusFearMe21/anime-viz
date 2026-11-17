@@ -431,6 +431,11 @@ fn spawn_bass_rings(
         );
         let color =
             palette.note_color_with(blend.value(&settings), note.velocity, &settings.palettes);
+        let color = color.with_alpha(if settings.shapes.bass_rings_enabled {
+            1.0
+        } else {
+            0.0
+        });
         let shape = BassShape::for_note(note);
         let mut geometry = GizmoAsset::new();
         geometry.linestrip_2d(shape.vertices(settings.shapes.circle_resolution), color);
@@ -634,6 +639,12 @@ fn animate_bass(
             commands.entity(entity).try_despawn();
             continue;
         }
+        // Visibility must not affect the lifetime: hidden rings still expand and expire.
+        let opacity = if settings.shapes.bass_rings_enabled {
+            opacity
+        } else {
+            0.0
+        };
         gizmo.line_config.width = settings.circle_stroke_width;
         transform.scale = Vec3::new(radius, radius, 1.0);
         let rebuild =

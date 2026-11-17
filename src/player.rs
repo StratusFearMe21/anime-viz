@@ -116,13 +116,11 @@ impl MusicPlayer {
         Some((song.visual_bpm, song.tempo_source))
     }
 
-    pub fn set_visual_bpm(&mut self, bpm: f64) {
-        if bpm.is_finite()
-            && bpm > 0.0
-            && let Some(song) = &mut self.current
+    pub(crate) fn update_midi_tempo(&mut self, entity: Entity, bpm: f64) {
+        if let Some(song) = &mut self.current
+            && song.entity == Some(entity)
         {
             song.visual_bpm = bpm;
-            song.tempo_source = "manual";
         }
     }
 
@@ -246,8 +244,7 @@ fn play_loaded_song(
                 Name::new(song_name(&pending.path)),
                 SamplePlayer::new(pending.sample),
             ));
-            let visual_bpm =
-                midi_bpm.map_or(120.0, |bpm| if bpm <= 100.0 { bpm * 2.0 } else { bpm });
+            let visual_bpm = midi_bpm.unwrap_or(120.0);
             let tempo_source = if midi_bpm.is_some() {
                 "MIDI tempo"
             } else {
@@ -258,8 +255,7 @@ fn play_loaded_song(
                 60.0 / visual_bpm
             );
             let midi_status = match pending.midi.take().expect("MIDI load task completed") {
-                Ok(Some(mut companion)) => {
-                    companion.sequence.set_visual_bpm(visual_bpm);
+                Ok(Some(companion)) => {
                     let count = companion
                         .sequence
                         .notes
@@ -955,15 +951,15 @@ mod tests {
     }
 
     #[test]
-    fn loaded_midi_tempos_below_100_are_doubled_for_visuals_only() {
+    fn loaded_midi_tempos_are_used_without_playback_doubling() {
         let fixture = Fixture::new();
         let mut app = fixture.app();
         for (micros_per_beat, expected_visual_bpm) in [
-            (1_500_000, 80.0),
-            (1_000_000, 120.0),
-            (750_000, 160.0),
+            (1_500_000, 40.0),
+            (1_000_000, 60.0),
+            (750_000, 80.0),
             (599_999, 100.00016666694445),
-            (600_000, 200.0),
+            (600_000, 100.0),
             (461_538, 130.0),
             (300_000, 200.0),
         ] {
@@ -1028,14 +1024,6 @@ mod tests {
             assert!((playback.preroll_seconds() - 60.0 / expected_visual_bpm).abs() < 1e-6);
             assert_eq!(fs::read(&midi_path).unwrap(), bytes);
         }
-
-        app.world_mut()
-            .resource_mut::<MusicPlayer>()
-            .set_visual_bpm(80.0);
-        assert_eq!(
-            app.world().resource::<MusicPlayer>().tempo(),
-            Some((80.0, "manual"))
-        );
     }
 
     #[test]

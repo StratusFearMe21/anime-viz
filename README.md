@@ -25,7 +25,7 @@ GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive tools/tsumugi
 ```
 
 This checks out the parent repository's pinned transcription sources. Tempo
-estimation uses Essentia's Python wheel, installed with the `tools` project.
+tracking uses Beat This!, installed with the `tools` project.
 
 ## Run
 
@@ -145,7 +145,7 @@ download, and filesystem errors still stop processing.
 **SongFormer requires strictly more than 8 GiB of free CUDA VRAM.** A card with
 8 GiB total VRAM cannot qualify. The same floor applies to direct SongFormer
 script calls, including an explicit `--device cuda`. Separation, transcription,
-velocity prediction, and BPM estimation have no VRAM threshold or reserve.
+velocity prediction, and beat tracking have no VRAM threshold or reserve.
 Set `OSCILI_VRAM_GIB='{"sections":10}'` to raise SongFormer's requirement to
 strictly more than 10 GiB free; overrides cannot lower its mandatory 8 GiB floor.
 Legacy entries for other stages are ignored. Actual accelerator out-of-memory
@@ -153,23 +153,26 @@ errors still trigger fallback. Decisions and fallback reasons go to stderr.
 
 XPU detection uses Intel display adapters on Linux/Windows and is confirmed by
 PyTorch before loading a model. The dispatcher chooses the appropriate Torch
-build for `uvx` tools. SongFormer's CUDA/MPS environment is kept separately in
-ignored `tools/.venv-inference`, while XPU uses the established tools environment
+build for `uvx` tools. The SongFormer/Beat This! CUDA/MPS environment is kept
+separately in ignored `tools/.venv-inference`, while XPU uses the tools environment
 and `xpu` extra. Tsumugi's XPU attempt uses an ephemeral Torch/Torchaudio overlay;
 its pinned sources, dependencies, lockfile, and normal environment stay intact.
-An unavailable XPU wheel falls back to the next device. Essentia's TensorFlow
-runtime and the ADToF transcription API support CUDA/CPU, so those stages skip
-XPU/MPS. The drum adapter applies the selected device to both its MDX separation
-and ADToF transcription models.
+An unavailable XPU wheel falls back to the next device. The ADToF transcription
+API supports CUDA/CPU, so that stage skips XPU/MPS. The drum adapter applies the
+selected device to both its MDX separation and ADToF transcription models.
 
-Essentia `TempoCNN` estimates BPM from the copied full song, and SongFormer finds
-its sections. Both run through the `tools` uv project. After all stages succeed, all six stem MIDIs are merged into
-`songs/song/song.mid`, beside the copied audio. The merge preserves each stem's
-timing and velocities, embeds the detected BPM as a standard MIDI Tempo event
-at tick zero, and adds an `Oscili SongFormer segments` track of Marker meta events
-at section starts. Notes and markers are converted from their original seconds
-onto the new tempo clock at 1,920 ticks per quarter note (PPQ), preserving
-synchronization with the audio to within half a tick.
+[Beat This!](https://github.com/CPJKU/beat_this) tracks beats in the copied full
+song, and SongFormer finds its sections. Both run through the `tools` uv project.
+Beat This!'s DBN postprocessor uses a **105 BPM minimum** and its upstream
+215 BPM maximum. After all stages succeed, all six stem MIDIs are merged into
+`songs/song/song.mid`, beside the copied audio. The merge writes a standard MIDI
+tempo map from successive beat intervals at 1,920 ticks per quarter note (PPQ),
+retaining tempo changes and drift in recorded live performances. Detected beats
+align to quarter-note boundaries; the opening tempo accounts for the initial
+partial beat while preserving leading silence. The last detected tempo continues
+through the tail. Notes, velocities, controllers, source markers and SongFormer
+section starts retain their original audio times to within half a MIDI tick.
+Tempo rounding is corrected at each beat to avoid accumulating drift.
 The first track contains the global tempo and time-signature map. Duplicate
 stem time signatures are removed; genuine changes retain their original times.
 Missing initial time signatures use 4/4. Conflicting signatures at the same time
@@ -211,8 +214,8 @@ linear energy units, without decibel conversion, loudness gating or standard
 LUFS measurement windows.
 The interval is controlled by `LOUDNESS_INTERVAL_BEATS` in
 [`src/process.rs`](src/process.rs), defaulting to `1.0` quarter-note beat; fractional
-values such as `0.5` are supported. Boundaries use the exact rounded tempo stored
-in the MIDI. Leading silence is retained, shorter stems are padded with silence,
+values such as `0.5` are supported. Boundaries follow the complete rounded tempo map stored
+in the MIDI, including changes in beat length. Leading silence is retained, shorter stems are padded with silence,
 and the last partial interval of the longest eligible stem is included. Exact ties
 use the order piano, guitar, other, bass, including when all eligible stems
 are silent.
@@ -226,7 +229,7 @@ The most recent two simultaneous
 are emitted. SongFormer and existing source markers remain intact. Playback
 uses `loudest` markers to drive the background pitch flashes described below.
 
-BPM estimation, section analysis, stem loudness analysis, and the merged MIDI are regenerated on each successful run.
+Beat tracking, section analysis, stem loudness analysis, and the merged MIDI are regenerated on each successful run.
 Inference or merge failures leave the previous merged MIDI untouched. Run from
 the source checkout so both tools projects are available. Reprocess existing
 songs to regenerate their K-weighted `loudest` markers without drums or vocals;
@@ -237,12 +240,10 @@ Put a MIDI file beside the song with the same basename, for example `music/song.
 `midly` converts note ticks to their original timestamps in seconds. Parallel
 tracks share the timing map; sequential tracks play consecutively; SMPTE timing
 is also supported. A note-on with zero velocity is treated as a note-off. The
-first explicit MIDI tempo also sets the visual BPM, doubled once at runtime if
-at or below 100 BPM (for example, 80 becomes 160 BPM and 100 becomes 200 BPM).
-This visual adjustment leaves the MIDI file and note/marker timestamps unchanged.
-Newly processed companions contain the Essentia estimate; older companions must
-be reprocessed to replace their previous clock tempo. Missing tempo metadata
-uses a 120 BPM fallback.
+complete MIDI tempo map also drives visual timing, without playback-time doubling.
+Newly processed companions contain the tracked beats; reprocess older companions
+to replace their constant tempo. Missing tempo metadata uses a 120 BPM fallback.
+
 
 The engine dispatches `MidiNoteEvent` messages from Seedling's actual sampler playhead, once per engine frame. Each event carries the song entity, song time, MIDI track, channel, key, velocity, and note-on/off kind. Gameplay systems can use `MessageReader<MidiNoteEvent>` to react to these messages.
 
@@ -376,6 +377,10 @@ uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_s
 
 The default idle scene shows the dancer against a black background.
 
+Turn off **Settings → Background → Enable background note segments** to hide
+the pitch regions. Lasers remain controlled by their own toggle. Flash timing
+continues while hidden, so re-enabling shows any active flashes at their current phase.
+
 The background has 12 equal pitch regions ordered
 **C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**. Landscape and square windows use
 vertical strips ordered left to right by default. With automatic layout, when the window is taller than it is wide,
@@ -399,8 +404,8 @@ the same time, so slow render frames do not apply a later selection to old notes
 By default, a flash rises over at most 20 ms, capped at 10% of its captured beat, and smoothly
 fades to black by one visual beat after its onset. Settings → Background controls
 attack, lifetime, brightness and layout. Each flash captures its envelope timing
-using the current MIDI/manual BPM;
-future BPM edits affect future flashes. Repeated notes ease from the region's
+using the MIDI tempo map;
+future tempo changes affect future flashes. Repeated notes ease from the region's
 current lightness to the new note's octave-dependent peak, then fade in OKHSL
 lightness to black while retaining hue and saturation.
 Flashes follow the sampler clock and
@@ -429,7 +434,7 @@ independently of the travel-duration scale.
 `lasers.length` defaults to a maximum bolt length of 75 logical pixels;
 `lasers.width` defaults to a thickness of 10 logical pixels. Lasers keep this fixed
 size as the screen is resized. Active lasers reposition and turn with the layout,
-preserving their relative spawn position and note-duration progress. Visual BPM edits do not change travel time.
+preserving their relative spawn position and note-duration progress. Tempo changes do not change travel time.
 Repeated and simultaneous notes create independent lasers with their own matching releases.
 Notes with no valid matching release skip the laser. Lasers freeze with playback,
 finish after playback ends, clear for a new song, adapt to the viewport, and
@@ -495,7 +500,7 @@ shapes; the second controls the melodic triangle-to-diamond phase. Both update
 live and default to `CircularOut`.
 `shapes.diamond_expansion_beats` and `shapes.bass_expansion_beats`
 default to nominal expansion durations of 3.4 and 1.0 visual beats, respectively.
-Each shape captures its visual beat length when created, so BPM edits affect
+Each shape captures its visual beat length when created, so tempo changes affect
 subsequent shapes without jumping an existing shape's progress. A duration of N beats lasts
 `N × 60 / visual BPM` seconds; at 120 BPM, each beat is half a second.
 Expansion offsets and resizing update active shapes without restarting their
@@ -513,45 +518,39 @@ two phases independently; both default to enabled. Turning off triangles hides
 their incoming flight while diamonds still appear at each note's onset. Turning
 off diamonds hides only the expansion after onset. Hidden phases keep their timing,
 so re-enabling shows any still-active shapes at their current progress. Bass circles
-and all drum shapes remain enabled, including drum triangles and diamonds.
+and all drum shapes have a separate **Enable bass rings** toggle in the same
+category, including drum triangles and diamonds. It defaults to enabled; hidden
+bass/drum outlines keep expanding and expire normally. Re-enabling reveals any
+still-active outlines at their current progress. Dancer bass flashes continue independently.
 
-During `process`, [`tools/estimate_bpm.py`](tools/estimate_bpm.py) uses Essentia's
-[`TempoCNN`](https://essentia.upf.edu/reference/std_TempoCNN.html) with the official
-`deeptemp-k16-3` model and majority aggregation. It loads mono audio at 11,025 Hz,
-trims leading silence below −80 dBFS, and analyzes the remaining song. The final
-partial patch is repeated to include the song's end. The script emits
-`{"bpm": ..., "confidence": ..., "device": "cuda"}` JSON, with diagnostics on
-stderr. Confidence is the mean probability of local predictions.
+During `process`, [`tools/track_beats.py`](tools/track_beats.py) runs Beat This!'s
+`final0` model on the full, untrimmed audio. Its DBN postprocessor decodes a beat
+grid with a 105 BPM minimum. Its 20 ms frame grid is rounded conservatively,
+so the slowest representable decoded tempo is about 107.1 BPM. Peak correction
+is disabled so decoded intervals stay within the tempo bounds, and quiet frames
+are retained to avoid gaps.
+It emits `{"beats": [seconds, ...], "device": ...}` JSON; progress goes to stderr.
+Empty/silent/nonfinite audio, fewer than two beats, invalid intervals and inference
+errors stop processing before replacing the merged MIDI.
 
-On first use, the 1.3 MB model downloads from Essentia into the ignored
-`tools/checkpoints/tempocnn/` directory. Its SHA-256 is checked before an atomic
-cache replacement. `--model PATH` selects an existing local graph for offline use.
-Empty/silent audio, invalid predictions, download errors, and subprocess failures
-stop processing before the merged MIDI is replaced.
-
-`essentia-tensorflow` and compatible CUDA 11/cuDNN 8 runtime wheels are locked in
-the tools project (CUDA wheels are Linux x86-64 only). The script exposes their
-library directories before importing Essentia. Device `auto` uses CUDA whenever
-Essentia's own TensorFlow runtime registers a GPU, and otherwise uses CPU.
-`--device cuda` requires CUDA and fails clearly if unavailable; `--device cpu`
-forces CPU. `CUDA_VISIBLE_DEVICES` is honored in auto/CUDA mode. CUDA selection
-is independent of SongFormer's XPU Torch environment.
+The pinned `beat-this` and NumPy-2-compatible upstream `madmom` dependencies are
+locked in the tools project. Model weights download to Torch's checkpoint cache
+on first use; `--model PATH` selects a local checkpoint. The dispatcher tries
+CUDA, XPU, MPS and CPU in fresh processes when accelerator execution fails.
+DBN decoding runs on CPU after neural inference. No beat tracker runs during playback.
+This supports recordings of live performances; it does not add microphone streaming.
 
 ```sh
 uv sync --project tools --extra xpu --locked
-uv run --project tools --extra xpu --locked python tools/estimate_bpm.py path/to/song.flac
-# Require CUDA instead of falling back to CPU:
-uv run --project tools --extra xpu --locked python tools/estimate_bpm.py path/to/song.flac --device cuda
+uv run --project tools --extra xpu --locked python tools/track_beats.py path/to/song.flac
+uv run --project tools --extra xpu --locked python tools/track_beats.py path/to/song.flac --device cpu
 ```
 
-Loading a song reads its companion's BPM, with no Python subprocess or audio tempo
-analysis at playback time. MIDI tempos at or below 100 BPM are doubled once for
-visuals; tempos above 100 BPM remain unchanged. The bottom toolbar shows the resulting **BPM**
-and its source (`MIDI tempo`, `fallback`, or `manual`). Without a MIDI tempo, including audio-only
-songs, the fallback is 120 BPM. Manual 20–400 BPM edits use the entered value
-without doubling and control future triangle launches and dance speed without
-shifting note timestamps or replaying notes.
-Triangles already in flight keep their original arrival deadlines.
+Playback follows every companion MIDI tempo change. Note approaches span one
+musical beat through the tempo map; the dancer and scene wipes integrate beats
+across changes, including frames that cross multiple changes. Shapes already in
+flight keep their arrival deadlines. The bottom toolbar has no BPM adjustment.
+Audio-only songs use 120 BPM.
 
 The top and bottom toolbars hide in fullscreen and return when you leave it.
 An open Settings panel also hides during fullscreen and returns afterward.
@@ -641,7 +640,7 @@ switches, and the star fades out to reveal it. Repeated labels and
 silence does not reset the last stage. Labels are compared without case or
 surrounding whitespace. `transitions.wipe_beats` in `VisualSettings` sets the
 complete transition's duration, defaulting to 2 visual beats. Progress follows the sampler clock directly, using the current
-visual BPM. BPM edits adjust an active transition's speed without jumping its progress; pausing
+MIDI tempo map. Tempo changes adjust an active transition's speed without jumping its progress; pausing
 freezes it. By default, growth and fade-in occupy the first 55% of the transition,
 followed by the covering fade-out. Both opacity changes use smoothstep easing.
 With default brightness settings, the star scales its outgoing linear color
@@ -723,6 +722,10 @@ Each keyframe stores a closed silhouette plus open interior strokes for hair, fa
 clothes and hands. A fixed coordinate system preserves the original movement; the
 cream background and disconnected corner watermark are excluded.
 
+Turn off **Settings → Dancer → Enable dancer** to hide it. This defaults to enabled;
+the animation and bass flashes stay in sync while hidden, so re-enabling resumes
+drawing the current pose without restarting the dance.
+
 By default, the dancer scales with the window while preserving its proportions.
 It fits within 72% of the window height and 86% of the window width before applying
 `dancer.min_height` in `VisualSettings`, currently 400 logical pixels.
@@ -749,13 +752,12 @@ correspondence on each frame. The animation clock smooths audio buffer updates a
 render rate while staying anchored to the sampler. The correction scale is
 0.08 seconds; frames lasting 0.1 seconds or more catch up directly to the sampler.
 
-The source dance is **120 BPM**. Playback speed is `visual BPM / 120`: a manual
-60 BPM gives half speed, 120 BPM gives original speed, and 180 BPM gives 1.5× speed.
-The loop lasts 7.74 seconds at its original speed. Dance phase accumulates from the actual sampler playhead,
-so it catches up after slow frames, freezes during pre-roll/pauses, resets for a new song,
-and holds its last pose when playback finishes. Changing the BPM control changes speed
-continuously without jumping to a different point in the dance. Audio-only songs also
-animate the dancer, using the 120 BPM fallback or the manually entered BPM.
+The source dance is **120 BPM**. Playback speed follows the local MIDI tempo
+relative to 120 BPM. The loop lasts 7.74 seconds at its original speed. Dance
+phase integrates musical beats from the sampler playhead and the complete tempo
+map, catching up across tempo changes and slow frames without jumping. It freezes
+during preroll/pauses, resets for a new song, and holds its last pose at completion.
+Audio-only songs animate at the 120 BPM fallback.
 
 To regenerate the vector asset, install the offline authoring dependencies and run:
 
@@ -781,6 +783,6 @@ RUSTFLAGS="-Z threads=22" cargo +nightly test --features "bevy/dynamic_linking b
 RUSTFLAGS="-Z threads=22" cargo +nightly clippy --all-targets --features "bevy/dynamic_linking bevy/debug"
 ```
 
-Essentia is an offline Python dependency under the
-[AGPL-3.0-only license](https://pypi.org/project/essentia-tensorflow/2.1b6.dev1389/).
+Beat This! is an offline Python dependency under the
+[MIT license](https://github.com/CPJKU/beat_this/blob/main/LICENSE).
 The former native Loop Tempo Estimator and PFFFT integration have been removed.
