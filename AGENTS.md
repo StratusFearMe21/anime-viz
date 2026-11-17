@@ -92,6 +92,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `tools/extract_dance.py` | Offline video-to-vector animation authoring |
 | `tools/mark_song_segments.py` | Offline SongFormer inference and tempo-aware MIDI segment markers |
 | `tools/predict_stem_velocity.py` | Explicit Tsumugi MIDI/audio stem pairing and velocity-only template export |
+| `tools/run_inference.py` | Per-stage Python environments, explicit device adapters and fresh-process accelerator fallback |
+| `tools/inference_device.py` | NVIDIA memory discovery, stage VRAM budgets and runtime device checks |
 | `tools/render_loudest_stems.py` | Offline audio mix of the melodic stems selected by processed MIDI loudest markers |
 | `tools/tsumugi/` | Pinned upstream uv project for specialized transcription and velocity prediction |
 | `assets/animations/anime-dancing.json` | Baked animation embedded in the executable with `include_str!` |
@@ -120,8 +122,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
   than 15 melodic channels is an explicit merge error. Preserve source velocities.
   Cached transcriptions are reused;
   the merged companion is regenerated. `Process` invokes
-  `uv run --project <checkout>/tools --extra xpu --locked python
-  <checkout>/tools/estimate_bpm.py SONG` for validated BPM JSON, then embeds a
+  the `bpm` stage of `tools/run_inference.py` (which runs `estimate_bpm.py` in
+  the locked tools project) for validated BPM JSON, then embeds a
   standard Tempo meta event at tick zero. Convert original seconds to ticks using
   that rounded microseconds-per-beat value and PPQ 1920, preserving both note
   and marker seconds. Store Tempo and TimeSignature events only in the first
@@ -130,8 +132,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
   signatures are an explicit merge error. BPM analysis reruns with cached stems;
   failures leave the previous merged companion untouched. Before merging,
   `Process` also invokes
-  `uv run --project <checkout>/tools --extra xpu --locked python
-  <checkout>/tools/mark_song_segments.py SONG --json` on the copied full song.
+  the `sections` stage of `tools/run_inference.py`, which runs
+  `mark_song_segments.py SONG --json` on the copied full song.
   It parses the returned start/end/label array and passes sections to the merge,
   which inserts a dedicated Marker meta-event track using the shared clock.
   Section analysis runs again even when transcriptions are cached; failures
@@ -186,6 +188,29 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Missing/malformed markers require reprocessing. Tests use generated audio/MIDI
   without downloads: `uv run --project tools --extra xpu --locked python -m
   unittest discover -s tools -p 'test_render_loudest_stems.py'`.
+- `src/process.rs` launches all inference through a lightweight
+  `uv run --no-project --python 3.11 python tools/run_inference.py --stage STAGE -- ...`.
+  `inference_device.py` queries `nvidia-smi` for free/total VRAM independently
+  of Torch wheel selection; failed/missing queries defer to the worker's probe.
+  Recheck CUDA free memory in the actual PyTorch runtime, honor device visibility,
+  and choose the qualifying visible device with most free memory. Prefer CUDA,
+  then available Intel XPU, Apple MPS, CPU. Stage budgets in `VRAM_GIB` are
+  conservative estimates, not measured peaks; add 0.5 GiB reserve except for
+  `sections`. SongFormer ALWAYS requires strictly more than 8 GiB FREE CUDA
+  VRAM, including direct script calls and explicit CUDA selection. An
+  `OSCILI_VRAM_GIB` JSON object can override stage budgets but cannot lower that
+  floor; `sections` includes its reserve and requires strictly more than its
+  configured budget. Accelerator OOM, unsupported operations and unavailable
+  devices retry in fresh processes; unrelated errors stop processing. Stream
+  diagnostics to stderr and preserve analysis JSON on stdout. Use separate
+  ignored `tools/.venv-inference` for SongFormer CUDA/MPS and the tools `xpu`
+  environment for XPU. Tsumugi XPU uses an ephemeral pinned-version Torch and
+  Torchaudio overlay without modifying the submodule. Missing XPU wheels permit
+  fallback. Essentia and ADToF support CUDA/CPU only. Explicitly pass the drum
+  device to both MDX separation and ADToF transcription; ADToF's public API
+  requires the exact `cuda` or `cpu` spelling. Stage separation in a temporary
+  directory before promoting successful audio. Device tests run without models
+  or GPUs using `tools/test_inference_device.py`.
 - `src/process.rs` syncs the pinned `tools/tsumugi` project with `uv sync --locked`
   on every processing run, then invokes its modules with
   `uv run --locked --no-sync python` from the submodule directory. Use upstream's
@@ -202,8 +227,9 @@ game's `text::tests` filter and Q/T controls do not apply here.
 - Tsumugi is pinned at `eba1c7d05e4d6a53cc4e8916d742d9623a3fdc38` in the user's
   submodule addition. Keep the gitlink, upstream sources, dependencies and lockfile
   unchanged for routine app integration. Its separate Python 3.12 environment
-  uses upstream CUDA/MPS/CPU auto selection, independent of SongFormer's XPU
-  environment. Checkpoints auto-download to its ignored `checkpoints/` directory.
+  receives an explicit device from the Python dispatcher, independent of
+  SongFormer's environment. Checkpoints auto-download to its ignored
+  `checkpoints/` directory.
 - File → Play… opens an asynchronous native picker for MP3, WAV, Ogg/Vorbis, and
   FLAC, starting in `std::env::current_dir()` at the time it is opened. If the
   working directory cannot be resolved, retain the platform's default directory.
@@ -653,8 +679,9 @@ and fails while initializing MuQ's audio filters with mixed CPU/meta tensors.
 For Intel GPUs, use `uv sync --project tools --extra xpu --locked` and retain
 `--extra xpu` when running commands. The optional extra selects official XPU
 Torch/Torchaudio/Torchvision/Triton wheels; unrelated dependencies use PyPI.
-`--device auto` tries CUDA, then XPU, then CPU; `--device xpu[:N]` explicitly
-selects an Intel GPU and validates availability before loading the model.
+`--device auto` tries CUDA with strictly more than 8 GiB free VRAM, then XPU,
+MPS and CPU; explicit CUDA also enforces that floor. `--device xpu[:N]`
+explicitly selects an Intel GPU and validates availability before loading the model.
 Tests run with `uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_segments.py'`
 and exercise MIDI handling without model downloads.
 

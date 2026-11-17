@@ -15,14 +15,19 @@ import mark_song_segments as tool
 
 
 class DeviceSelectionTests(unittest.TestCase):
-    def torch(self, cuda=False, xpu=False):
+    def torch(self, cuda=False, xpu=False, mps=False, free=10 * 1024 ** 3):
         def device(name):
             kind, _, index = name.partition(":")
             return SimpleNamespace(type=kind, index=int(index) if index else None)
 
         return SimpleNamespace(
-            cuda=SimpleNamespace(is_available=lambda: cuda),
-            xpu=SimpleNamespace(is_available=lambda: xpu, device_count=lambda: 2),
+            cuda=SimpleNamespace(is_available=lambda: cuda, device_count=lambda: 1,
+                                 mem_get_info=lambda index: (free, 12 * 1024 ** 3),
+                                 set_device=lambda index: None, synchronize=lambda index: None),
+            xpu=SimpleNamespace(is_available=lambda: xpu, device_count=lambda: 2,
+                                set_device=lambda index: None, synchronize=lambda index: None),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
+            zeros=lambda *args, **kwargs: None,
             device=device,
         )
 
@@ -30,6 +35,19 @@ class DeviceSelectionTests(unittest.TestCase):
         for cuda, xpu, expected in [(True, True, "cuda:0"), (False, True, "xpu:0"),
                                     (False, False, "cpu")]:
             self.assertEqual(tool.select_device("auto", self.torch(cuda, xpu)), expected)
+
+    def test_songformer_skips_cuda_at_or_below_eight_gib_even_when_forced(self):
+        for free in (4 * 1024 ** 3, 8 * 1024 ** 3):
+            torch = self.torch(cuda=True, xpu=True, free=free)
+            self.assertEqual(tool.select_device("auto", torch), "xpu:0")
+            with self.assertRaisesRegex(ValueError, "strictly more than 8 GiB"):
+                tool.select_device("cuda", torch)
+        torch = self.torch(cuda=True, free=8 * 1024 ** 3 + 1)
+        self.assertEqual(tool.select_device("auto", torch), "cuda:0")
+        self.assertEqual(tool.select_device("cuda:0", torch), "cuda:0")
+
+    def test_auto_can_use_mps(self):
+        self.assertEqual(tool.select_device("auto", self.torch(mps=True)), "mps")
 
     def test_explicit_xpu_and_index(self):
         torch = self.torch(xpu=True)

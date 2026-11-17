@@ -3,6 +3,7 @@
 /.venv-songformer/
 __pycache__/
 /tools/.venv/
+/tools/.venv-inference/
 /tools/checkpoints/
 /songs
 *.flac

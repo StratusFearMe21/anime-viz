@@ -25,6 +25,10 @@ with (root / "calls.jsonl").open("a") as f:
 names = ["piano", "drums", "guitar", "vocals", "other", "bass"]
 def value(flag):
     return args[args.index(flag) + 1]
+stage = value("--stage") if "--stage" in args else None
+if stage is not None:
+    assert any(arg.endswith("run_inference.py") for arg in args)
+    assert "--no-project" in args
 def write_midi(path, name):
     i = names.index(name)
     midi = mido.MidiFile()
@@ -37,17 +41,16 @@ def write_midi(path, name):
     midi.save(path)
 if args == ["sync", "--locked"]:
     assert Path.cwd().name == "tsumugi"
-elif any(arg.endswith("estimate_bpm.py") for arg in args):
-    assert "--locked" in args and value("--extra") == "xpu"
+elif stage == "bpm":
     assert Path(args[-1]) == root / "songs" / "Song with bass" / "Song with bass.wav"
     if os.environ.get("OSCILI_TEST_FAIL_BPM"):
         sys.exit(3)
     print(os.environ.get("OSCILI_TEST_BPM_OUTPUT", '{"bpm":130.0,"confidence":0.8,"device":"cuda"}'))
-elif any(arg.endswith("mark_song_segments.py") for arg in args):
+elif stage == "sections":
     assert "--json" in args
     print(json.dumps([{"start": 0, "end": 1, "label": "intro"},
                       {"start": 1, "end": 3, "label": "verse"}]))
-elif "audio-separator" in args:
+elif stage == "separate":
     import array, math, wave
     directory = Path(value("--output_dir"))
     # Drums and vocals are loudest throughout, but neither is eligible.
@@ -65,21 +68,18 @@ elif "audio-separator" in args:
         with wave.open(str(directory / f"Song with bass_({name})_BS-Roformer-SW.wav"), "wb") as audio:
             audio.setparams((1, 2, 13000, 0, "NONE", "not compressed"))
             audio.writeframes(samples.tobytes())
-elif "transkun" in args:
-    write_midi(args[args.index("transkun")+2], "piano")
-elif "adtof-transcribe" in args:
+elif stage == "piano":
+    assert "--device" not in args, "The helper must select the piano device"
+    write_midi(args[args.index("--")+2], "piano")
+elif stage == "drums":
     write_midi(value("--output_path"), "drums")
-elif "instrument_agnostic_amt.amt.cli.infer" in args:
-    assert "--no-sync" in args and "--locked" in args
-    assert Path.cwd().name == "tsumugi"
+elif stage in names[2:]:
     model = value("--type")
     name = {"guitar_v1_5": "guitar", "vocal_harmony_v1_5": "vocals",
             "other_v1_5": "other", "bass_v2": "bass"}[model]
     assert f"_({name})_" in value("--audio")
     write_midi(value("--output-midi"), name)
-elif any(arg.endswith("predict_stem_velocity.py") for arg in args):
-    assert "--no-sync" in args and "--locked" in args
-    assert Path.cwd().name == "tsumugi"
+elif stage == "velocity":
     name = value("--stem-name")
     assert name in names[2:], "Piano/drum velocities must be preserved"
     assert f"_({name})_" in value("--audio")
@@ -269,7 +269,7 @@ class ProcessPipelineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.calls()), 3)
         self.assertEqual(self.calls()[0], ["sync", "--locked"])
-        self.assertTrue(any(arg.endswith("estimate_bpm.py") for arg in self.calls()[1]))
+        self.assertIn("bpm", self.calls()[1])
         self.assertIn("--json", self.calls()[2])
 
     def test_cached_merge_uses_fresh_bpm_and_estimation_failures_keep_previous_midi(self):

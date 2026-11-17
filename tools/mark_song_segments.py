@@ -14,20 +14,30 @@ import stat
 import sys
 import tempfile
 
+from inference_device import required_bytes, torch_device
+
 MODEL_ID = "ASLP-lab/SongFormer"
 TRACK_NAME = "Oscili SongFormer segments"
 
 
 def select_device(requested, torch):
-    """Prefer an available GPU; reject explicit unavailable XPUs before loading."""
+    """Apply SongFormer's strict >8 GiB CUDA rule before loading weights."""
     xpu = getattr(torch, "xpu", None)
     if requested == "auto":
-        if torch.cuda.is_available():
-            return "cuda:0"
-        if xpu is not None and xpu.is_available():
-            return "xpu:0"
+        for backend in ("cuda", "xpu", "mps"):
+            selected = torch_device(torch, "sections", backend)
+            if selected is not None:
+                return selected
         return "cpu"
     device = torch.device(requested)
+    if device.type == "cuda":
+        index = device.index if device.index is not None else 0
+        if not torch.cuda.is_available() or index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device {index} is unavailable")
+        free, _ = torch.cuda.mem_get_info(index)
+        if free < required_bytes("sections"):
+            raise ValueError("SongFormer requires strictly more than 8 GiB of free CUDA VRAM (and its configured budget)")
+        return f"cuda:{index}"
     if device.type == "xpu":
         if xpu is None or not xpu.is_available():
             raise ValueError(
@@ -191,7 +201,7 @@ def main(argv=None):
     parser.add_argument("midi", type=Path, nargs="?", help="Existing MIDI; required unless --json is used")
     parser.add_argument("--json", action="store_true", help="Print segment start/end/label JSON to stdout without reading or writing MIDI")
     parser.add_argument("-o", "--output", type=Path, help="Write a separate MIDI instead")
-    parser.add_argument("--device", default="auto", help="Torch device: auto, cpu, cuda[:N], xpu[:N] (auto: CUDA, then XPU, then CPU)")
+    parser.add_argument("--device", default="auto", help="Torch device: auto, cpu, cuda[:N], xpu[:N], mps (auto: CUDA with >8 GiB free, then XPU, MPS, CPU)")
     parser.add_argument("--revision", default="main", help="Hugging Face model revision or commit")
     args = parser.parse_args(argv)
     if args.json and (args.midi is not None or args.output is not None):

@@ -91,14 +91,7 @@ pub fn process_song(file: &Path) -> Result<(), String> {
 
     if stems.iter().any(|stem| !stem.audio.is_file()) {
         run_checked(
-            Command::new("uvx")
-                .args([
-                    "--with",
-                    "audioread",
-                    "--from",
-                    "audio-separator[gpu]",
-                    "audio-separator",
-                ])
+            inference_command(&tools, "separate")
                 .arg(&song)
                 .args(["--model_filename", "BS-Roformer-SW.ckpt", "--output_dir"])
                 .arg(&song_dir),
@@ -115,44 +108,17 @@ pub fn process_song(file: &Path) -> Result<(), String> {
         let needs_transcription = !stem.midi().is_file();
         if needs_transcription {
             let mut command = if let Some(model) = stem.model {
-                let mut command = tsumugi_command(&tsumugi);
-                command
-                    .args([
-                        "-m",
-                        "instrument_agnostic_amt.amt.cli.infer",
-                        "--type",
-                        model,
-                        "--audio",
-                    ])
-                    .arg(&stem.audio);
+                let mut command = inference_command(&tools, stem.name);
+                command.args(["--type", model, "--audio"]).arg(&stem.audio);
                 command
             } else if stem.name == "piano" {
-                let mut command = Command::new("uvx");
-                command
-                    .args([
-                        "--with",
-                        "setuptools==81.0.0",
-                        "--python",
-                        "3.11",
-                        "transkun",
-                    ])
-                    .arg(&stem.audio);
+                let mut command = inference_command(&tools, "piano");
+                command.arg(&stem.audio);
                 command
             } else {
-                let mut command = Command::new("uvx");
+                let mut command = inference_command(&tools, "drums");
                 command
-                    .args([
-                        "--python",
-                        "3.11",
-                        "--torch-backend",
-                        "auto",
-                        "--prerelease",
-                        "allow",
-                        "--from",
-                        "git+https://github.com/xavriley/adtof_plus_drum_transcription",
-                        "adtof-transcribe",
-                        "--audio_path",
-                    ])
+                    .arg("--audio_path")
                     .arg(&stem.audio)
                     .arg("--no-input_is_mix");
                 command
@@ -170,9 +136,8 @@ pub fn process_song(file: &Path) -> Result<(), String> {
             )?;
         }
         if stem.model.is_some() && (needs_transcription || !stem.velocity_midi().is_file()) {
-            let mut command = tsumugi_command(&tsumugi);
+            let mut command = inference_command(&tools, "velocity");
             command
-                .arg(tools.join("predict_stem_velocity.py"))
                 .arg("--stem-name")
                 .arg(stem.name)
                 .arg("--audio")
@@ -224,12 +189,14 @@ pub fn process_song(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn tsumugi_command(project: &Path) -> Command {
+fn inference_command(tools: &Path, stage: &str) -> Command {
     let mut command = Command::new("uv");
-    // Tsumugi is not an installed package; its modules and checkpoint cache use cwd.
+    // Device discovery is a lightweight Python process. The helper launches each
+    // model in its own environment and releases failed workers before fallback.
     command
-        .current_dir(project)
-        .args(["run", "--locked", "--no-sync", "python"]);
+        .args(["run", "--no-project", "--python", "3.11", "python"])
+        .arg(tools.join("run_inference.py"))
+        .args(["--stage", stage, "--"]);
     command
 }
 
@@ -255,9 +222,6 @@ fn produce_midi(
         command.arg(flag);
     }
     command.arg(&temporary);
-    if output_flag.is_none() {
-        command.args(["--device", "cuda"]);
-    }
     let result = (|| {
         run_checked(command, operation)?;
         let bytes = fs::read(&temporary)
@@ -273,12 +237,7 @@ fn produce_midi(
 }
 
 fn analyze_song_sections(tools: &Path, song: &Path) -> Result<Vec<SongSection>, String> {
-    let output = Command::new("uv")
-        .arg("run")
-        .arg("--project")
-        .arg(tools)
-        .args(["--extra", "xpu", "--locked", "python"])
-        .arg(tools.join("mark_song_segments.py"))
+    let output = inference_command(tools, "sections")
         .arg(song)
         .arg("--json")
         .stderr(Stdio::inherit())
@@ -296,12 +255,7 @@ fn analyze_song_sections(tools: &Path, song: &Path) -> Result<Vec<SongSection>, 
 }
 
 fn estimate_song_bpm(tools: &Path, song: &Path) -> Result<f64, String> {
-    let output = Command::new("uv")
-        .arg("run")
-        .arg("--project")
-        .arg(tools)
-        .args(["--extra", "xpu", "--locked", "python"])
-        .arg(tools.join("estimate_bpm.py"))
+    let output = inference_command(tools, "bpm")
         .arg(song)
         .stderr(Stdio::inherit())
         .output()

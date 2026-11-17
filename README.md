@@ -108,7 +108,7 @@ separates the song into six stems and transcribes each one:
 
 | Stem | Transcription model | Velocity prediction |
 | --- | --- | --- |
-| Piano | Transkun (`uvx`, CUDA) | Preserve existing velocities |
+| Piano | Transkun (`uvx`) | Preserve existing velocities |
 | Drums | ADToF (`uvx`) | Preserve existing velocities |
 | Guitar | Tsumugi `guitar_v1_5` | Tsumugi velocity model |
 | Vocals | Tsumugi `vocal_harmony_v1_5` | Tsumugi velocity model |
@@ -118,8 +118,7 @@ separates the song into six stems and transcribes each one:
 The command first runs `uv sync --locked` inside the pinned `tools/tsumugi`
 submodule, which has its own Python 3.12 environment and locked Torch dependencies.
 It then uses `uv run --locked --no-sync` inside that project for transcription
-and velocity prediction. Tsumugi uses its upstream automatic device selection
-(CUDA, then MPS, then CPU). Models download on first use into the submodule's
+and velocity prediction, with an explicit device selected by Oscili. Models download on first use into the submodule's
 ignored `checkpoints/` directory. Initialize submodules with the setup command
 above if needed; the Tsumugi source and lockfile are left unchanged.
 
@@ -131,9 +130,47 @@ transcriptions go directly to the merge. Existing stems and MIDI results are
 reused. Generating a new raw Tsumugi MIDI also regenerates its velocity result.
 Incomplete or invalid model output is not promoted to the cache.
 
-Essentia `TempoCNN` estimates BPM from the copied full song, and
-SongFormer finds its sections. Both run through the `tools` uv project with the
-`xpu` extra. After all stages succeed, all six stem MIDIs are merged into
+Every inference stage runs through `tools/run_inference.py`. Its Python device
+helper queries NVIDIA free/total VRAM using `nvidia-smi`, then checks the actual
+runtime in the worker environment. A missing or failed NVIDIA query defers to
+the worker's CUDA probe. PyTorch chooses the visible CUDA device with the most
+free memory that meets that stage's budget, then tries Intel XPU, Apple MPS,
+and CPU. Unavailable backends are skipped. Each failed accelerator attempt exits
+before retrying in a fresh process, releasing model allocations. Out-of-memory
+and unsupported accelerator-operation errors trigger fallback; audio, model,
+download, and filesystem errors still stop processing.
+
+**SongFormer requires strictly more than 8 GiB of free CUDA VRAM.** A card with
+8 GiB total VRAM cannot qualify. The same floor applies to direct SongFormer
+script calls, including an explicit `--device cuda`. Other stages start with
+these conservative estimates, plus 0.5 GiB of reserve:
+
+| Stage name | Estimated VRAM (GiB) |
+| --- | --- |
+| `separate`, `bass` | 8 |
+| `piano`, `drums`, `guitar`, `vocals`, `other`, `velocity` | 4 |
+| `bpm` | 1 |
+
+These are initial routing estimates, not measured peak requirements; audio
+length and intermediate tensors also affect memory use. Set `OSCILI_VRAM_GIB`
+to a JSON object to adjust individual budgets, for example
+`OSCILI_VRAM_GIB='{"bass":6,"sections":10}'`. The `sections` budget includes
+its reserve and requires strictly more than the chosen value; overrides cannot
+lower its mandatory 8 GiB floor. Decisions and fallback reasons go to stderr.
+
+XPU detection uses Intel display adapters on Linux/Windows and is confirmed by
+PyTorch before loading a model. The dispatcher chooses the appropriate Torch
+build for `uvx` tools. SongFormer's CUDA/MPS environment is kept separately in
+ignored `tools/.venv-inference`, while XPU uses the established tools environment
+and `xpu` extra. Tsumugi's XPU attempt uses an ephemeral Torch/Torchaudio overlay;
+its pinned sources, dependencies, lockfile, and normal environment stay intact.
+An unavailable XPU wheel falls back to the next device. Essentia's TensorFlow
+runtime and the ADToF transcription API support CUDA/CPU, so those stages skip
+XPU/MPS. The drum adapter applies the selected device to both its MDX separation
+and ADToF transcription models.
+
+Essentia `TempoCNN` estimates BPM from the copied full song, and SongFormer finds
+its sections. Both run through the `tools` uv project. After all stages succeed, all six stem MIDIs are merged into
 `songs/song/song.mid`, beside the copied audio. The merge preserves each stem's
 timing and velocities, embeds the detected BPM as a standard MIDI Tempo event
 at tick zero, and adds an `Oscili SongFormer segments` track of Marker meta events
@@ -292,9 +329,17 @@ ignores `low_cpu_mem_usage=False`, causing a CPU/meta device mismatch while
 initializing MuQ's audio filters. Keep the pin when updating dependencies.
 
 Install matching Torch/Torchaudio builds for your CUDA platform if needed.
-`--device auto` tries CUDA, then Intel XPU, then CPU. An explicit device such
-as `--device cuda:0`, `--device xpu:0`, or `--device cpu` overrides it.
+`--device auto` tries CUDA with strictly more than 8 GiB free, then Intel XPU,
+Apple MPS, and CPU. An explicit device such as `--device cuda:0`,
+`--device xpu:0`, `--device mps`, or `--device cpu` overrides the order; explicit
+CUDA still requires strictly more than 8 GiB free.
 CPU inference can be slow.
+
+Device routing and retry tests need no model downloads or GPU:
+
+```sh
+uv run --project tools --extra xpu --locked python -m unittest discover -s tools -p 'test_inference_device.py'
+```
 
 For Intel GPUs, install the [Intel GPU driver required by PyTorch](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html)
 and select the `xpu` extra. This installs the XPU builds of Torch, Torchaudio,
