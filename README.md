@@ -516,6 +516,13 @@ width throughout expansion and fading, set by **Settings → Note shapes → Bas
 stroke** (12 logical pixels by default). Later bass/drum hits leave existing
 shapes' width, travel, color and rotation unchanged. Chords launch one shape per note.
 
+All note outlines—approach triangles, expanding diamonds, bass circles and drum
+shapes—use closed Lyon triangle meshes with sharp, joined polygon corners.
+The shader expands each shape's centerline while keeping its stroke width fixed.
+Tessellation is shared between notes of the same shape and cached until its stroke
+width or circle/heart resolution changes. Movement, rotation, palette changes and
+fading reuse that geometry; fading updates a material uniform.
+
 Melodic diamonds and expanding bass/drum shapes use Bevy's built-in easing functions,
 with `CircularOut` as the default: they expand quickly at first, then slow as they
 approach the edge. Settings → Note shapes has separate **Bass / drum expansion easing**
@@ -720,8 +727,8 @@ presentation retains platform fallback; redraw modes can be continuous or reacti
 The note and star cameras reuse the shared multisampled attachment directly,
 avoiding two full-screen MSAA writeback copies. This depends on having no
 post-processing between those cameras; bloom remains on the final camera.
-Bass/drum geometry only uploads again when its color, absolute fade opacity,
-or curve resolution changes.
+Note geometry only uploads again when its stroke width or circle/heart resolution
+changes. Colors and absolute fade opacity update material uniforms.
 
 Before the camera passes, a shader-free window clear keeps Vulkan presentation
 valid while Bevy 0.19's output pipelines compile at startup or after resizing.
@@ -746,6 +753,12 @@ Screenshots are saved under a temporary `oscili-bloom-smoke-*` directory, or
 `OSCILI_RENDER_SMOKE_DIR` when set. This test requires a native display and GPU.
 If a Wayland tiling compositor refuses the test's resize request, run the command
 with `env -u WAYLAND_DISPLAY` to use X11/XWayland for the resize verification.
+
+The optional `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
+test uses the same nightly flags and `-- --ignored --exact --nocapture`. It draws
+every note shape, measures translucent corner coverage and fixed stroke widths
+through expansion and width edits, checks tessellation reuse, and captures bloom
+and portrait resizing under a temporary `oscili-note-meshes-*` directory.
 
 ## Outline dancer
 

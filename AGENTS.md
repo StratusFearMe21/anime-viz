@@ -85,6 +85,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
 | `src/visualizer.rs` | Pitch colors, bass/drum classification, triangles/diamonds and expanding bass/drum outlines with fixed stroke widths |
+| `src/note_outline.rs` | Closed Lyon stroke meshes, shared shape tessellation cache and per-note material uniforms |
+| `src/note_outline.wgsl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
 | `src/dancer.rs` | Embedded clip validation, interpolated animation, musical clock and bass lightness response |
 | `src/bloom.rs` | All three HDR cameras, whole-scene bloom, compositing and live bloom amount |
 | `src/settings.rs` | Session-only playback/visual settings resource and panel |
@@ -501,7 +503,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   relative luminance while retaining chromaticity and opaque stroke alpha.
   Fade alpha separately. Recolor active shapes on palette changes using each
   captured pitch quantile and original velocity without resetting expansion, stroke
-  width, rotation or alpha. Preserve ring strip separators. A new song resets
+  width, rotation or alpha. A new song resets
   to its shuffled order's first palette.
 - Bass means `key < 48` **or** percussion on zero-based channel 9 (MIDI channel
   10). `DRUM_CHANNEL` is centralized in `midi.rs`. Drums count as bass for
@@ -547,8 +549,27 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   seconds-per-beat value or freeze the full expansion in seconds. Beat-count
   settings apply to new phases; in-flight triangles retain their onset deadline.
   The default clock uses 120 BPM for directly constructed effects without MIDI.
-- Bass circles and drum shapes are retained per-entity `Gizmo`/`GizmoAsset` shapes
-  with unit geometry scaled by `Transform`. Use the single
+- All note shapes use closed Lyon stroke meshes, including approach triangles,
+  melodic diamonds, bass circles and drum polygons/hearts. `NoteOutline` requires
+  `Mesh2d`, `MeshMaterial2d<OutlineMaterial>` and `NoFrustumCulling`: shader stroke
+  extrusion extends beyond the CPU mesh bounds. Use `StrokeTessellator` with
+  `LineJoin::MiterClip` and a 4.0 miter limit, retaining sharp polygon corners while
+  bounding acute heart cusp extensions. Close paths with Lyon's `close()` so the
+  first corner receives a proper join without duplicating the first segment.
+  Store unit centerline positions and Lyon extrusion vectors separately (position
+  and UV0 attributes). The vertex shader scales centerlines using `Transform` and
+  rotates stroke offsets with normalized model axes, preserving logical-pixel
+  widths during expansion. The existing default cameras map one world unit to
+  one logical pixel. Tessellate at reference radius 4096 to avoid tiny-segment
+  degeneracy on densely sampled curves. `OutlineCache` retains one current mesh
+  per `OutlineShape`, shared across all notes. Rebuild once when that shape's
+  width changes, or its circle/heart resolution changes; simple polygons ignore
+  circle resolution. Replace stale entries instead of caching every width edit.
+  Expansion, motion, rotation, colors and fading never rebuild/upload geometry.
+  Per-note `OutlineMaterial` uniforms carry color, absolute alpha and stroke width;
+  update only changed uniforms. Bevy's `AsBindGroup` already uses encase for uniform
+  layout, as it does for the laser material. Keep notes on render layer 0, above
+  the dancer/background and below the separate star camera. Use the single
   `VisualSettings.circle_stroke_width` (12 logical pixels by default) throughout
   expansion and fading; explicit settings edits apply live. Later bass/drum hits
   never change existing shapes' stroke width, restart their expansion, recolor
@@ -582,8 +603,8 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   despawning; a lower fade end deliberately retires earlier along the path.
   Fade independently of absolute radius, so inside-edge and zero-travel shapes
   finish even when they never touch an edge. Despawn once opacity is zero.
-  Update strip alpha **absolutely** each frame, retaining RGB and NaN strip
-  separators; cumulative alpha multiplication breaks live fade adjustments.
+  Update material alpha **absolutely** each frame, retaining RGB;
+  cumulative alpha multiplication breaks live fade adjustments.
 - On a new song, clear `TransientGeometry`. After natural completion, active
   bursts advance their second-based position with real-time deltas and use their
   retained tempo map to finish; extrapolate the final tempo beyond the map.
@@ -637,7 +658,7 @@ All three use `Hdr` and `CompositingSpace::Linear`, with `Tonemapping::None` and
 target/format/usage/MSAA. Only the first pass clears the scene; later passes must
 retain the background and previous artwork. Bloom is attached only to the final
 scene camera. Bevy's 2D gizmos always draw above meshes in the same pass; the
-separate final star pass makes the wipe cover note gizmos as well as the dancer.
+separate final star pass makes the wipe cover note meshes as well as the dancer.
 No offscreen-image resize plumbing is needed for this setup.
 
 The note and star cameras set `msaa_writeback: MsaaWriteback::Off`: their
@@ -645,8 +666,9 @@ multisampled color attachment is shared and stored across passes, and nothing
 post-processes it before the final camera. This avoids two redundant fullscreen
 resolve/copy passes and preserves the original samples. Reassess writeback if
 post-processing is ever inserted between cameras. Default all three to Sample4 and keep their selected sample counts equal.
-Bass/drum assets change only when color, absolute opacity, or unit geometry changes, avoiding
-buffer recreation during opaque expansion and pauses.
+Note mesh assets change only when stroke width or curved-path resolution changes.
+Color and absolute opacity changes update material uniforms, avoiding vertex/index
+buffer recreation during expansion, palette changes, fading and pauses.
 UI settings use an edit copy and `set_if_neq`, so merely drawing egui controls
 does not dirty `VisualSettings` or rerun stroke/bloom updates.
 
@@ -704,8 +726,8 @@ These control drawing only: keep background envelopes, dancer clocks/bass flashe
 and bass/drum expansion/lifetimes running while hidden. Re-enabling reveals active
 visuals at their current progress. Background visibility is independent of lasers;
 the bass-ring toggle includes every drum outline and does not disable dancer flashes.
-Retained `Gizmo` rendering ignores `Visibility` in Bevy 0.19.1, so hide bass/drum
-outlines with zero asset alpha while checking expiry using their natural opacity.
+Hide note outlines with zero material alpha while checking expiry using their
+natural opacity; retain the same cached mesh and musical lifetime while hidden.
 Category and global resets restore the corresponding flags.
 
 Settings → Dancer controls `VisualSettings.dancer.full_outline`. Resetting
@@ -884,6 +906,15 @@ nightly flags/features and `-- --ignored --exact --nocapture`; it requires a
 display and GPU. Screenshots go to a temporary `oscili-bloom-smoke-*` directory
 unless `OSCILI_RENDER_SMOKE_DIR` is set.
 Unit tests alone do not submit GPU passes or validate audible synchronization.
+The ignored `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
+test draws all ten note outline meshes through the actual HDR/toolbar pipeline,
+measures translucent corners (including path closure) against straight strokes,
+checks fixed 12px width through expansion and live 4px width edits, exercises
+bloom 0%/50%/100% and portrait resizing, and verifies cache rebuild counts.
+Screenshots go to a temporary `oscili-note-meshes-*` directory. CPU tests also
+check mesh triangle coverage/hollow centers, finite circle/heart extrusion,
+bounded shared caches, width/resolution invalidation and unchanged vertex/index
+buffers during motion, fading and palette changes.
 On a Wayland tiling compositor that refuses the GPU test's resize, use
 `env -u WAYLAND_DISPLAY` for X11/XWayland resize verification.
 The ignored `player::tests::native_playback_frame_times` benchmark runs the normal

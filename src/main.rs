@@ -25,6 +25,7 @@ mod bloom;
 mod dancer;
 mod midi;
 mod midi_playback;
+mod note_outline;
 mod player;
 mod process;
 mod scene_theme;

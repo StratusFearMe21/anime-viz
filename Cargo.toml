@@ -29,6 +29,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 symphonium = { version = "0.12", features = ["mp3", "flac"] }
 rayon = "1.12.0"
 biquad = "0.6.0"
+lyon_tessellation = "1.0.23"
 
 # Optimize project code lightly for responsive development builds.
 [profile.dev]

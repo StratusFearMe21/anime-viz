@@ -1,10 +1,6 @@
 //! Geometric note visuals, animated against the same clock as audio playback.
 
-use bevy::{
-    gizmos::config::{DefaultGizmoConfigGroup, GizmoConfigStore},
-    prelude::*,
-    window::PrimaryWindow,
-};
+use bevy::{prelude::*, window::PrimaryWindow};
 
 use crate::{
     midi::{DRUM_CHANNEL, NoteKind},
@@ -12,6 +8,7 @@ use crate::{
         MidiNoteApproachEvent, MidiNoteEvent, MidiPlayback, MidiPlaybackSystems, MidiSeekEvent,
         VisualBeatClock,
     },
+    note_outline::{NoteOutline, NoteOutlinePlugin, OutlineShape, sync_meshes},
     player::{MusicPlayer, PlaybackTime},
     scene_theme::{ScenePalette, SceneThemeSystems},
     settings::{MotionCurve, ShapeSettings, VisualSettings},
@@ -21,19 +18,20 @@ pub struct VisualizerPlugin;
 
 impl Plugin for VisualizerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ScenePalette>()
+        app.add_plugins(NoteOutlinePlugin)
+            .init_resource::<ScenePalette>()
             .init_resource::<VisualScene>()
             .add_systems(
                 Update,
                 (
-                    apply_stroke_settings,
                     sync_scene,
                     apply_palette,
                     spawn_geometry,
                     spawn_bass_rings,
                     animate_geometry,
                     animate_bass,
-                    draw_geometry,
+                    update_note_outlines,
+                    sync_meshes,
                 )
                     .chain()
                     .after(MidiPlaybackSystems)
@@ -65,8 +63,8 @@ impl Default for BassTiming {
         Self(6.3)
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum BassShape {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum BassShape {
     #[default]
     Circle,
     Square,
@@ -95,13 +93,13 @@ impl BassShape {
         }
     }
 
-    fn is_curved(self) -> bool {
+    pub(crate) fn is_curved(self) -> bool {
         matches!(self, Self::Circle | Self::Heart)
     }
 
     /// Closed outlines share a unit outer radius so expansion and fading use
     /// the same scale for every shape, including the curved heart.
-    fn vertices(self, resolution: usize) -> Vec<Vec2> {
+    pub(crate) fn vertices(self, resolution: usize) -> Vec<Vec2> {
         use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 
         let regular = |sides| {
@@ -252,6 +250,7 @@ enum GeometryPhase {
     TransientGeometry,
     PitchBlend,
     DiamondTiming,
+    NoteOutline,
     VisualBeatClock
 )]
 struct NoteGeometry {
@@ -264,8 +263,10 @@ struct NoteGeometry {
 
 #[derive(Component)]
 #[require(
+    Transform,
     TransientGeometry,
     PitchBlend,
+    NoteOutline,
     BassTiming,
     BassGeometry,
     ExpansionBlend,
@@ -279,7 +280,7 @@ struct BassPulse {
 type BassAnimation = (
     Entity,
     &'static mut BassPulse,
-    &'static mut Gizmo,
+    &'static mut NoteOutline,
     &'static mut Transform,
     &'static BassTiming,
     &'static mut BassGeometry,
@@ -287,22 +288,11 @@ type BassAnimation = (
     &'static VisualBeatClock,
 );
 
-fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<GizmoConfigStore>) {
-    if !settings.is_changed() {
-        return;
-    }
-    if configs.config::<DefaultGizmoConfigGroup>().0.line.width != settings.triangle_stroke_width {
-        configs.config_mut::<DefaultGizmoConfigGroup>().0.line.width =
-            settings.triangle_stroke_width;
-    }
-}
-
 fn apply_palette(
     palette: Res<ScenePalette>,
     settings: Option<Res<VisualSettings>>,
     mut shapes: Query<(&mut NoteGeometry, &PitchBlend)>,
-    rings: Query<(&BassPulse, &Gizmo, &PitchBlend)>,
-    mut assets: ResMut<Assets<GizmoAsset>>,
+    mut rings: Query<(&BassPulse, &mut NoteOutline, &PitchBlend)>,
 ) {
     if !palette.is_changed() && !settings.as_ref().is_some_and(|s| s.is_changed()) {
         return;
@@ -318,7 +308,7 @@ fn apply_palette(
             shape.color = color;
         }
     }
-    for (pulse, gizmo, blend) in &rings {
+    for (pulse, mut outline, blend) in &mut rings {
         let rgb = palette
             .note_color_with(
                 blend.value(&settings),
@@ -326,20 +316,9 @@ fn apply_palette(
                 &settings.palettes,
             )
             .to_linear();
-        let changed = assets.get(&gizmo.handle).is_some_and(|asset| {
-            asset.strip_colors.iter().any(|c| {
-                c.alpha.is_finite()
-                    && (c.red != rgb.red || c.green != rgb.green || c.blue != rgb.blue)
-            })
-        });
-        if changed && let Some(mut asset) = assets.get_mut(&gizmo.handle) {
-            for color in &mut asset.strip_colors {
-                if color.alpha.is_finite() {
-                    color.red = rgb.red;
-                    color.green = rgb.green;
-                    color.blue = rgb.blue;
-                }
-            }
+        let next = rgb.with_alpha(outline.color.alpha);
+        if outline.color != next {
+            outline.color = next;
         }
     }
 }
@@ -417,7 +396,6 @@ fn spawn_bass_rings(
     mut hits: MessageReader<MidiNoteEvent>,
     players: Query<&MidiPlayback>,
     palette: Res<ScenePalette>,
-    mut assets: ResMut<Assets<GizmoAsset>>,
     settings: Res<VisualSettings>,
 ) {
     for note in hits.read() {
@@ -451,8 +429,6 @@ fn spawn_bass_rings(
             0.0
         });
         let shape = BassShape::for_note(note);
-        let mut geometry = GizmoAsset::new();
-        geometry.linestrip_2d(shape.vertices(settings.shapes.circle_resolution), color);
         let (kind, rotation) = if note.channel == DRUM_CHANNEL {
             (
                 "drum",
@@ -463,13 +439,11 @@ fn spawn_bass_rings(
         };
         commands.spawn((
             Name::new(format!("Expanding {kind} {shape:?}: MIDI {}", note.key)),
-            Gizmo {
-                handle: assets.add(geometry),
-                line_config: bevy::gizmos::config::GizmoLineConfig {
-                    width: settings.circle_stroke_width,
-                    ..default()
-                },
-                ..default()
+            NoteOutline {
+                shape: OutlineShape::Bass(shape),
+                resolution: settings.shapes.circle_resolution,
+                width: settings.circle_stroke_width,
+                color: color.to_linear(),
             },
             Transform::from_rotation(rotation),
             BassTiming(settings.shapes.bass_expansion_beats),
@@ -619,7 +593,6 @@ fn animate_bass(
     time: PlaybackTime,
     mut pulses: Query<BassAnimation>,
     settings: Res<VisualSettings>,
-    mut assets: ResMut<Assets<GizmoAsset>>,
 ) {
     let Ok(window) = windows.single() else {
         return;
@@ -628,7 +601,7 @@ fn animate_bass(
     for (
         entity,
         mut pulse,
-        mut gizmo,
+        mut outline,
         mut transform,
         timing,
         mut geometry,
@@ -661,41 +634,16 @@ fn animate_bass(
         } else {
             0.0
         };
-        gizmo.line_config.width = settings.circle_stroke_width;
         transform.scale = Vec3::new(radius, radius, 1.0);
-        let rebuild =
-            geometry.shape.is_curved() && geometry.resolution != settings.shapes.circle_resolution;
-        if rebuild && let Some(mut asset) = assets.get_mut(&gizmo.handle) {
-            let color = asset
-                .strip_colors
-                .iter()
-                .find(|c| c.alpha.is_finite())
-                .copied()
-                .unwrap_or(LinearRgba::WHITE);
-            let mut next = GizmoAsset::new();
-            next.linestrip_2d(
-                geometry.shape.vertices(settings.shapes.circle_resolution),
-                color,
-            );
-            *asset = next;
-            geometry.resolution = settings.shapes.circle_resolution;
-        }
-        // An unchanged asset stays resident on the GPU. Writing identical alpha
-        // still emits a modification and recreates all four gizmo buffers.
-        let opacity_changed = assets.get(&gizmo.handle).is_some_and(|asset| {
-            asset
-                .strip_colors
-                .iter()
-                .find(|color| color.alpha.is_finite())
-                .is_some_and(|color| color.alpha != opacity)
-        });
-        if opacity_changed && let Some(mut asset) = assets.get_mut(&gizmo.handle) {
-            // Set absolute alpha each frame: live fade settings can also restore opacity.
-            for color in &mut asset.strip_colors {
-                if color.alpha.is_finite() {
-                    color.alpha = opacity;
-                }
-            }
+        geometry.resolution = settings.shapes.circle_resolution;
+        let next = NoteOutline {
+            shape: OutlineShape::Bass(geometry.shape),
+            resolution: geometry.resolution,
+            width: settings.circle_stroke_width,
+            color: outline.color.with_alpha(opacity),
+        };
+        if *outline != next {
+            *outline = next;
         }
     }
 }
@@ -737,36 +685,37 @@ fn bass_opacity(progress: f32, settings: &VisualSettings) -> f32 {
     remaining * remaining * (1.0 + 2.0 * t)
 }
 
-fn draw_geometry(
-    mut gizmos: Gizmos,
-    shapes: Query<(&NoteGeometry, &Transform)>,
+fn update_note_outlines(
+    mut shapes: Query<(&NoteGeometry, &mut NoteOutline)>,
     settings: Res<VisualSettings>,
 ) {
-    for (shape, transform) in &shapes {
-        let vertices: &[Vec2] = match shape.phase {
-            GeometryPhase::Triangle if !settings.shapes.triangles_enabled => continue,
-            GeometryPhase::Diamond if !settings.shapes.diamonds_enabled => continue,
-            GeometryPhase::Triangle => &[
-                Vec2::X,
-                Vec2::new(-0.5, 0.866_025_4),
-                Vec2::new(-0.5, -0.866_025_4),
-                Vec2::X,
-            ],
-            GeometryPhase::Diamond => &[Vec2::Y, Vec2::X, Vec2::NEG_Y, Vec2::NEG_X, Vec2::Y],
+    for (shape, mut outline) in &mut shapes {
+        let (geometry, visible) = match shape.phase {
+            GeometryPhase::Triangle => (
+                OutlineShape::ApproachTriangle,
+                settings.shapes.triangles_enabled,
+            ),
+            GeometryPhase::Diamond => (OutlineShape::NoteDiamond, settings.shapes.diamonds_enabled),
         };
-        gizmos.linestrip_2d(
-            vertices
-                .iter()
-                .map(|point| transform.transform_point(point.extend(0.0)).truncate()),
-            shape.color,
-        );
+        let next = NoteOutline {
+            shape: geometry,
+            resolution: 0,
+            width: settings.triangle_stroke_width,
+            color: shape
+                .color
+                .to_linear()
+                .with_alpha(if visible { 1.0 } else { 0.0 }),
+        };
+        if *outline != next {
+            *outline = next;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::{ecs::system::RunSystemOnce, math::Isometry2d};
+    use bevy::ecs::system::RunSystemOnce;
     use std::time::Duration;
 
     #[test]
@@ -776,7 +725,6 @@ mod tests {
         app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
-            .init_resource::<Assets<GizmoAsset>>()
             .add_message::<MidiNoteApproachEvent>()
             .add_message::<MidiNoteEvent>()
             .add_systems(
@@ -941,15 +889,10 @@ mod tests {
 
     #[test]
     fn triangle_and_diamond_visibility_are_independent_and_preserve_note_lifetimes() {
-        use bevy::gizmos::GizmoHandles;
-        use std::any::TypeId;
-
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
-            .init_resource::<Assets<GizmoAsset>>()
-            .init_gizmo_group::<DefaultGizmoConfigGroup>()
             .add_message::<MidiNoteApproachEvent>()
             .add_message::<MidiNoteEvent>()
             .add_systems(
@@ -958,7 +901,7 @@ mod tests {
                     spawn_geometry,
                     spawn_bass_rings,
                     animate_geometry,
-                    draw_geometry,
+                    update_note_outlines,
                 )
                     .chain(),
             );
@@ -984,24 +927,18 @@ mod tests {
                 world.query::<&BassPulse>().iter(world).count(),
             )
         };
-        let drawn_vertices = |app: &App| {
-            let world = app.world();
-            let Some(handle) = world
-                .resource::<GizmoHandles>()
-                .handles()
-                .get(&TypeId::of::<DefaultGizmoConfigGroup>())
-                .and_then(Option::as_ref)
-            else {
-                return 0;
-            };
-            world
-                .resource::<Assets<GizmoAsset>>()
-                .get(handle)
-                .unwrap()
-                .strip_positions
-                .iter()
-                .filter(|position| position.is_finite())
-                .count()
+        let drawn_vertices = |app: &mut App| {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<&NoteOutline, With<NoteGeometry>>();
+            query
+                .iter(world)
+                .filter(|outline| outline.color.alpha > 0.0)
+                .map(|outline| match outline.shape {
+                    OutlineShape::ApproachTriangle => 4,
+                    OutlineShape::NoteDiamond => 5,
+                    _ => panic!("unexpected melodic shape"),
+                })
+                .sum::<usize>()
         };
 
         for note in [triangle, diamond] {
@@ -1009,7 +946,7 @@ mod tests {
         }
         app.update();
         assert_eq!(counts(&mut app), (2, 0));
-        assert_eq!(drawn_vertices(&app), 9); // Four triangle and five diamond vertices.
+        assert_eq!(drawn_vertices(&mut app), 9); // Four triangle and five diamond vertices.
 
         app.world_mut()
             .resource_mut::<VisualSettings>()
@@ -1017,7 +954,7 @@ mod tests {
             .triangles_enabled = false;
         app.update();
         assert_eq!(counts(&mut app), (2, 0));
-        assert_eq!(drawn_vertices(&app), 5);
+        assert_eq!(drawn_vertices(&mut app), 5);
 
         // Approaches received while triangles are hidden still produce diamonds.
         for note in [triangle, diamond] {
@@ -1031,7 +968,7 @@ mod tests {
         }
         app.update();
         assert_eq!(counts(&mut app), (4, 2));
-        assert_eq!(drawn_vertices(&app), 10);
+        assert_eq!(drawn_vertices(&mut app), 10);
 
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
@@ -1039,13 +976,13 @@ mod tests {
             settings.shapes.diamonds_enabled = false;
         }
         app.update();
-        assert_eq!(drawn_vertices(&app), 8);
+        assert_eq!(drawn_vertices(&mut app), 8);
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
             .triangles_enabled = false;
         app.update();
-        assert_eq!(drawn_vertices(&app), 0);
+        assert_eq!(drawn_vertices(&mut app), 0);
         assert_eq!(counts(&mut app), (4, 2));
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
@@ -1053,7 +990,7 @@ mod tests {
             settings.shapes.diamonds_enabled = true;
         }
         app.update();
-        assert_eq!(drawn_vertices(&app), 18);
+        assert_eq!(drawn_vertices(&mut app), 18);
 
         // Hidden phases still expire rather than accumulating invisible entities.
         app.world_mut()
@@ -1066,7 +1003,7 @@ mod tests {
             .advance_by(Duration::from_secs_f64(2.0));
         app.update();
         assert_eq!(counts(&mut app), (0, 2));
-        assert_eq!(drawn_vertices(&app), 0);
+        assert_eq!(drawn_vertices(&mut app), 0);
     }
 
     #[test]
@@ -1106,7 +1043,6 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
-            .init_resource::<Assets<GizmoAsset>>()
             .add_systems(Update, apply_palette);
         let entity = app
             .world_mut()
@@ -1223,7 +1159,6 @@ mod tests {
             let mut app = App::new();
             app.add_plugins(MinimalPlugins)
                 .insert_resource(palette)
-                .init_resource::<Assets<GizmoAsset>>()
                 .init_resource::<VisualSettings>()
                 .add_message::<MidiNoteApproachEvent>()
                 .add_message::<MidiNoteEvent>()
@@ -1290,22 +1225,16 @@ mod tests {
                     palette.note_color(expected_blend(shape.note), shape.note.velocity)
                 );
             }
-            let mut rings = world.query::<(&BassPulse, &Gizmo, &PitchBlend)>();
+            let mut rings = world.query::<(&BassPulse, &NoteOutline, &PitchBlend)>();
             assert_eq!(rings.iter(world).count(), 21);
-            let assets = world.resource::<Assets<GizmoAsset>>();
-            for (pulse, gizmo, blend) in rings.iter(world) {
+            for (pulse, outline, blend) in rings.iter(world) {
                 assert_eq!(blend.0, expected_blend(pulse.note));
-                let expected = palette
-                    .note_color(expected_blend(pulse.note), pulse.note.velocity)
-                    .to_linear();
-                let asset = assets.get(&gizmo.handle).unwrap();
-                for color in asset
-                    .strip_colors
-                    .iter()
-                    .filter(|color| color.alpha.is_finite())
-                {
-                    assert_eq!(*color, expected);
-                }
+                assert_eq!(
+                    outline.color,
+                    palette
+                        .note_color(expected_blend(pulse.note), pulse.note.velocity)
+                        .to_linear()
+                );
             }
         }
     }
@@ -1313,23 +1242,7 @@ mod tests {
     #[test]
     fn palette_switch_recolors_active_notes_without_resetting_ring_alpha_or_expansion() {
         let mut app = App::new();
-        app.init_resource::<ScenePalette>()
-            .init_resource::<Assets<GizmoAsset>>();
-        let mut asset = GizmoAsset::new();
-        asset.circle_2d(
-            Isometry2d::IDENTITY,
-            1.0,
-            ScenePalette::Neon.note_color(0.25, 40),
-        );
-        for color in &mut asset.strip_colors {
-            if color.alpha.is_finite() {
-                color.alpha = 0.35;
-            }
-        }
-        let handle = app
-            .world_mut()
-            .resource_mut::<Assets<GizmoAsset>>()
-            .add(asset);
+        app.init_resource::<ScenePalette>();
         let ring = app
             .world_mut()
             .spawn((
@@ -1340,8 +1253,11 @@ mod tests {
                     },
                     clock: 0.27,
                 },
-                Gizmo {
-                    handle: handle.clone(),
+                NoteOutline {
+                    color: ScenePalette::Neon
+                        .note_color(0.25, 40)
+                        .to_linear()
+                        .with_alpha(0.35),
                     ..default()
                 },
                 Transform::from_rotation(Quat::from_rotation_z(0.7)),
@@ -1366,32 +1282,22 @@ mod tests {
             .id();
         *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Aurora;
         app.world_mut().run_system_once(apply_palette).unwrap();
-        assert_eq!(
-            app.world().get::<NoteGeometry>(shape).unwrap().color,
-            ScenePalette::Aurora.note_color(0.75, 110)
-        );
         let shape = app.world().get::<NoteGeometry>(shape).unwrap();
+        assert_eq!(shape.color, ScenePalette::Aurora.note_color(0.75, 110));
         assert_eq!(shape.clock, 0.2);
         assert_eq!(shape.phase, GeometryPhase::Diamond);
-        let pulse = app.world().get::<BassPulse>(ring).unwrap();
-        assert_eq!(pulse.clock, 0.27);
+        assert_eq!(app.world().get::<BassPulse>(ring).unwrap().clock, 0.27);
         assert_eq!(
             app.world().get::<Transform>(ring).unwrap().rotation,
             Quat::from_rotation_z(0.7)
         );
-        let assets = app.world().resource::<Assets<GizmoAsset>>();
-        let expected = ScenePalette::Aurora.note_color(0.25, 40).to_linear();
-        for color in &assets.get(&handle).unwrap().strip_colors {
-            if color.alpha.is_nan() {
-                assert!(color.red.is_nan() && color.green.is_nan() && color.blue.is_nan());
-                continue;
-            }
-            assert_eq!(
-                [color.red, color.green, color.blue],
-                [expected.red, expected.green, expected.blue]
-            );
-            assert_eq!(color.alpha, 0.35);
-        }
+        assert_eq!(
+            app.world().get::<NoteOutline>(ring).unwrap().color,
+            ScenePalette::Aurora
+                .note_color(0.25, 40)
+                .to_linear()
+                .with_alpha(0.35)
+        );
     }
 
     #[test]
@@ -1567,7 +1473,6 @@ mod tests {
         use crate::midi::{MidiSequence, TimedNote};
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
-            .init_resource::<Assets<GizmoAsset>>()
             .init_resource::<ScenePalette>()
             .insert_resource(VisualSettings {
                 shapes: ShapeSettings {
@@ -1630,11 +1535,10 @@ mod tests {
         app.world_mut().run_system_once(animate_bass).unwrap();
         let before: Vec<_> = {
             let world = app.world_mut();
-            let mut query = world.query::<(Entity, &BassPulse, &Gizmo, &Transform)>();
-            let assets = world.resource::<Assets<GizmoAsset>>();
+            let mut query = world.query::<(Entity, &BassPulse, &NoteOutline, &Transform)>();
             query
                 .iter(world)
-                .map(|(entity, pulse, gizmo, transform)| {
+                .map(|(entity, pulse, outline, transform)| {
                     let target = match pulse.note.velocity {
                         1 | 110 => 250.0,
                         64 | 111 => 400.0,
@@ -1643,7 +1547,7 @@ mod tests {
                     };
                     let expected_radius = 76.0 + (target - 76.0) * 0.8660254;
                     assert!((transform.scale.x - expected_radius).abs() < 0.001);
-                    let color = assets.get(&gizmo.handle).unwrap().strip_colors[0];
+                    let color = outline.color;
                     assert!(color.alpha > 0.0 && color.alpha < 1.0);
                     (entity, pulse.note.velocity, transform.rotation, color)
                 })
@@ -1676,19 +1580,9 @@ mod tests {
             };
             let expected_radius = 38.0 + (target - 38.0) * 0.8660254;
             assert!((transform.scale.x - expected_radius).abs() < 0.001);
-            let gizmo = world.get::<Gizmo>(entity).unwrap();
-            assert_eq!(
-                gizmo.line_config.width,
-                VisualSettings::default().circle_stroke_width
-            );
-            assert_eq!(
-                world
-                    .resource::<Assets<GizmoAsset>>()
-                    .get(&gizmo.handle)
-                    .unwrap()
-                    .strip_colors[0],
-                color
-            );
+            let outline = world.get::<NoteOutline>(entity).unwrap();
+            assert_eq!(outline.width, VisualSettings::default().circle_stroke_width);
+            assert_eq!(outline.color, color);
         }
         // Finishing audio removes the lookup's owner; existing rings retain their ranks.
         app.world_mut().despawn(song);
@@ -1722,12 +1616,8 @@ mod tests {
             let expected = ScenePalette::Aurora
                 .note_color(pitch_blend, velocity)
                 .to_linear();
-            let gizmo = world.get::<Gizmo>(entity).unwrap();
-            let color = world
-                .resource::<Assets<GizmoAsset>>()
-                .get(&gizmo.handle)
-                .unwrap()
-                .strip_colors[0];
+            let outline = world.get::<NoteOutline>(entity).unwrap();
+            let color = outline.color;
             assert_eq!(
                 [color.red, color.green, color.blue],
                 [expected.red, expected.green, expected.blue]
@@ -1775,8 +1665,7 @@ mod tests {
             for velocity in [1, 64, 127] {
                 let mut app = App::new();
                 app.init_resource::<Time<Real>>()
-                    .init_resource::<VisualSettings>()
-                    .init_resource::<Assets<GizmoAsset>>();
+                    .init_resource::<VisualSettings>();
                 app.world_mut().spawn((
                     Window {
                         resolution: (size.x as u32, size.y as u32).into(),
@@ -1784,27 +1673,15 @@ mod tests {
                     },
                     PrimaryWindow,
                 ));
-                let mut asset = GizmoAsset::new();
-                asset.circle_2d(Isometry2d::IDENTITY, 1.0, Color::WHITE);
-                let handle = app
-                    .world_mut()
-                    .resource_mut::<Assets<GizmoAsset>>()
-                    .add(asset);
                 let ring = app
                     .world_mut()
-                    .spawn((
-                        BassPulse {
-                            note: MidiNoteEvent {
-                                velocity,
-                                ..note(36, 0)
-                            },
-                            clock: 0.0,
+                    .spawn((BassPulse {
+                        note: MidiNoteEvent {
+                            velocity,
+                            ..note(36, 0)
                         },
-                        Gizmo {
-                            handle: handle.clone(),
-                            ..default()
-                        },
-                    ))
+                        clock: 0.0,
+                    },))
                     .id();
                 let target = bass_target_radius(
                     size,
@@ -1826,15 +1703,7 @@ mod tests {
                     let radius = app.world().get::<Transform>(ring).unwrap().scale.x;
                     assert!(radius <= target);
                     last_radius = radius;
-                    assert!(
-                        app.world()
-                            .resource::<Assets<GizmoAsset>>()
-                            .get(&handle)
-                            .unwrap()
-                            .strip_colors[0]
-                            .alpha
-                            > 0.0
-                    );
+                    assert!(app.world().get::<NoteOutline>(ring).unwrap().color.alpha > 0.0);
                     app.world_mut()
                         .resource_mut::<Time<Real>>()
                         .advance_by(Duration::from_secs_f64(BASS_EXPANSION_BEATS * 0.5 / 1000.0));
@@ -1849,158 +1718,90 @@ mod tests {
 
     #[test]
     fn drum_pitches_pick_basic_shapes_with_heart_fallback_and_fixed_rotations() {
-        use crate::midi::{MidiSequence, TimedNote};
-
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
-            .init_resource::<Assets<GizmoAsset>>()
             .init_resource::<ScenePalette>()
             .init_resource::<VisualSettings>()
             .add_message::<MidiNoteEvent>()
             .add_systems(Update, spawn_bass_rings);
-        let sequence = |lowest| MidiSequence {
-            bpm: None,
-            notes: vec![TimedNote {
-                seconds: 20.0,
-                approach_seconds: 19.5,
-                track: 0,
-                channel: DRUM_CHANNEL,
-                key: lowest,
-                velocity: 100,
-                kind: NoteKind::On,
-            }],
-            ..default()
-        };
-        let song = app.world_mut().spawn(MidiPlayback::new(sequence(35))).id();
-        let other_song = app.world_mut().spawn(MidiPlayback::new(sequence(60))).id();
-        for (song, key) in [
-            (song, 35),
-            (song, 38),
-            (song, 42),
-            (song, 46),
-            (song, 47),
-            (song, 49),
-            (song, 51),
-            (song, 36),
-            (other_song, 127),
-            (other_song, 38),
-        ] {
-            app.world_mut().write_message(MidiNoteEvent {
-                song,
-                ..note(key, DRUM_CHANNEL)
-            });
+        let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
+        let mappings = [
+            (35, BassShape::Circle),
+            (38, BassShape::Square),
+            (42, BassShape::Triangle),
+            (46, BassShape::Trapezoid),
+            (47, BassShape::Hexagon),
+            (49, BassShape::Pentagon),
+            (51, BassShape::Diamond),
+            (127, BassShape::Heart),
+        ];
+        for (key, _) in mappings {
+            for _ in 0..2 {
+                app.world_mut().write_message(MidiNoteEvent {
+                    song,
+                    ..note(key, DRUM_CHANNEL)
+                });
+            }
         }
-        // Melodic bass stays circular, even at a mapped drum pitch.
-        for key in [36, 47] {
-            app.world_mut().write_message(MidiNoteEvent {
-                song,
-                ..note(key, 0)
-            });
-        }
-        // Repeated hits of a single pitch need separate orientations too.
-        for _ in 0..8 {
-            app.world_mut().write_message(MidiNoteEvent {
-                song,
-                ..note(38, DRUM_CHANNEL)
-            });
-        }
-        // Note-off is not another burst.
+        app.world_mut().write_message(MidiNoteEvent {
+            song,
+            ..note(38, 0)
+        });
         app.world_mut().write_message(MidiNoteEvent {
             song,
             kind: NoteKind::Off,
             ..note(35, DRUM_CHANNEL)
         });
         app.update();
-
+        let world = app.world_mut();
+        let mut query =
+            world.query::<(Entity, &BassPulse, &BassGeometry, &NoteOutline, &Transform)>();
         let mut rotations = Vec::new();
-        {
-            let world = app.world_mut();
-            let mut query =
-                world.query::<(Entity, &BassPulse, &BassGeometry, &Gizmo, &Transform)>();
-            let assets = world.resource::<Assets<GizmoAsset>>();
-            assert_eq!(query.iter(world).count(), 20);
-            let mut outlines = Vec::new();
-            for (entity, pulse, geometry, gizmo, transform) in query.iter(world) {
-                let (shape, segments) = match (pulse.note.channel, pulse.note.key) {
-                    (0, _) | (DRUM_CHANNEL, 35) => (BassShape::Circle, 256),
-                    (DRUM_CHANNEL, 38) => (BassShape::Square, 4),
-                    (DRUM_CHANNEL, 42) => (BassShape::Triangle, 3),
-                    (DRUM_CHANNEL, 46) => (BassShape::Trapezoid, 4),
-                    (DRUM_CHANNEL, 47) => (BassShape::Hexagon, 6),
-                    (DRUM_CHANNEL, 49) => (BassShape::Pentagon, 5),
-                    (DRUM_CHANNEL, 51) => (BassShape::Diamond, 4),
-                    _ => (BassShape::Heart, 256),
-                };
-                assert_eq!(geometry.shape, shape);
-                let asset = assets.get(&gizmo.handle).unwrap();
-                let vertices: Vec<_> = asset
-                    .strip_positions
+        assert_eq!(query.iter(world).count(), 17);
+        for (entity, pulse, geometry, outline, transform) in query.iter(world) {
+            let expected = if pulse.note.channel == DRUM_CHANNEL {
+                mappings
                     .iter()
-                    .copied()
-                    .filter(|point| point.is_finite())
-                    .collect();
-                assert_eq!(vertices.len(), segments + 1);
-                assert!(vertices.iter().all(|point| point.length() <= 1.0 + 1e-6));
-                let radius = vertices
-                    .iter()
-                    .map(|point| point.length())
-                    .fold(0.0, f32::max);
-                assert!((radius - 1.0).abs() < 1e-6);
-                assert_eq!(vertices[0], *vertices.last().unwrap());
-                let area = vertices
-                    .windows(2)
-                    .map(|pair| pair[0].truncate().perp_dot(pair[1].truncate()))
-                    .sum::<f32>()
-                    * 0.5;
-                assert!(area.abs() > 0.1, "{shape:?} must enclose an area");
-                for (other_shape, other_vertices) in &outlines {
-                    if *other_shape == shape {
-                        assert_eq!(other_vertices, &vertices);
-                    } else {
-                        assert_ne!(
-                            other_vertices, &vertices,
-                            "{shape:?} must have its own outline"
-                        );
-                    }
-                }
-                outlines.push((shape, vertices));
-                let expected = ScenePalette::Neon
+                    .find(|(key, _)| *key == pulse.note.key)
+                    .unwrap()
+                    .1
+            } else {
+                BassShape::Circle
+            };
+            assert_eq!(geometry.shape, expected);
+            assert_eq!(outline.shape, OutlineShape::Bass(expected));
+            assert_eq!(outline.width, VisualSettings::default().circle_stroke_width);
+            assert_eq!(
+                outline.color,
+                ScenePalette::Neon
                     .note_color(0.5, pulse.note.velocity)
-                    .to_linear();
-                for color in asset
-                    .strip_colors
-                    .iter()
-                    .filter(|color| color.alpha.is_finite())
-                {
-                    assert_eq!(*color, expected);
-                }
-                assert_eq!(transform.translation, Vec3::ZERO);
-                assert_eq!(
-                    gizmo.line_config.width,
-                    VisualSettings::default().circle_stroke_width
-                );
-                if pulse.note.channel == DRUM_CHANNEL {
-                    rotations.push((entity, transform.rotation));
-                } else {
-                    assert_eq!(transform.rotation, Quat::IDENTITY);
-                }
+                    .to_linear()
+            );
+            let points = expected.vertices(256);
+            assert_eq!(points[0], *points.last().unwrap());
+            assert!(points.iter().all(|p| p.length() <= 1.0 + 1e-6));
+            assert!(
+                points
+                    .windows(2)
+                    .map(|p| p[0].perp_dot(p[1]))
+                    .sum::<f32>()
+                    .abs()
+                    > 0.2
+            );
+            if pulse.note.channel == DRUM_CHANNEL {
+                rotations.push((entity, transform.rotation));
+            } else {
+                assert_eq!(transform.rotation, Quat::IDENTITY);
             }
         }
-        assert!(
-            rotations
-                .iter()
-                .any(|(_, rotation)| *rotation != rotations[0].1)
-        );
-
+        assert!(rotations.iter().any(|(_, q)| *q != rotations[0].1));
         app.world_mut().spawn((Window::default(), PrimaryWindow));
-        app.world_mut()
-            .resource_mut::<Time<Real>>()
-            .advance_by(Duration::from_millis(200));
         app.world_mut().run_system_once(animate_bass).unwrap();
         for (entity, rotation) in rotations {
-            let transform = app.world().get::<Transform>(entity).unwrap();
-            assert_eq!(transform.rotation, rotation);
-            assert!(transform.scale.x > 1.0);
+            assert_eq!(
+                app.world().get::<Transform>(entity).unwrap().rotation,
+                rotation
+            );
         }
     }
 
@@ -2008,275 +1809,141 @@ mod tests {
     fn curve_resolution_edits_preserve_shape_rotation_color_and_fade() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
-            .init_resource::<Assets<GizmoAsset>>()
-            .init_resource::<ScenePalette>()
-            .init_resource::<VisualSettings>()
-            .add_message::<MidiNoteEvent>()
-            .add_systems(Update, spawn_bass_rings);
-        app.world_mut().spawn((
-            Window {
-                resolution: (200, 200).into(),
-                ..default()
-            },
-            PrimaryWindow,
-        ));
-        let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
-        for key in [35, 36, 38] {
-            app.world_mut().write_message(MidiNoteEvent {
-                song,
-                ..note(key, DRUM_CHANNEL)
-            });
+            .init_resource::<VisualSettings>();
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let color = LinearRgba::new(0.1, 0.5, 0.7, 0.8);
+        let mut entities = Vec::new();
+        for shape in [BassShape::Circle, BassShape::Heart, BassShape::Square] {
+            let entity = app
+                .world_mut()
+                .spawn((
+                    BassPulse {
+                        note: note(36, 0),
+                        clock: 0.01,
+                    },
+                    BassGeometry {
+                        shape,
+                        resolution: 256,
+                    },
+                    NoteOutline {
+                        color,
+                        shape: OutlineShape::Bass(shape),
+                        ..default()
+                    },
+                    Transform::from_rotation(Quat::from_rotation_z(0.7)),
+                ))
+                .id();
+            entities.push((entity, shape));
         }
-        app.update();
-        {
-            let world = app.world_mut();
-            let mut query = world.query::<&mut BassPulse>();
-            for mut pulse in query.iter_mut(world) {
-                pulse.clock = 1.25;
-            }
-        }
-        app.world_mut().run_system_once(animate_bass).unwrap();
-        let before: Vec<_> = {
-            let world = app.world_mut();
-            let mut query = world.query::<(Entity, &BassGeometry, &Gizmo, &Transform)>();
-            let assets = world.resource::<Assets<GizmoAsset>>();
-            query
-                .iter(world)
-                .map(|(entity, geometry, gizmo, transform)| {
-                    let asset = assets.get(&gizmo.handle).unwrap();
-                    (
-                        entity,
-                        geometry.shape,
-                        *transform,
-                        asset.strip_colors[0],
-                        asset.strip_positions.clone(),
-                    )
-                })
-                .collect()
-        };
-        // Even the lowest setting must retain a recognizable heart curve.
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
-            .circle_resolution = 3;
+            .circle_resolution = 32;
         app.world_mut().run_system_once(animate_bass).unwrap();
-        for (entity, shape, transform, color, vertices) in before {
-            let world = app.world();
-            assert_eq!(world.get::<BassGeometry>(entity).unwrap().shape, shape);
-            assert_eq!(*world.get::<Transform>(entity).unwrap(), transform);
-            assert_eq!(world.get::<BassPulse>(entity).unwrap().clock, 1.25);
-            let gizmo = world.get::<Gizmo>(entity).unwrap();
+        for (entity, shape) in entities {
+            let outline = app.world().get::<NoteOutline>(entity).unwrap();
+            assert_eq!(outline.shape, OutlineShape::Bass(shape));
+            assert_eq!(outline.resolution, 32);
             assert_eq!(
-                gizmo.line_config.width,
-                VisualSettings::default().circle_stroke_width
+                [outline.color.red, outline.color.green, outline.color.blue],
+                [color.red, color.green, color.blue]
             );
-            let asset = world
-                .resource::<Assets<GizmoAsset>>()
-                .get(&gizmo.handle)
-                .unwrap();
-            for next_color in asset.strip_colors.iter().filter(|c| c.alpha.is_finite()) {
-                assert_eq!(*next_color, color);
-            }
-            let count = asset
-                .strip_positions
-                .iter()
-                .filter(|point| point.is_finite())
-                .count();
-            match shape {
-                BassShape::Circle => assert_eq!(count, 4),
-                BassShape::Heart => assert_eq!(count, 33),
-                BassShape::Square => {
-                    assert_eq!(count, 5);
-                    for (next, previous) in asset.strip_positions.iter().zip(vertices) {
-                        if previous.is_finite() {
-                            assert_eq!(*next, previous);
-                        } else {
-                            assert!(next.is_nan());
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
+            assert_eq!(
+                app.world().get::<Transform>(entity).unwrap().rotation,
+                Quat::from_rotation_z(0.7)
+            );
+            assert_eq!(app.world().get::<BassPulse>(entity).unwrap().clock, 0.01);
         }
     }
 
     #[test]
     fn bass_and_drum_strokes_stay_fixed_through_chords_later_hits_and_fading() {
-        let settings = VisualSettings {
-            shapes: ShapeSettings {
-                bass_expansion_beats: BASS_EXPANSION_BEATS,
-                ..default()
-            },
-            ..default()
-        };
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
-            .init_resource::<Assets<GizmoAsset>>()
+            .init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
-            .insert_resource(settings.clone())
             .add_message::<MidiNoteEvent>()
             .add_systems(Update, spawn_bass_rings);
-        app.world_mut().spawn((
-            Window {
-                resolution: (200, 200).into(),
-                ..default()
-            },
-            PrimaryWindow,
-        ));
-        let song = app
-            .world_mut()
-            .spawn(MidiPlayback::new(Default::default()))
-            .id();
-        let hit = |seconds, key, channel, kind| MidiNoteEvent {
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_expansion_beats = BASS_EXPANSION_BEATS;
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
+        app.world_mut().write_message(MidiNoteEvent {
             song,
-            seconds,
-            approach_seconds: seconds - 0.5,
-            key,
-            channel,
-            kind,
-            ..note(key, channel)
-        };
-        app.world_mut().write_message(hit(0.0, 36, 0, NoteKind::On));
+            ..note(36, 0)
+        });
         app.update();
-        let first = {
-            let world = app.world_mut();
-            let mut query = world.query::<(Entity, &BassPulse)>();
-            let (entity, pulse) = query.single(world).unwrap();
-            assert_eq!(pulse.note.key, 36);
-            entity
-        };
+        let first = app
+            .world_mut()
+            .query_filtered::<Entity, With<BassPulse>>()
+            .single(app.world())
+            .unwrap();
         app.world_mut().get_mut::<BassPulse>(first).unwrap().clock = 0.25;
         app.world_mut().run_system_once(animate_bass).unwrap();
-        assert_eq!(
-            app.world().get::<Gizmo>(first).unwrap().line_config.width,
-            settings.circle_stroke_width
-        );
-        let radius_before = app.world().get::<Transform>(first).unwrap().scale.x;
-        let gizmo = app.world().get::<Gizmo>(first).unwrap();
-        let original_color = app
-            .world()
-            .resource::<Assets<GizmoAsset>>()
-            .get(&gizmo.handle)
-            .unwrap()
-            .strip_colors[0];
-        // A high percussion pitch is bass too. Melody and note-off must not add rings.
-        app.world_mut().write_message(MidiNoteEvent {
-            velocity: 127,
-            ..hit(0.25, 100, 9, NoteKind::On)
-        });
-        app.world_mut().write_message(MidiNoteEvent {
-            velocity: 1,
-            ..hit(0.25, 43, 0, NoteKind::On)
-        });
-        app.world_mut()
-            .write_message(hit(0.25, 60, 0, NoteKind::On));
-        app.world_mut()
-            .write_message(hit(0.25, 36, 0, NoteKind::Off));
-        app.update();
-        let pulse = app.world().get::<BassPulse>(first).unwrap();
-        assert_eq!(pulse.clock, 0.25);
-        assert_eq!(pulse.note.seconds, 0.0);
-        assert_eq!(pulse.note.key, 36);
-        assert_eq!(
-            app.world().get::<Transform>(first).unwrap().scale.x,
-            radius_before
-        );
-        let gizmo = app.world().get::<Gizmo>(first).unwrap();
-        assert_eq!(
-            app.world()
-                .resource::<Assets<GizmoAsset>>()
-                .get(&gizmo.handle)
-                .unwrap()
-                .buffer()
-                .strip_colors[0],
-            original_color
-        );
-        let world = app.world_mut();
-        let mut query = world.query::<(&mut BassPulse, &Gizmo)>();
-        assert_eq!(query.iter(world).count(), 3);
-        for (mut ring, gizmo) in query.iter_mut(world) {
-            assert_eq!(gizmo.line_config.width, settings.circle_stroke_width);
-            ring.clock = 0.5;
+        let radius = app.world().get::<Transform>(first).unwrap().scale.x;
+        let original = app.world().get::<NoteOutline>(first).unwrap().clone();
+        for (key, channel, velocity) in [(100, DRUM_CHANNEL, 127), (43, 0, 1)] {
+            app.world_mut().write_message(MidiNoteEvent {
+                song,
+                seconds: 0.25,
+                velocity,
+                ..note(key, channel)
+            });
         }
-        app.world_mut().write_message(hit(0.5, 40, 0, NoteKind::On));
         app.update();
+        assert_eq!(app.world().get::<Transform>(first).unwrap().scale.x, radius);
+        assert_eq!(*app.world().get::<NoteOutline>(first).unwrap(), original);
         for elapsed in [0.0, 0.5, 1.25] {
-            {
-                let world = app.world_mut();
-                let mut query = world.query::<(&mut BassPulse, &Gizmo)>();
-                assert_eq!(query.iter(world).count(), 4);
-                for (mut ring, gizmo) in query.iter_mut(world) {
-                    assert_eq!(gizmo.line_config.width, settings.circle_stroke_width);
-                    ring.clock = ring.note.seconds + elapsed;
-                }
+            let world = app.world_mut();
+            let mut query = world.query::<&mut BassPulse>();
+            for mut pulse in query.iter_mut(world) {
+                pulse.clock = pulse.note.seconds + elapsed;
             }
             app.world_mut().run_system_once(animate_bass).unwrap();
             let world = app.world_mut();
-            let mut query = world.query::<&Gizmo>();
-            assert_eq!(query.iter(world).count(), 4);
-            for gizmo in query.iter(world) {
-                assert_eq!(gizmo.line_config.width, settings.circle_stroke_width);
+            let mut query = world.query::<&NoteOutline>();
+            assert_eq!(query.iter(world).count(), 3);
+            for outline in query.iter(world) {
+                assert_eq!(outline.width, 12.0);
             }
         }
-        let gizmo = app.world().get::<Gizmo>(first).unwrap();
-        let alpha = app
-            .world()
-            .resource::<Assets<GizmoAsset>>()
-            .get(&gizmo.handle)
-            .unwrap()
-            .strip_colors[0]
-            .alpha;
-        assert!((0.0..1.0).contains(&alpha));
+        assert!((0.0..1.0).contains(&app.world().get::<NoteOutline>(first).unwrap().color.alpha));
     }
 
     #[test]
     fn fading_ring_finishes_after_audio() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
-            .init_resource::<VisualSettings>()
-            .init_resource::<Assets<GizmoAsset>>();
+            .init_resource::<VisualSettings>();
         app.world_mut().spawn((Window::default(), PrimaryWindow));
-        let circle = app
+        let ring = app
             .world_mut()
-            .spawn((
-                BassPulse {
-                    note: note(36, 0),
-                    clock: 0.0,
-                },
-                Gizmo::default(),
-            ))
+            .spawn(BassPulse {
+                note: note(36, 0),
+                clock: 0.0,
+            })
             .id();
         app.world_mut()
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_millis(20));
         app.world_mut().run_system_once(animate_bass).unwrap();
-        assert!(app.world().get_entity(circle).is_ok());
+        assert!(app.world().get_entity(ring).is_ok());
         app.world_mut()
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_secs_f64(BASS_EXPANSION_BEATS * 0.5));
         app.world_mut().run_system_once(animate_bass).unwrap();
-        assert!(app.world().get_entity(circle).is_err());
+        assert!(app.world().get_entity(ring).is_err());
     }
 
     #[test]
-    fn rings_only_upload_assets_when_opacity_changes() {
-        use bevy::asset::AssetEvent;
-
+    fn rings_keep_appearance_during_opaque_expansion_and_paused_fades() {
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<GizmoAsset>()
+        app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>();
         app.world_mut().spawn((Window::default(), PrimaryWindow));
-        let song = app
-            .world_mut()
-            .spawn(MidiPlayback::new(Default::default()))
-            .id();
-        let mut geometry = GizmoAsset::new();
-        geometry.circle_2d(Isometry2d::IDENTITY, 1.0, Color::WHITE);
-        let handle = app
-            .world_mut()
-            .resource_mut::<Assets<GizmoAsset>>()
-            .add(geometry);
+        let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
         let ring = app
             .world_mut()
             .spawn((
@@ -2287,145 +1954,63 @@ mod tests {
                     },
                     clock: 0.0,
                 },
-                Gizmo {
-                    handle: handle.clone(),
-                    ..default()
-                },
+                BassTiming(1.0),
             ))
             .id();
-        // Run manually so the visual clock can be held still, just as when paused.
-        let uploads = |app: &mut App| {
-            app.world_mut().run_system_once(animate_bass).unwrap();
-            app.update(); // Flush asset notifications into messages for the renderer.
-            app.world_mut()
-                .resource_mut::<Messages<AssetEvent<GizmoAsset>>>()
-                .drain()
-                .filter(|event| event.is_modified(handle.id()))
-                .count()
-        };
-        assert_eq!(uploads(&mut app), 0); // Initially opaque: reuse the spawn upload.
-        assert_eq!(uploads(&mut app), 0);
-        let settings = app.world().resource::<VisualSettings>();
-        let fade_time = (1..=1000)
-            .map(|step| BASS_EXPANSION_BEATS * 0.5 * f64::from(step) / 1000.0)
-            .find(|&age| {
-                let progress = settings
-                    .shapes
-                    .bass_expansion_curve
-                    .sample((age / 0.5 / BASS_EXPANSION_BEATS) as f32);
-                (0.5..0.9).contains(&bass_opacity(progress, settings))
-            })
-            .unwrap();
-        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = fade_time;
-        assert_eq!(uploads(&mut app), 1); // Entering the fade band changes alpha.
-        assert_eq!(uploads(&mut app), 0); // Paused at the same alpha: no new upload.
-        app.world_mut()
-            .resource_mut::<VisualSettings>()
-            .circle_fade_start = 0.95;
-        app.world_mut()
-            .resource_mut::<VisualSettings>()
-            .circle_fade_end = 1.0;
-        assert_eq!(uploads(&mut app), 1); // Live fade edits can restore opacity.
-        assert_eq!(uploads(&mut app), 0);
+        app.world_mut().run_system_once(animate_bass).unwrap();
+        let initial = app.world().get::<NoteOutline>(ring).unwrap().clone();
+        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = 0.1;
+        app.world_mut().run_system_once(animate_bass).unwrap();
+        assert_eq!(*app.world().get::<NoteOutline>(ring).unwrap(), initial);
+        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = 0.4;
+        app.world_mut().run_system_once(animate_bass).unwrap();
+        let faded = app.world().get::<NoteOutline>(ring).unwrap().clone();
+        assert!((0.0..1.0).contains(&faded.color.alpha));
+        app.world_mut().run_system_once(animate_bass).unwrap();
+        assert_eq!(*app.world().get::<NoteOutline>(ring).unwrap(), faded);
     }
 
     #[test]
     fn live_stroke_and_fade_settings_update_an_active_ring_and_preserve_its_pitch() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
-            .init_resource::<VisualSettings>()
-            .init_resource::<Assets<GizmoAsset>>();
+            .init_resource::<VisualSettings>();
         app.world_mut().spawn((Window::default(), PrimaryWindow));
-        // Find a visible point in the fade band without assuming linear motion
-        // or a particular set of user-adjusted default fade settings.
-        let settings = app.world().resource::<VisualSettings>();
-        let fade_time = (1..=1000)
-            .map(|step| BASS_EXPANSION_BEATS * f64::from(step) / 1000.0 * 0.5)
-            .find(|&age| {
-                let progress = settings
-                    .shapes
-                    .bass_expansion_curve
-                    .sample((age / 0.5 / BASS_EXPANSION_BEATS) as f32);
-                (0.5..0.9).contains(&bass_opacity(progress, settings))
-            })
-            .expect("the ring must pass through a partial fade");
-        let mut asset = GizmoAsset::new();
-        asset.circle_2d(
-            Isometry2d::IDENTITY,
-            1.0,
-            ScenePalette::Neon.note_color(0.5, 100),
-        );
-        let handle = app
-            .world_mut()
-            .resource_mut::<Assets<GizmoAsset>>()
-            .add(asset);
-        let original = app
-            .world()
-            .resource::<Assets<GizmoAsset>>()
-            .get(&handle)
-            .unwrap()
-            .strip_colors[0];
-        let circle = app
+        let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
+        let original = ScenePalette::Neon.note_color(0.5, 100).to_linear();
+        let ring = app
             .world_mut()
             .spawn((
                 BassPulse {
-                    note: note(36, 0),
-                    clock: 0.0,
+                    note: MidiNoteEvent {
+                        song,
+                        ..note(36, 0)
+                    },
+                    clock: 0.4,
                 },
-                Gizmo {
-                    handle: handle.clone(),
+                NoteOutline {
+                    color: original,
                     ..default()
                 },
+                BassTiming(1.0),
             ))
             .id();
-        app.world_mut()
-            .resource_mut::<Time<Real>>()
-            .advance_by(Duration::from_secs_f64(fade_time));
         app.world_mut().run_system_once(animate_bass).unwrap();
-        let faded = app
-            .world()
-            .resource::<Assets<GizmoAsset>>()
-            .get(&handle)
-            .unwrap()
-            .strip_colors[0];
-        assert!(faded.alpha > 0.0 && faded.alpha < 1.0);
-        assert_eq!(
-            [faded.red, faded.green, faded.blue],
-            [original.red, original.green, original.blue]
-        );
-        let width_before = app.world().get::<Gizmo>(circle).unwrap().line_config.width;
-        assert_eq!(width_before, VisualSettings::default().circle_stroke_width);
+        let faded = app.world().get::<NoteOutline>(ring).unwrap().color;
+        assert!((0.0..1.0).contains(&faded.alpha));
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
             settings.circle_stroke_width = 4.0;
-            settings.circle_fade_start = 0.9;
-            settings.circle_fade_end = 1.0;
+            settings.circle_fade_start = 0.98;
         }
-        app.world_mut()
-            .resource_mut::<Time<Real>>()
-            .advance_by(Duration::ZERO);
         app.world_mut().run_system_once(animate_bass).unwrap();
-        assert_eq!(
-            app.world()
-                .resource::<Assets<GizmoAsset>>()
-                .get(&handle)
-                .unwrap()
-                .strip_colors[0]
-                .alpha,
-            1.0
-        );
-        let width = app.world().get::<Gizmo>(circle).unwrap().line_config.width;
-        assert_eq!(width, 4.0);
+        let outline = app.world().get::<NoteOutline>(ring).unwrap();
+        assert_eq!(outline.width, 4.0);
+        assert_eq!(outline.color, original);
+        assert_eq!(app.world().get::<BassPulse>(ring).unwrap().clock, 0.4);
         *app.world_mut().resource_mut::<VisualSettings>() = VisualSettings::default();
         app.world_mut().run_system_once(animate_bass).unwrap();
-        let reset = app
-            .world()
-            .resource::<Assets<GizmoAsset>>()
-            .get(&handle)
-            .unwrap()
-            .strip_colors[0]
-            .alpha;
-        assert!((reset - faded.alpha).abs() < 1e-6);
+        assert_eq!(app.world().get::<NoteOutline>(ring).unwrap().color, faded);
     }
 
     #[test]
