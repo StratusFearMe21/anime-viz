@@ -224,7 +224,7 @@ pub struct SongStage {
     pub label: String,
 }
 
-/// Cached note-on bounds for each SongFormer interval on the original audio clock.
+/// Cached note-on bounds and pitch percentiles for each SongFormer interval.
 #[derive(Debug, Default, Clone)]
 pub struct RegionPitchRanges(Vec<PitchRegion>);
 
@@ -232,6 +232,8 @@ pub struct RegionPitchRanges(Vec<PitchRegion>);
 struct PitchRegion {
     seconds: f64,
     bounds: Option<(u8, u8)>,
+    /// Average ranks of tied pitches, normalized between the endpoint ranks.
+    percentiles: [f32; 128],
 }
 
 impl RegionPitchRanges {
@@ -250,8 +252,10 @@ impl RegionPitchRanges {
             .map(|seconds| PitchRegion {
                 seconds,
                 bounds: None,
+                percentiles: [0.5; 128],
             })
             .collect();
+        let mut pitch_counts = vec![[0usize; 128]; regions.len()];
         for note in notes.iter().filter(|note| {
             note.kind == NoteKind::On && note.velocity > 0 && note.seconds.is_finite()
         }) {
@@ -262,8 +266,34 @@ impl RegionPitchRanges {
             let key = note.key.min(127);
             let bounds = &mut regions[index].bounds;
             *bounds = Some(bounds.map_or((key, key), |(low, high)| (low.min(key), high.max(key))));
+            pitch_counts[index][usize::from(key)] += 1;
+        }
+        for (region, counts) in regions.iter_mut().zip(pitch_counts) {
+            let Some((low, high)) = region.bounds.filter(|(low, high)| low < high) else {
+                continue;
+            };
+            let total = counts.iter().sum::<usize>() as f64;
+            let lowest_rank = counts[usize::from(low)] as f64 * 0.5;
+            let highest_rank = total - counts[usize::from(high)] as f64 * 0.5;
+            let mut below = 0;
+            for (key, count) in counts.into_iter().enumerate() {
+                let rank = below as f64 + count as f64 * 0.5;
+                region.percentiles[key] =
+                    ((rank - lowest_rank) / (highest_rank - lowest_rank)).clamp(0.0, 1.0) as f32;
+                below += count;
+            }
         }
         Self(regions)
+    }
+
+    fn percentile_at(&self, seconds: f64, key: u8) -> f32 {
+        let index = self
+            .0
+            .partition_point(|region| region.seconds <= seconds)
+            .saturating_sub(1);
+        self.0
+            .get(index)
+            .map_or(0.5, |region| region.percentiles[usize::from(key.min(127))])
     }
 
     fn blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
@@ -795,6 +825,10 @@ impl MidiSequence {
         self.pitch_ranges.blend_option_at(seconds, key)
     }
 
+    pub fn pitch_percentile_at(&self, seconds: f64, key: u8) -> f32 {
+        self.pitch_ranges.percentile_at(seconds, key)
+    }
+
     /// Adjust visual lead times without changing decoded note timestamps.
     #[cfg(test)]
     pub fn set_visual_bpm(&mut self, bpm: f64) {
@@ -1313,6 +1347,8 @@ mod tests {
         }
         assert_eq!(sequence.pitch_blend_option_at(1.0, 60), None);
         assert_eq!(sequence.pitch_blend_option_at(1.5, 65), None);
+        assert_eq!(sequence.pitch_percentile_at(1.0, 60), 0.5);
+        assert_eq!(sequence.pitch_percentile_at(1.5, 65), 0.5);
         // Manual tempo edits move lead-ins, preserving each note's original region.
         sequence.set_visual_bpm(400.0);
         assert_eq!(sequence.pitch_blend_at(0.5, 60), 0.0);
@@ -1320,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn regional_pitch_colors_scale_linearly_regardless_of_repetition_or_velocity() {
+    fn regional_pitch_colors_stay_linear_while_height_percentiles_follow_note_frequency() {
         let mut first = Vec::new();
         for key in [60, 60, 60, 60, 61, 84, 96, 96, 96, 96] {
             first.push(note(0, key, 100));
@@ -1351,11 +1387,24 @@ mod tests {
         ] {
             assert!((sequence.pitch_blend_at(seconds, key) - expected).abs() < 1e-6);
         }
+        for (seconds, key, expected) in [
+            (0.0, 60, 0.0),
+            (0.0, 61, 5.0 / 12.0),
+            (0.0, 84, 7.0 / 12.0),
+            (0.0, 96, 1.0),
+            (1.0, 61, 0.5),
+        ] {
+            assert!((sequence.pitch_percentile_at(seconds, key) - expected).abs() < 1e-6);
+        }
         let mut previous = 0.0;
+        let mut previous_percentile = 0.0;
         for key in 0..=127 {
             let blend = sequence.pitch_blend_at(0.0, key);
             assert!((0.0..=1.0).contains(&blend) && blend >= previous);
             previous = blend;
+            let percentile = sequence.pitch_percentile_at(0.0, key);
+            assert!((0.0..=1.0).contains(&percentile) && percentile >= previous_percentile);
+            previous_percentile = percentile;
         }
         assert_eq!(sequence.pitch_blend_at(0.0, 0), 0.0);
         assert_eq!(sequence.pitch_blend_at(0.0, 127), 1.0);

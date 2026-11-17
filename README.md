@@ -504,30 +504,43 @@ the rest of expansion and fading. Width controls and resizing apply live.
 Later notes do not retrigger the taper or widen existing rings. Chords launch one
 shape per note, each retaining its own expansion, color and rotation.
 
-All note outlines—approach triangles, expanding diamonds, bass circles and drum
-shapes—use closed Lyon triangle meshes with sharp, joined polygon corners.
-The shader expands each shape's centerline independently of its logical-pixel
-stroke width. Bass/drum outlines share tessellation at their configured maximum
-width, while each ring's taper updates a material uniform. Maximum-width or
-circle/heart resolution edits refresh that shared geometry; minimum-width and
-taper-percentage edits reuse it. Melodic outlines rebuild on stroke-width edits.
-Movement, rotation, palette changes and fading reuse the geometry.
+Incoming triangles, bass circles and drum shapes use cached Lyon outline meshes.
+Outgoing triangles retain a closed outline and render their deforming strokes
+analytically on a shared quad. This keeps logical-pixel stroke widths consistent
+while the base widens and the nose flattens or passes through it. Growth, motion,
+colors and stroke animation reuse the same geometry.
 
-Melodic diamonds and expanding bass/drum shapes use Bevy's built-in easing functions,
-with `CircularOut` as the default: they expand quickly at first, then slow as they
-approach the edge. Settings → Note shapes has separate **Bass / drum expansion easing**
-and **Diamond expansion easing** controls. The first controls expanding bass/drum
-shapes; the second controls the melodic triangle-to-diamond phase. Both update
-live and default to `CircularOut`.
-`shapes.diamond_expansion_beats` and `shapes.bass_expansion_beats`
-default to nominal expansion durations of 3.4 and 6.3 visual beats, respectively.
-Each expansion captures its configured beat count when the phase starts. On every
-frame, progress is the musical beats elapsed since the note onset divided by
-that captured count, followed by the chosen easing curve. For example, a
-3.4-beat diamond speeds up and slows down with MIDI tempo changes while its size
-stays continuous. It reaches the end of expansion after exactly 3.4 musical beats;
-bass/drum fading follows the resulting radius. Duration-setting edits apply
-to new phases. At a steady 120 BPM, 3.4 beats still take 1.7 seconds.
+Settings → Note shapes has independent **Outgoing growth easing** and **Outgoing
+movement easing** controls, both defaulting to Bevy's `CircularOut`. Growth drives
+both changes together: the base corners spread apart, while the nose retracts
+toward their base plane. The base stays perpendicular to the original heading.
+Movement continues along that heading past the center toward the opposite edge.
+
+**Push nose past base** is off by default, so the nose flattens toward the base.
+Enable it to continue through the base into an inward point. **Nose depth past
+base** controls the final depth, from **0–2×** the triangle's initial nose-to-base
+distance; the default is **0.5×**. Both settings apply live, and retraction always
+follows the same growth curve as the widening base.
+
+**Outgoing travel duration** defaults to **3.4 visual beats**, independent of the
+triangle's one-beat approach. The outgoing phase captures that duration, its
+heading and its initial size at the center. Duration edits apply to new phases;
+curve and nose edits apply live. **Outgoing base span / window diagonal** defaults
+to 1; the base never shrinks below its original width. The travel endpoint accounts
+for the retracted nose, stroke joins and **Outgoing exit margin** (24 logical pixels),
+so the entire shape clears the screen before it retires.
+
+Bass/drum outlines retain their own **Bass / drum expansion easing** control,
+defaulting to `CircularOut`, and a 6.3-beat expansion duration. Progress uses the
+musical beats elapsed since the note onset divided by the phase's captured beat
+count, followed by its easing curves. Tempo changes continuously affect deformation
+and movement. At a steady 120 BPM, a 3.4-beat outgoing phase lasts 1.7 seconds.
+
+**Outgoing starting stroke** and **Outgoing ending stroke** independently set the
+width at the center and at the end of travel. Both default to **2 logical pixels**
+and allow **0.5–40 px**. Width follows movement progress, so the triangle can thin
+or thicken as it crosses the screen. Both controls apply live without restarting
+travel. Incoming triangles have their own **Triangle stroke** control.
 Active effects retain a shared copy of the song's tempo map, so final effects
 continue correctly after completion using real-time advancement and the map's
 final tempo. Pausing freezes their sampler position and musical progress.
@@ -538,20 +551,53 @@ half the current stroke width plus **Additional fade stroke margin** (default
 window edge and its minimum retirement radius before disappearing. Fade depends
 on the current radius; fade controls and resizing apply live.
 Rings retire when their radius reaches the faded-out threshold.
-Expansion clamps at its endpoint, and completed diamonds are removed by age.
+Growth and movement clamp at their endpoints; completed outgoing shapes retire at their
+captured duration deadline.
 
-Other note-ons launch outline triangles from random points along the screen
-perimeter. Each starts **one musical beat before its note**, with the launch
-timestamp calculated through the tempo map. Travel remains linear in seconds
-so each triangle reaches the center at its original note onset. The triangle becomes an expanding diamond on its note's onset; the diamond outline grows until it clears the screen. Note-offs do not interrupt an expanding diamond.
+Other note-ons launch outline triangles from the left or right half of the screen
+perimeter. Each half includes its vertical edge and the matching halves of the
+top and bottom edges.
+Successive triangles alternate **left, right, left, right**, starting on the left
+for each new song. Simultaneous notes alternate individually, and section changes,
+pausing and seeking preserve the sequence. Bass/drum approaches do not consume a turn.
 
-**Settings → Note shapes → Enable triangles** and **Enable diamonds** control the
-two phases independently; both default to enabled. Turning off triangles hides
-their incoming flight while diamonds still appear at each note's onset. Turning
-off diamonds hides only the expansion after onset. Hidden phases keep their timing,
-so re-enabling shows any still-active shapes at their current progress. Bass circles
+Position uses the pitch's **percentile across the full SongFormer segment**, shared
+by both halves. The distribution counts all nonzero-velocity note-ons across all
+tracks, including bass and drums. Repeated pitches contribute once per note-on;
+velocity does not weight the distribution. Equal pitches share their average rank,
+rescaled so the segment's lowest pitch starts at bottom center and highest at top
+center. Percentile measures distance along the chosen half-perimeter: from bottom
+center, around its bottom corner, up the side and around its top corner to top
+center. The midpoint stays at the middle of the vertical edge. Edge distances use
+logical pixels, so wider windows allocate more of the range to the top/bottom
+edges. This spreads dense pitch ranges over more perimeter instead of spacing by
+semitone distance. Empty or single-pitch segments use the side's midpoint. Note
+colors keep their linear pitch scaling described below.
+
+The distribution comes from the segment containing the note's onset, even when
+its triangle launches before that segment begins. Repeated section labels still
+start new distributions; without section markers, the whole song shares one.
+Resizing recalculates the point along the same half-perimeter, retaining the pitch
+percentile and arrival deadline, including in portrait windows.
+
+Each starts **one musical beat before its note**, with the launch
+timestamp calculated through the tempo map. **Settings → Note shapes → Incoming
+movement easing** controls its approach progress and defaults to **Linear**.
+Edits apply live, while the one-beat approach keeps its original note-onset
+arrival deadline. It then continues
+past the center while its base expands and its nose retracts, keeping its connected
+triangle outline. Its heading and initial size remain fixed through resizing,
+while the target base span and exit distance follow the viewport.
+Note-offs do not interrupt the outgoing animation.
+
+**Settings → Note shapes → Enable triangles** and **Enable outgoing triangles**
+control the two phases independently; both default to enabled. Turning off
+triangles hides their incoming flight while outgoing animations still start at
+each note's onset. Turning off outgoing triangles hides the phase after onset.
+Hidden phases keep their timing, so re-enabling shows any still-active shapes at
+their current progress. Bass circles
 and all drum shapes have a separate **Enable bass rings** toggle in the same
-category, including drum triangles and diamonds. It defaults to enabled; hidden
+category, including triangular drum outlines. It defaults to enabled; hidden
 bass/drum outlines keep expanding and expire normally. Re-enabling reveals any
 still-active outlines at their current progress. Dancer bass flashes continue independently.
 
@@ -587,7 +633,7 @@ Audio-only songs use 120 BPM.
 The top and bottom toolbars hide in fullscreen and return when you leave it.
 An open Settings panel also hides during fullscreen and returns afterward.
 
-Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock at the selected playback speed, and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. The final diamonds and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
+Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock at the selected playback speed, and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. Final outgoing triangles finish their travel and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
 
 Replaying or replacing a song starts its visuals from the beginning. MIDI and
 dancer updates wait for the audio sampler to acknowledge the new playback, so a
@@ -630,7 +676,7 @@ Before any song is loaded, the idle palette defaults to Neon and can be changed
 in Settings → Palettes. Audio-only songs also start
 with a shuffled palette. The dancer's baseline is the complete first color;
 background regions use its hue and saturation with the octave-dependent
-lightness envelope described above. Triangles, diamonds and expanding bass/drum
+lightness envelope described above. Incoming/outgoing triangles and expanding bass/drum
 shapes interpolate between colors two and three in **Oklab**, using each pitch's
 linear position between the lowest and highest note in its SongFormer region.
 The lowest pitch selects color two and the highest selects color three;
@@ -750,7 +796,8 @@ with `env -u WAYLAND_DISPLAY` to use X11/XWayland for the resize verification.
 The optional `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
 test uses the same nightly flags and `-- --ignored --exact --nocapture`. It draws
 every note shape, measures translucent corner coverage and fixed stroke widths
-through expansion and width edits, checks tessellation reuse, and captures bloom
+through expansion and width edits, verifies widening triangles, nose inversion and stroke widths,
+checks tessellation reuse, and captures bloom
 and portrait resizing under a temporary `oscili-note-meshes-*` directory.
 
 ## Outline dancer
@@ -784,7 +831,7 @@ optical flow and ordered contour matching to pair neighboring silhouettes, inclu
 the last pose back to the first. Interior strokes follow the video motion and blend
 across occlusions. This permits smooth movement between all 86 original poses without
 requiring matching vertex counts in the source drawings. A separate artwork camera
-draws the dancer behind the circle, triangles, diamonds and toolbar.
+draws the dancer behind the circle, triangles and toolbar.
 
 No video decoder or image-processing library runs in the engine; the baked asset is
 embedded into the executable. Interpolation evaluates directly from the baked vector

@@ -284,6 +284,10 @@ impl MidiPlayback {
         self.sequence.pitch_blend_option_at(seconds, key)
     }
 
+    pub fn pitch_percentile_at(&self, seconds: f64, key: u8) -> f32 {
+        self.sequence.pitch_percentile_at(seconds, key)
+    }
+
     fn update_clock(&mut self, audio_now: Option<f64>, sampler_position: Option<f64>) {
         if self.paused {
             return;

@@ -43,7 +43,7 @@ impl Plugin for VisualizerPlugin {
 #[cfg(test)]
 const BASS_EXPANSION_BEATS: f64 = 6.3;
 #[cfg(test)]
-const DIAMOND_EXPANSION_BEATS: f64 = 3.4;
+const OUTGOING_DURATION_BEATS: f64 = 3.4;
 
 #[cfg(test)]
 pub(crate) fn is_bass(note: &MidiNoteEvent) -> bool {
@@ -55,7 +55,13 @@ pub(crate) fn is_bass_with(note: &MidiNoteEvent, cutoff: u8) -> bool {
 }
 
 #[derive(Component, Default)]
-struct DiamondTiming(Option<f64>);
+struct OutgoingTiming(Option<OutgoingFlight>);
+
+struct OutgoingFlight {
+    duration_beats: f64,
+    heading: Vec2,
+    start_length: f32,
+}
 #[derive(Component)]
 struct BassTiming(f64);
 impl Default for BassTiming {
@@ -168,7 +174,7 @@ struct VisualScene {
 #[derive(Component, Default)]
 struct TransientGeometry;
 
-/// Capture the onset region's pitch position, retaining it after the song ends.
+/// Capture the onset region's linear pitch position for color after the song ends.
 #[derive(Component)]
 struct PitchBlend(f32);
 
@@ -191,7 +197,7 @@ impl PitchBlend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GeometryPhase {
     Triangle,
-    Diamond,
+    Outgoing,
 }
 
 #[derive(Component)]
@@ -199,13 +205,14 @@ enum GeometryPhase {
     Transform,
     TransientGeometry,
     PitchBlend,
-    DiamondTiming,
+    OutgoingTiming,
     NoteOutline,
     VisualBeatClock
 )]
 struct NoteGeometry {
     note: MidiNoteEvent,
-    edge_fraction: f32,
+    from_right: bool,
+    edge_percentile: f32,
     color: Color,
     phase: GeometryPhase,
     clock: f64,
@@ -293,12 +300,19 @@ fn sync_scene(
     }
 }
 
+#[derive(Default)]
+struct TriangleLaunchSequence {
+    song: Option<Entity>,
+    from_right: bool,
+}
+
 fn spawn_geometry(
     mut commands: Commands,
     mut approaches: MessageReader<MidiNoteApproachEvent>,
     players: Query<&MidiPlayback>,
     palette: Res<ScenePalette>,
     settings: Option<Res<VisualSettings>>,
+    mut launches: Local<TriangleLaunchSequence>,
 ) {
     let settings = settings.as_deref().cloned().unwrap_or_default();
     for approach in approaches.read() {
@@ -317,15 +331,22 @@ fn spawn_geometry(
                 .pitch_blend_option_at(note.seconds, note.key)
                 .unwrap_or(f32::NAN),
         );
+        if launches.song != Some(note.song) {
+            launches.song = Some(note.song);
+            launches.from_right = false;
+        }
+        let from_right = launches.from_right;
+        launches.from_right = !from_right;
         commands.spawn((
             Name::new(format!(
-                "Triangle / diamond: MIDI {} at {:.3}s",
+                "Incoming / outgoing triangle: MIDI {} at {:.3}s",
                 note.key, note.seconds
             )),
             NoteGeometry {
                 note,
                 clock,
-                edge_fraction: rand::random::<f32>(),
+                from_right,
+                edge_percentile: player.pitch_percentile_at(note.seconds, note.key),
                 color: palette.note_color_with(
                     blend.value(&settings),
                     note.velocity,
@@ -424,51 +445,96 @@ fn advance_clock(
     }
 }
 
-fn edge_point(fraction: f32, size: Vec2) -> Vec2 {
+fn triangle_origin(from_right: bool, edge_percentile: f32, size: Vec2) -> Vec2 {
     let half = size * 0.5;
-    let distance = fraction.rem_euclid(1.0) * 2.0 * (size.x + size.y);
-    if distance < size.x {
-        Vec2::new(-half.x + distance, -half.y)
-    } else if distance < size.x + size.y {
-        Vec2::new(half.x, -half.y + distance - size.x)
-    } else if distance < 2.0 * size.x + size.y {
-        Vec2::new(half.x - (distance - size.x - size.y), half.y)
+    // Walk the selected half-perimeter from bottom center, around its two
+    // corners, to top center. Pitch percentiles measure actual edge distance.
+    let distance = edge_percentile.clamp(0.0, 1.0) * (size.x + size.y);
+    let side = if from_right { 1.0 } else { -1.0 };
+    if distance < half.x {
+        Vec2::new(side * distance, -half.y)
+    } else if distance < half.x + size.y {
+        Vec2::new(side * half.x, -half.y + distance - half.x)
     } else {
-        Vec2::new(-half.x, half.y - (distance - 2.0 * size.x - size.y))
+        Vec2::new(side * (size.x + size.y - distance), half.y)
     }
 }
 
-fn flight_position(edge: Vec2, clock: f64, launch: f64, onset: f64) -> Vec2 {
-    let remaining = ((onset - clock) / (onset - launch)).clamp(0.0, 1.0) as f32;
-    edge * remaining
+fn flight_position(edge: Vec2, clock: f64, launch: f64, onset: f64, curve: MotionCurve) -> Vec2 {
+    if clock <= launch {
+        return edge;
+    }
+    if clock >= onset {
+        return Vec2::ZERO;
+    }
+    let progress = ((clock - launch) / (onset - launch)).clamp(0.0, 1.0) as f32;
+    edge * (1.0 - curve.sample(progress))
 }
 
-fn diamond_limit_with(size: Vec2, settings: &ShapeSettings) -> f32 {
-    ((size.x + size.y) * settings.diamond_end_factor + settings.diamond_margin)
-        .max(settings.diamond_start_radius)
+fn triangle_size(note: &MidiNoteEvent, settings: &ShapeSettings) -> f32 {
+    settings.triangle_base_size + f32::from(note.velocity) / 127.0 * settings.triangle_velocity_size
 }
 
-fn diamond_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSettings) -> f32 {
-    expansion_radius_with(
-        age,
-        duration,
-        settings.diamond_start_radius,
-        diamond_limit_with(size, settings),
-        settings.diamond_expansion_curve,
+fn outgoing_length_with(progress: f32, start: f32, size: Vec2, settings: &ShapeSettings) -> f32 {
+    start.lerp(
+        (size.length() * settings.outgoing_end_factor).max(start),
+        settings.outgoing_growth_curve.sample(progress),
     )
+}
+
+pub(crate) fn outgoing_triangle_geometry(
+    progress: f32,
+    start_length: f32,
+    size: Vec2,
+    settings: &ShapeSettings,
+) -> (Vec3, f32) {
+    let growth = settings.outgoing_growth_curve.sample(progress);
+    let radius = start_length / 3.0_f32.sqrt();
+    let past_base = if settings.outgoing_nose_past_base {
+        settings.outgoing_nose_depth
+    } else {
+        0.0
+    };
+    let axial = radius * (1.0 - growth * (1.0 + past_base));
+    // Keep the stroke basis finite while the nose crosses the base plane.
+    let minimum = radius.min(0.001);
+    let axial = if axial.abs() < minimum {
+        minimum.copysign(axial)
+    } else {
+        axial
+    };
+    let scale = Vec3::new(
+        axial,
+        outgoing_length_with(progress, start_length, size, settings) / 3.0_f32.sqrt(),
+        1.0,
+    );
+    // Pin both base corners to their original axial plane as the nose retracts.
+    (scale, (axial - radius) * 0.5)
+}
+
+fn outgoing_position_with(
+    progress: f32,
+    heading: Vec2,
+    size: Vec2,
+    start_length: f32,
+    settings: &VisualSettings,
+) -> Vec2 {
+    let past_base = if settings.shapes.outgoing_nose_past_base {
+        settings.shapes.outgoing_nose_depth
+    } else {
+        0.0
+    };
+    let trailing_depth = start_length / 3.0_f32.sqrt() * (0.5 + 1.5 * past_base);
+    // Clear the retracted nose/base and the maximum four-half-width miter.
+    let distance = (size * 0.5).dot(heading.abs())
+        + trailing_depth
+        + settings.shapes.outgoing_end_stroke_width * 2.0
+        + settings.shapes.outgoing_edge_margin;
+    heading * distance * settings.shapes.outgoing_movement_curve.sample(progress)
 }
 
 fn expansion_radius_with(age: f64, duration: f64, start: f32, end: f32, curve: MotionCurve) -> f32 {
     start.lerp(end, curve.sample((age / duration) as f32))
-}
-
-#[cfg(test)]
-fn diamond_limit(size: Vec2) -> f32 {
-    diamond_limit_with(size, &ShapeSettings::default())
-}
-#[cfg(test)]
-fn diamond_radius(age: f64, size: Vec2) -> f32 {
-    diamond_radius_with(age, size, 3.4, &ShapeSettings::default())
 }
 
 fn animate_geometry(
@@ -481,7 +547,7 @@ fn animate_geometry(
         Entity,
         &mut NoteGeometry,
         &mut Transform,
-        &mut DiamondTiming,
+        &mut OutgoingTiming,
         &VisualBeatClock,
     )>,
 ) {
@@ -499,36 +565,47 @@ fn animate_geometry(
             continue;
         }
         if age < 0.0 {
-            let edge = edge_point(shape.edge_fraction, size);
+            let edge = triangle_origin(shape.from_right, shape.edge_percentile, size);
             transform.translation = flight_position(
                 edge,
                 shape.clock,
                 shape.note.approach_seconds,
                 shape.note.seconds,
+                settings.shapes.incoming_movement_curve,
             )
             .extend(0.0);
             transform.rotation = Quat::from_rotation_z((-edge).to_angle());
-            transform.scale = Vec3::splat(
-                settings.shapes.triangle_base_size
-                    + f32::from(shape.note.velocity) / 127.0
-                        * settings.shapes.triangle_velocity_size,
-            );
+            transform.scale = Vec3::splat(triangle_size(&shape.note, &settings.shapes));
         } else {
-            shape.phase = GeometryPhase::Diamond;
+            shape.phase = GeometryPhase::Outgoing;
             let age = beat_clock.elapsed_beats(shape.note.seconds, shape.clock);
-            // The curve clamps at its endpoint; retire by age rather than
-            // waiting for a radius overshoot that will never happen.
-            let duration = *timing
-                .0
-                .get_or_insert(settings.shapes.diamond_expansion_beats);
-            if age >= duration {
+            let flight = timing.0.get_or_insert_with(|| OutgoingFlight {
+                duration_beats: settings.shapes.outgoing_duration_beats,
+                heading: (-triangle_origin(shape.from_right, shape.edge_percentile, size))
+                    .normalize_or(if shape.from_right {
+                        Vec2::NEG_X
+                    } else {
+                        Vec2::X
+                    }),
+                start_length: 3.0_f32.sqrt() * triangle_size(&shape.note, &settings.shapes),
+            });
+            if age >= flight.duration_beats {
                 commands.entity(entity).try_despawn();
                 continue;
             }
-            let radius = diamond_radius_with(age, size, duration, &settings.shapes);
-            transform.translation = Vec3::ZERO;
-            transform.rotation = Quat::IDENTITY;
-            transform.scale = Vec3::splat(radius);
+            let progress = (age / flight.duration_beats) as f32;
+            let (scale, offset) =
+                outgoing_triangle_geometry(progress, flight.start_length, size, &settings.shapes);
+            transform.translation = (outgoing_position_with(
+                progress,
+                flight.heading,
+                size,
+                flight.start_length,
+                &settings,
+            ) + flight.heading * offset)
+                .extend(0.0);
+            transform.rotation = Quat::from_rotation_z(flight.heading.to_angle());
+            transform.scale = scale;
         }
     }
 }
@@ -624,22 +701,44 @@ fn bass_opacity(radius: f32, size: Vec2, settings: &VisualSettings) -> f32 {
 }
 
 fn update_note_outlines(
-    mut shapes: Query<(&NoteGeometry, &mut NoteOutline)>,
+    mut shapes: Query<(
+        &NoteGeometry,
+        &mut NoteOutline,
+        &OutgoingTiming,
+        &VisualBeatClock,
+    )>,
     settings: Res<VisualSettings>,
 ) {
-    for (shape, mut outline) in &mut shapes {
-        let (geometry, visible) = match shape.phase {
+    for (shape, mut outline, timing, beat_clock) in &mut shapes {
+        let (geometry, visible, width, tessellation_width) = match shape.phase {
             GeometryPhase::Triangle => (
                 OutlineShape::ApproachTriangle,
                 settings.shapes.triangles_enabled,
+                settings.triangle_stroke_width,
+                None,
             ),
-            GeometryPhase::Diamond => (OutlineShape::NoteDiamond, settings.shapes.diamonds_enabled),
+            GeometryPhase::Outgoing => {
+                let progress = timing.0.as_ref().map_or(0.0, |flight| {
+                    (beat_clock.elapsed_beats(shape.note.seconds, shape.clock)
+                        / flight.duration_beats) as f32
+                });
+                let travel = settings.shapes.outgoing_movement_curve.sample(progress);
+                (
+                    OutlineShape::OutgoingTriangle,
+                    settings.shapes.outgoing_enabled,
+                    settings
+                        .shapes
+                        .outgoing_start_stroke_width
+                        .lerp(settings.shapes.outgoing_end_stroke_width, travel),
+                    None,
+                )
+            }
         };
         let next = NoteOutline {
             shape: geometry,
             resolution: 0,
-            width: settings.triangle_stroke_width,
-            tessellation_width: None,
+            width,
+            tessellation_width,
             color: shape
                 .color
                 .to_linear()
@@ -658,7 +757,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn diamonds_bass_and_drums_follow_beats_through_changes_pause_and_completion() {
+    fn outgoing_triangles_bass_and_drums_follow_beats_through_changes_pause_and_completion() {
         use crate::midi::MidiSequence;
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
@@ -686,7 +785,8 @@ mod tests {
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
             settings.shapes.bass_expansion_beats = 3.4;
-            settings.shapes.diamond_expansion_curve = MotionCurve::Linear;
+            settings.shapes.outgoing_growth_curve = MotionCurve::Linear;
+            settings.shapes.outgoing_movement_curve = MotionCurve::Linear;
             settings.shapes.bass_expansion_curve = MotionCurve::Linear;
             settings.shapes.min_despawn_radius = 0.0;
             settings.shapes.bass_end_factor = 0.001;
@@ -708,13 +808,13 @@ mod tests {
         app.world_mut()
             .write_message(MidiNoteApproachEvent(hit(60, 0)));
         app.update();
-        let diamond = app
+        let line = app
             .world_mut()
             .query_filtered::<Entity, With<NoteGeometry>>()
             .single(app.world())
             .unwrap();
         assert_eq!(
-            app.world().get::<NoteGeometry>(diamond).unwrap().phase,
+            app.world().get::<NoteGeometry>(line).unwrap().phase,
             GeometryPhase::Triangle
         );
         app.world_mut()
@@ -732,11 +832,11 @@ mod tests {
             .collect();
         assert_eq!(rings.len(), 2);
         assert_eq!(
-            app.world().get::<NoteGeometry>(diamond).unwrap().phase,
-            GeometryPhase::Diamond
+            app.world().get::<NoteGeometry>(line).unwrap().phase,
+            GeometryPhase::Outgoing
         );
         assert_eq!(
-            app.world().get::<Transform>(diamond).unwrap().translation,
+            app.world().get::<Transform>(line).unwrap().translation,
             Vec3::ZERO
         );
         // A hitch crosses a tempo change: half a beat at 120, then one at 240.
@@ -746,10 +846,16 @@ mod tests {
             .set_test_position(0.75);
         app.update();
         let progress = 1.5 / 3.4;
-        let expected_diamond =
-            16.0 + (diamond_limit(Vec2::new(1000.0, 800.0)) - 16.0) * progress as f32;
+        let start_length = 34.0 * 3.0_f32.sqrt();
+        let expected_line = start_length.lerp(Vec2::new(1000.0, 800.0).length(), progress as f32);
+        let expected_position = Vec3::new(528.0 * progress as f32, 0.0, 0.0);
         assert!(
-            (app.world().get::<Transform>(diamond).unwrap().scale.x - expected_diamond).abs()
+            (app.world().get::<Transform>(line).unwrap().scale.y * 3.0_f32.sqrt() - expected_line)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (app.world().get::<Transform>(line).unwrap().translation - expected_position).length()
                 < 0.001
         );
         for &ring in &rings {
@@ -774,13 +880,18 @@ mod tests {
             .advance_by(Duration::from_secs_f64(0.4));
         app.update();
         assert!(
-            (app.world().get::<Transform>(diamond).unwrap().scale.x - expected_diamond).abs()
+            (app.world().get::<Transform>(line).unwrap().scale.y * 3.0_f32.sqrt() - expected_line)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (app.world().get::<Transform>(line).unwrap().translation - expected_position).length()
                 < 0.001
         );
         // Duration edits affect new phases, while existing effects retain 3.4 beats.
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
-            settings.shapes.diamond_expansion_beats = 30.0;
+            settings.shapes.outgoing_duration_beats = 30.0;
             settings.shapes.bass_expansion_beats = 30.0;
         }
         app.world_mut()
@@ -808,7 +919,7 @@ mod tests {
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_secs_f64(0.1));
         app.update();
-        assert!(app.world().get_entity(diamond).is_ok());
+        assert!(app.world().get_entity(line).is_ok());
         assert!(
             rings
                 .iter()
@@ -818,7 +929,7 @@ mod tests {
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_secs_f64(0.301));
         app.update();
-        assert!(app.world().get_entity(diamond).is_err());
+        assert!(app.world().get_entity(line).is_err());
         assert!(
             rings
                 .iter()
@@ -827,7 +938,137 @@ mod tests {
     }
 
     #[test]
-    fn triangle_and_diamond_visibility_are_independent_and_preserve_note_lifetimes() {
+    fn outgoing_triangles_keep_the_incoming_heading_and_base_with_an_independent_duration() {
+        for from_right in [false, true] {
+            for edge_percentile in [0.0, 0.15, 0.5, 0.9, 1.0] {
+                let mut app = App::new();
+                app.init_resource::<Time<Real>>()
+                    .init_resource::<VisualSettings>()
+                    .add_systems(Update, (animate_geometry, update_note_outlines).chain());
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .outgoing_duration_beats = 8.0;
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .outgoing_start_stroke_width = 12.0;
+                let window = app
+                    .world_mut()
+                    .spawn((
+                        Window {
+                            resolution: (1000, 800).into(),
+                            ..default()
+                        },
+                        PrimaryWindow,
+                    ))
+                    .id();
+                let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
+                let entity = app
+                    .world_mut()
+                    .spawn(NoteGeometry {
+                        note: MidiNoteEvent {
+                            song,
+                            seconds: 1.0,
+                            approach_seconds: 0.5,
+                            ..note(60, 0)
+                        },
+                        from_right,
+                        edge_percentile,
+                        color: Color::WHITE,
+                        phase: GeometryPhase::Triangle,
+                        clock: 0.5,
+                    })
+                    .id();
+                let position = |app: &mut App, seconds| {
+                    app.world_mut()
+                        .get_mut::<MidiPlayback>(song)
+                        .unwrap()
+                        .set_test_position(seconds);
+                    app.update();
+                };
+                position(&mut app, 0.75);
+                let incoming = *app.world().get::<Transform>(entity).unwrap();
+                let origin = triangle_origin(from_right, edge_percentile, Vec2::new(1000.0, 800.0));
+                assert!((incoming.translation.truncate() - origin * 0.5).length() < 0.001);
+                assert_eq!(
+                    app.world().get::<NoteGeometry>(entity).unwrap().phase,
+                    GeometryPhase::Triangle
+                );
+                position(&mut app, 1.0);
+                let onset = *app.world().get::<Transform>(entity).unwrap();
+                let heading = (incoming.rotation * Vec3::X).truncate();
+                let tangent = (onset.rotation * Vec3::Y).truncate();
+                assert_eq!(onset.translation, Vec3::ZERO);
+                assert!((onset.scale.x - incoming.scale.x).abs() < 0.001);
+                assert!(heading.dot(tangent).abs() < 0.0001);
+                assert!(heading.dot((onset.rotation * Vec3::X).truncate()) > 0.9999);
+                assert_eq!(
+                    app.world().get::<NoteOutline>(entity).unwrap().shape,
+                    OutlineShape::OutgoingTriangle
+                );
+                assert_eq!(app.world().get::<NoteOutline>(entity).unwrap().width, 12.0);
+                assert_eq!(
+                    app.world()
+                        .get::<NoteOutline>(entity)
+                        .unwrap()
+                        .tessellation_width,
+                    None
+                );
+                position(&mut app, 2.0);
+                let outgoing = *app.world().get::<Transform>(entity).unwrap();
+                assert!(outgoing.translation.truncate().dot(heading) > 0.0);
+                assert!(outgoing.translation.truncate().perp_dot(heading).abs() < 0.001);
+                assert!(outgoing.scale.y > onset.scale.y);
+                assert!(outgoing.scale.x < onset.scale.x);
+                let expected_width = 12.0 - 10.0 * MotionCurve::CircularOut.sample(0.25);
+                assert!(
+                    (app.world().get::<NoteOutline>(entity).unwrap().width - expected_width).abs()
+                        < 0.0001
+                );
+                // Resize and edit the next line's duration. This flight keeps
+                // its original heading, base length and eight-beat deadline.
+                app.world_mut()
+                    .get_mut::<Window>(window)
+                    .unwrap()
+                    .resolution
+                    .set(400.0, 900.0);
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .outgoing_duration_beats = 1.0;
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.shapes.outgoing_start_stroke_width = 4.0;
+                    settings.shapes.outgoing_end_stroke_width = 16.0;
+                }
+                position(&mut app, 3.0);
+                let resized = app.world().get::<Transform>(entity).unwrap();
+                assert!(heading.dot((resized.rotation * Vec3::X).truncate()) > 0.9999);
+                let expected_width = 4.0 + 12.0 * MotionCurve::CircularOut.sample(0.5);
+                let outline = app.world().get::<NoteOutline>(entity).unwrap();
+                assert!((outline.width - expected_width).abs() < 0.0001);
+                assert_eq!(outline.tessellation_width, None);
+                assert_eq!(
+                    app.world()
+                        .get::<OutgoingTiming>(entity)
+                        .unwrap()
+                        .0
+                        .as_ref()
+                        .unwrap()
+                        .duration_beats,
+                    8.0
+                );
+                position(&mut app, 4.999);
+                assert!(app.world().get_entity(entity).is_ok());
+                position(&mut app, 5.0);
+                assert!(app.world().get_entity(entity).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn incoming_and_outgoing_visibility_are_independent_and_preserve_note_lifetimes() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>()
@@ -854,7 +1095,7 @@ mod tests {
             approach_seconds: 0.0,
             ..note(60, 0)
         };
-        let diamond = MidiNoteEvent {
+        let line = MidiNoteEvent {
             seconds: 0.0,
             approach_seconds: -0.5,
             ..triangle
@@ -874,18 +1115,18 @@ mod tests {
                 .filter(|outline| outline.color.alpha > 0.0)
                 .map(|outline| match outline.shape {
                     OutlineShape::ApproachTriangle => 4,
-                    OutlineShape::NoteDiamond => 5,
+                    OutlineShape::OutgoingTriangle => 4,
                     _ => panic!("unexpected melodic shape"),
                 })
                 .sum::<usize>()
         };
 
-        for note in [triangle, diamond] {
+        for note in [triangle, line] {
             app.world_mut().write_message(MidiNoteApproachEvent(note));
         }
         app.update();
         assert_eq!(counts(&mut app), (2, 0));
-        assert_eq!(drawn_vertices(&mut app), 9); // Four triangle and five diamond vertices.
+        assert_eq!(drawn_vertices(&mut app), 8); // Two closed triangle outlines.
 
         app.world_mut()
             .resource_mut::<VisualSettings>()
@@ -893,10 +1134,10 @@ mod tests {
             .triangles_enabled = false;
         app.update();
         assert_eq!(counts(&mut app), (2, 0));
-        assert_eq!(drawn_vertices(&mut app), 5);
+        assert_eq!(drawn_vertices(&mut app), 4);
 
-        // Approaches received while triangles are hidden still produce diamonds.
-        for note in [triangle, diamond] {
+        // Approaches received while triangles are hidden still produce lines.
+        for note in [triangle, line] {
             app.world_mut().write_message(MidiNoteApproachEvent(note));
         }
         for (key, channel) in [(36, 0), (60, DRUM_CHANNEL)] {
@@ -907,12 +1148,12 @@ mod tests {
         }
         app.update();
         assert_eq!(counts(&mut app), (4, 2));
-        assert_eq!(drawn_vertices(&mut app), 10);
+        assert_eq!(drawn_vertices(&mut app), 8);
 
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
             settings.shapes.triangles_enabled = true;
-            settings.shapes.diamonds_enabled = false;
+            settings.shapes.outgoing_enabled = false;
         }
         app.update();
         assert_eq!(drawn_vertices(&mut app), 8);
@@ -926,16 +1167,16 @@ mod tests {
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
             settings.shapes.triangles_enabled = true;
-            settings.shapes.diamonds_enabled = true;
+            settings.shapes.outgoing_enabled = true;
         }
         app.update();
-        assert_eq!(drawn_vertices(&mut app), 18);
+        assert_eq!(drawn_vertices(&mut app), 16);
 
         // Hidden phases still expire rather than accumulating invisible entities.
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
-            .diamonds_enabled = false;
+            .outgoing_enabled = false;
         app.world_mut().despawn(song);
         app.world_mut()
             .resource_mut::<Time<Real>>()
@@ -946,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn live_shape_size_changes_keep_an_existing_diamonds_retirement_deadline() {
+    fn live_size_edits_keep_the_outgoing_captured_base_length_and_retirement_deadline() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>();
@@ -955,21 +1196,30 @@ mod tests {
             .world_mut()
             .spawn(NoteGeometry {
                 note: note(60, 0),
-                edge_fraction: 0.0,
+                from_right: false,
+                edge_percentile: 0.5,
                 color: Color::WHITE,
-                phase: GeometryPhase::Diamond,
+                phase: GeometryPhase::Outgoing,
                 clock: 0.0,
             })
             .id();
         app.world_mut().run_system_once(animate_geometry).unwrap();
-        assert_eq!(app.world().get::<Transform>(entity).unwrap().scale.x, 16.0);
+        let start_length = triangle_size(&note(60, 0), &ShapeSettings::default()) * 3.0_f32.sqrt();
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().scale.x,
+            start_length / 3.0_f32.sqrt()
+        );
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
-            settings.shapes.diamond_start_radius = 40.0;
-            settings.shapes.diamond_expansion_beats = 30.0;
+            settings.shapes.triangle_base_size = 40.0;
+            settings.shapes.outgoing_end_factor = 2.0;
+            settings.shapes.outgoing_duration_beats = 30.0;
         }
         app.world_mut().run_system_once(animate_geometry).unwrap();
-        assert_eq!(app.world().get::<Transform>(entity).unwrap().scale.x, 40.0);
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().scale.x,
+            start_length / 3.0_f32.sqrt()
+        );
         app.world_mut()
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_secs_f64(1.71));
@@ -988,9 +1238,10 @@ mod tests {
             .spawn((
                 NoteGeometry {
                     note: note(60, 0),
-                    edge_fraction: 0.4,
+                    from_right: false,
+                    edge_percentile: 0.5,
                     color: Color::WHITE,
-                    phase: GeometryPhase::Diamond,
+                    phase: GeometryPhase::Outgoing,
                     clock: 0.25,
                 },
                 PitchBlend(0.0),
@@ -1008,7 +1259,7 @@ mod tests {
         let color = shape.color.to_linear();
         assert!(color.green > 0.7 && color.red.abs() < 0.0001 && color.blue.abs() < 0.0001);
         assert_eq!(shape.clock, 0.25);
-        assert_eq!(shape.phase, GeometryPhase::Diamond);
+        assert_eq!(shape.phase, GeometryPhase::Outgoing);
         assert_eq!(*app.world().resource::<ScenePalette>(), ScenePalette::Neon);
     }
 
@@ -1027,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_tempos_scale_diamond_durations_in_beats() {
+    fn visual_tempos_scale_outgoing_durations_in_beats() {
         for bpm in [60.0, 120.0, 240.0] {
             let beat = 60.0 / bpm;
             let onset = 10.0;
@@ -1041,15 +1292,16 @@ mod tests {
             let mut app = App::new();
             app.init_resource::<Time<Real>>();
             app.world_mut().spawn((Window::default(), PrimaryWindow));
-            let diamond = app
+            let line = app
                 .world_mut()
                 .spawn((
                     NoteGeometry {
                         note: onset_note,
                         clock: onset,
-                        edge_fraction: 0.3,
+                        from_right: false,
+                        edge_percentile: 0.5,
                         color: Color::WHITE,
-                        phase: GeometryPhase::Diamond,
+                        phase: GeometryPhase::Outgoing,
                     },
                     MidiPlayback::new(crate::midi::MidiSequence::with_test_tempos(&[(0.0, bpm)]))
                         .visual_beat_clock(),
@@ -1058,17 +1310,17 @@ mod tests {
             app.world_mut()
                 .resource_mut::<Time<Real>>()
                 .advance_by(Duration::from_secs_f64(
-                    beat * DIAMOND_EXPANSION_BEATS * 0.99,
+                    beat * OUTGOING_DURATION_BEATS * 0.99,
                 ));
             app.world_mut().run_system_once(animate_geometry).unwrap();
-            assert!(app.world().get_entity(diamond).is_ok());
+            assert!(app.world().get_entity(line).is_ok());
             app.world_mut()
                 .resource_mut::<Time<Real>>()
                 .advance_by(Duration::from_secs_f64(
-                    beat * DIAMOND_EXPANSION_BEATS * 0.02,
+                    beat * OUTGOING_DURATION_BEATS * 0.02,
                 ));
             app.world_mut().run_system_once(animate_geometry).unwrap();
-            assert!(app.world().get_entity(diamond).is_err());
+            assert!(app.world().get_entity(line).is_err());
         }
     }
 
@@ -1078,6 +1330,237 @@ mod tests {
         assert!(is_bass(&note(100, 9)));
         assert!(!is_bass(&note(48, 0)));
         assert!(!is_bass(&note(100, 8)));
+    }
+
+    #[test]
+    fn triangle_flights_alternate_sides_and_use_full_segment_percentiles_through_resizing() {
+        use crate::midi::{MidiSequence, SongStage, TimedNote};
+
+        // Repeated pitches share a percentile but alternate sides, and the
+        // alternation continues across repeated section labels.
+        let regions = [
+            (
+                0.0,
+                1.0,
+                vec![
+                    (
+                        60,
+                        [Vec2::new(-500.0, -300.0), Vec2::new(-200.0, -700.0 / 3.0)],
+                    ),
+                    (
+                        60,
+                        [Vec2::new(500.0, -300.0), Vec2::new(200.0, -700.0 / 3.0)],
+                    ),
+                    (
+                        60,
+                        [Vec2::new(-500.0, -300.0), Vec2::new(-200.0, -700.0 / 3.0)],
+                    ),
+                    (61, [Vec2::new(500.0, 300.0), Vec2::new(200.0, 700.0 / 3.0)]),
+                    (
+                        84,
+                        [Vec2::new(-300.0, 400.0), Vec2::new(-200.0, 1400.0 / 3.0)],
+                    ),
+                ],
+            ),
+            (
+                2.0,
+                2.0,
+                vec![
+                    (72, [Vec2::new(0.0, -400.0), Vec2::new(0.0, -500.0)]),
+                    (78, [Vec2::new(-450.0, -400.0), Vec2::new(-200.0, -350.0)]),
+                    (84, [Vec2::new(500.0, 0.0), Vec2::new(200.0, 0.0)]),
+                    (90, [Vec2::new(-450.0, 400.0), Vec2::new(-200.0, 350.0)]),
+                    (96, [Vec2::new(0.0, 400.0), Vec2::new(0.0, 500.0)]),
+                ],
+            ),
+            (
+                4.0,
+                4.0,
+                vec![(72, [Vec2::new(-500.0, 0.0), Vec2::new(-200.0, 0.0)])],
+            ),
+            (
+                6.0,
+                6.0,
+                vec![
+                    (60, [Vec2::new(0.0, -400.0), Vec2::new(0.0, -500.0)]),
+                    (72, [Vec2::new(-500.0, 0.0), Vec2::new(-200.0, 0.0)]),
+                    (84, [Vec2::new(0.0, 400.0), Vec2::new(0.0, 500.0)]),
+                ],
+            ),
+        ];
+        let mut sequence = MidiSequence {
+            notes: regions
+                .iter()
+                .flat_map(|&(_, seconds, ref notes)| {
+                    notes
+                        .iter()
+                        .enumerate()
+                        .map(move |(track, &(key, _))| TimedNote {
+                            seconds,
+                            approach_seconds: seconds - 0.5,
+                            track,
+                            channel: 0,
+                            key,
+                            velocity: 100,
+                            kind: NoteKind::On,
+                        })
+                })
+                .collect(),
+            stages: regions
+                .iter()
+                .map(|&(seconds, _, _)| SongStage {
+                    seconds,
+                    label: "verse".into(),
+                })
+                .collect(),
+            ..default()
+        };
+        // Bass and drums count toward the full segment percentile distribution.
+        for (key, channel) in [(24, 0), (120, DRUM_CHANNEL)] {
+            sequence.notes.push(TimedNote {
+                seconds: 1.0,
+                approach_seconds: 0.5,
+                track: 1,
+                channel,
+                key,
+                velocity: 100,
+                kind: NoteKind::On,
+            });
+        }
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>()
+            .add_message::<MidiNoteApproachEvent>()
+            .add_systems(Update, (spawn_geometry, animate_geometry).chain());
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let song = app.world_mut().spawn(MidiPlayback::new(sequence)).id();
+        for (_, onset, notes) in regions {
+            // Skipped bass/drum approaches do not consume a side in the sequence.
+            for (key, channel) in [(24, 0), (120, DRUM_CHANNEL)] {
+                app.world_mut()
+                    .write_message(MidiNoteApproachEvent(MidiNoteEvent {
+                        song,
+                        seconds: onset,
+                        approach_seconds: onset - 0.5,
+                        ..note(key, channel)
+                    }));
+            }
+            for (track, &(key, _)) in notes.iter().enumerate() {
+                app.world_mut()
+                    .write_message(MidiNoteApproachEvent(MidiNoteEvent {
+                        song,
+                        track,
+                        seconds: onset,
+                        approach_seconds: onset - 0.5,
+                        ..note(key, 0)
+                    }));
+            }
+            for (layout, (width, height, elapsed)) in [(1000.0, 800.0, 0.0), (400.0, 1000.0, 0.25)]
+                .into_iter()
+                .enumerate()
+            {
+                app.world_mut()
+                    .get_mut::<Window>(window)
+                    .unwrap()
+                    .resolution
+                    .set(width, height);
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(onset - 0.5 + elapsed);
+                // Color fallback edits do not move single-pitch percentiles.
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .fallback_pitch_blend = elapsed as f32;
+                app.update();
+                let world = app.world_mut();
+                let mut shapes = world.query::<(&NoteGeometry, &Transform)>();
+                let current: Vec<_> = shapes
+                    .iter(world)
+                    .filter(|(shape, _)| shape.note.seconds == onset)
+                    .collect();
+                assert_eq!(current.len(), notes.len());
+                for (shape, transform) in current {
+                    let origin = notes[shape.note.track].1[layout];
+                    let expected = origin * (1.0 - elapsed as f32 / 0.5);
+                    assert!((transform.translation.truncate() - expected).length() < 0.001);
+                    assert!(
+                        (transform.rotation * Vec3::X)
+                            .truncate()
+                            .dot((-origin).normalize())
+                            > 0.9999
+                    );
+                    assert_eq!(shape.phase, GeometryPhase::Triangle);
+                }
+            }
+            // Edit the incoming easing during flight without changing the
+            // frozen source position, captured percentile or arrival deadline.
+            app.world_mut()
+                .resource_mut::<VisualSettings>()
+                .shapes
+                .incoming_movement_curve = MotionCurve::QuadraticIn;
+            app.update();
+            {
+                let world = app.world_mut();
+                let mut shapes = world.query::<(&NoteGeometry, &Transform)>();
+                for (shape, transform) in shapes
+                    .iter(world)
+                    .filter(|(shape, _)| shape.note.seconds == onset)
+                {
+                    let expected = notes[shape.note.track].1[1] * 0.75;
+                    assert!((transform.translation.truncate() - expected).length() < 0.001);
+                    assert_eq!(shape.phase, GeometryPhase::Triangle);
+                }
+            }
+            app.world_mut()
+                .resource_mut::<VisualSettings>()
+                .shapes
+                .incoming_movement_curve = MotionCurve::Linear;
+            app.world_mut()
+                .get_mut::<MidiPlayback>(song)
+                .unwrap()
+                .set_test_position(onset);
+            app.update();
+            let world = app.world_mut();
+            let mut shapes = world.query::<(&NoteGeometry, &Transform)>();
+            for (shape, transform) in shapes
+                .iter(world)
+                .filter(|(shape, _)| shape.note.seconds == onset)
+            {
+                assert_eq!(shape.phase, GeometryPhase::Outgoing);
+                assert_eq!(transform.translation, Vec3::ZERO);
+            }
+        }
+
+        // After fourteen launches, consume the next left turn on the old song.
+        // The replacement must also start left rather than inheriting right.
+        let replacement = app.world_mut().spawn(MidiPlayback::new(default())).id();
+        for firing_song in [song, replacement] {
+            app.world_mut()
+                .get_mut::<MidiPlayback>(firing_song)
+                .unwrap()
+                .set_test_position(7.5);
+            app.world_mut()
+                .write_message(MidiNoteApproachEvent(MidiNoteEvent {
+                    song: firing_song,
+                    seconds: 8.0,
+                    approach_seconds: 7.5,
+                    ..note(60, 0)
+                }));
+            app.update();
+            let world = app.world_mut();
+            let mut shapes = world.query::<&NoteGeometry>();
+            let shape = shapes
+                .iter(world)
+                .find(|shape| shape.note.song == firing_song && shape.note.seconds == 8.0)
+                .unwrap();
+            assert!(!shape.from_right);
+        }
     }
 
     #[test]
@@ -1213,8 +1696,9 @@ mod tests {
                         ..note(60, 0)
                     },
                     clock: 0.2,
-                    phase: GeometryPhase::Diamond,
-                    edge_fraction: 0.3,
+                    phase: GeometryPhase::Outgoing,
+                    from_right: false,
+                    edge_percentile: 0.5,
                     color: ScenePalette::Neon.note_color(0.75, 110),
                 },
                 PitchBlend(0.75),
@@ -1225,7 +1709,7 @@ mod tests {
         let shape = app.world().get::<NoteGeometry>(shape).unwrap();
         assert_eq!(shape.color, ScenePalette::Aurora.note_color(0.75, 110));
         assert_eq!(shape.clock, 0.2);
-        assert_eq!(shape.phase, GeometryPhase::Diamond);
+        assert_eq!(shape.phase, GeometryPhase::Outgoing);
         assert_eq!(app.world().get::<BassPulse>(ring).unwrap().clock, 0.27);
         assert_eq!(
             app.world().get::<Transform>(ring).unwrap().rotation,
@@ -1241,118 +1725,220 @@ mod tests {
     }
 
     #[test]
-    fn edge_points_stay_on_the_perimeter_for_any_window_shape() {
-        for size in [Vec2::new(1280.0, 720.0), Vec2::new(400.0, 900.0)] {
+    fn triangle_origins_cover_each_half_perimeter_for_any_window_shape() {
+        for size in [
+            Vec2::new(1280.0, 720.0),
+            Vec2::new(400.0, 900.0),
+            Vec2::splat(600.0),
+        ] {
             let half = size * 0.5;
-            for step in 0..1000 {
-                let point = edge_point(step as f32 / 1000.0, size);
-                assert!(point.x.abs() <= half.x + 0.001 && point.y.abs() <= half.y + 0.001);
-                assert!(
-                    (point.x.abs() - half.x).abs() < 0.001
-                        || (point.y.abs() - half.y).abs() < 0.001
-                );
+            let half_perimeter = size.x + size.y;
+            for (from_right, x) in [(false, -half.x), (true, half.x)] {
+                for (percentile, expected) in [
+                    (0.0, Vec2::new(0.0, -half.y)),
+                    (half.x / half_perimeter, Vec2::new(x, -half.y)),
+                    (0.5, Vec2::new(x, 0.0)),
+                    ((half.x + size.y) / half_perimeter, Vec2::new(x, half.y)),
+                    (1.0, Vec2::new(0.0, half.y)),
+                ] {
+                    assert!(
+                        (triangle_origin(from_right, percentile, size) - expected).length() < 0.001
+                    );
+                }
+                let mut previous_y = -half.y;
+                for step in 0..=1000 {
+                    let percentile = step as f32 / 1000.0;
+                    let point = triangle_origin(from_right, percentile, size);
+                    assert!(point.x.abs() <= half.x + 0.001);
+                    assert!(if from_right {
+                        point.x >= 0.0
+                    } else {
+                        point.x <= 0.0
+                    });
+                    assert!(
+                        (point.x.abs() - half.x).abs() < 0.001
+                            || (point.y.abs() - half.y).abs() < 0.001
+                    );
+                    assert!(point.y >= previous_y && point.y <= half.y);
+                    let mirrored = triangle_origin(!from_right, percentile, size);
+                    assert_eq!(mirrored, Vec2::new(-point.x, point.y));
+                    previous_y = point.y;
+                }
             }
         }
     }
 
     #[test]
-    fn every_flight_reaches_the_center_on_its_note_deadline() {
+    fn incoming_easing_curves_preserve_launch_positions_and_note_deadlines() {
         for edge in [Vec2::new(640.0, 30.0), Vec2::new(-200.0, -360.0)] {
             for beat in [0.333, 0.5, 0.75, 1.0] {
                 let launch = 4.0 - beat;
-                assert_eq!(flight_position(edge, launch, launch, 4.0), edge);
-                assert!(
-                    (flight_position(edge, 4.0 - beat * 0.5, launch, 4.0) - edge * 0.5).length()
-                        < 0.001
-                );
-                assert_eq!(flight_position(edge, 4.0, launch, 4.0), Vec2::ZERO);
-                assert_eq!(flight_position(edge, 4.05, launch, 4.0), Vec2::ZERO);
+                for (curve, midpoint_remaining) in [
+                    (MotionCurve::Linear, 0.5),
+                    (MotionCurve::QuadraticIn, 0.75),
+                    (MotionCurve::CircularOut, 1.0 - 0.8660254),
+                    (MotionCurve::ExponentialIn, 992.0 / 1023.0),
+                    (MotionCurve::ExponentialOut, 31.0 / 1023.0),
+                ] {
+                    assert_eq!(flight_position(edge, launch, launch, 4.0, curve), edge);
+                    assert!(
+                        (flight_position(edge, 4.0 - beat * 0.5, launch, 4.0, curve)
+                            - edge * midpoint_remaining)
+                            .length()
+                            < 0.001
+                    );
+                    assert_eq!(flight_position(edge, 4.0, launch, 4.0, curve), Vec2::ZERO);
+                    assert_eq!(flight_position(edge, 4.05, launch, 4.0, curve), Vec2::ZERO);
+                }
             }
         }
     }
 
     #[test]
-    fn expanding_shapes_ease_out_circularly_and_clamp_at_their_edges() {
+    fn bass_expansion_eases_out_circularly_and_clamps_at_its_target() {
         for size in [
             Vec2::new(1280.0, 720.0),
             Vec2::new(400.0, 900.0),
             Vec2::splat(200.0),
         ] {
-            let bass_start = size.min_element() * 0.095;
-            let bass_end = (size.length() * 0.5).max(300.0);
-            let diamond_end = diamond_limit(size);
-            assert_eq!(bass_radius(-1.0, size), bass_start);
-            assert_eq!(diamond_radius(-1.0, size), 16.0);
-            assert!((bass_radius(BASS_EXPANSION_BEATS, size) - bass_end).abs() < 0.001);
-            assert!((diamond_radius(DIAMOND_EXPANSION_BEATS, size) - diamond_end).abs() < 0.001);
-            assert!((bass_radius(20.0, size) - bass_end).abs() < 0.001);
-            assert!((diamond_radius(20.0, size) - diamond_end).abs() < 0.001);
-            let bass_mid = (bass_radius(BASS_EXPANSION_BEATS * 0.5, size) - bass_start)
-                / (bass_end - bass_start);
-            let diamond_mid =
-                (diamond_radius(DIAMOND_EXPANSION_BEATS * 0.5, size) - 16.0) / (diamond_end - 16.0);
-            // CircularOut completes about 86.6% of the distance at half-time.
-            assert!((bass_mid - 0.8660254).abs() < 0.00001);
-            assert!((diamond_mid - 0.8660254).abs() < 0.00001);
-            let early = bass_radius(BASS_EXPANSION_BEATS * 0.25, size) - bass_start;
-            let late = bass_end - bass_radius(BASS_EXPANSION_BEATS * 0.75, size);
-            assert!(early > late);
-
-            let mut settings = ShapeSettings {
-                bass_expansion_curve: MotionCurve::Linear,
-                diamond_expansion_curve: MotionCurve::QuadraticIn,
-                ..default()
-            };
-            let bass_mid = bass_radius_with(
-                BASS_EXPANSION_BEATS * 0.5,
-                size,
-                BASS_EXPANSION_BEATS,
-                &settings,
-            );
-            let diamond_mid = diamond_radius_with(
-                DIAMOND_EXPANSION_BEATS * 0.5,
-                size,
-                DIAMOND_EXPANSION_BEATS,
-                &settings,
-            );
-            assert!((bass_mid - bass_start.lerp(bass_end, 0.5)).abs() < 0.001);
-            assert!((diamond_mid - 16.0_f32.lerp(diamond_end, 0.25)).abs() < 0.001);
-
-            settings.bass_expansion_curve = MotionCurve::QuadraticIn;
-            assert_eq!(
-                diamond_radius_with(
-                    DIAMOND_EXPANSION_BEATS * 0.5,
-                    size,
-                    DIAMOND_EXPANSION_BEATS,
-                    &settings,
-                ),
-                diamond_mid
-            );
-            let bass_mid = bass_radius_with(
-                BASS_EXPANSION_BEATS * 0.5,
-                size,
-                BASS_EXPANSION_BEATS,
-                &settings,
-            );
-            assert!((bass_mid - bass_start.lerp(bass_end, 0.25)).abs() < 0.001);
-            settings.diamond_expansion_curve = MotionCurve::Linear;
-            assert_eq!(
-                bass_radius_with(
+            let start = size.min_element() * 0.095;
+            let end = (size.length() * 0.5).max(300.0);
+            assert_eq!(bass_radius(-1.0, size), start);
+            assert!((bass_radius(BASS_EXPANSION_BEATS, size) - end).abs() < 0.001);
+            assert!((bass_radius(20.0, size) - end).abs() < 0.001);
+            let midpoint = (bass_radius(BASS_EXPANSION_BEATS * 0.5, size) - start) / (end - start);
+            assert!((midpoint - 0.8660254).abs() < 0.00001);
+            for (curve, expected) in [(MotionCurve::Linear, 0.5), (MotionCurve::QuadraticIn, 0.25)]
+            {
+                let settings = ShapeSettings {
+                    bass_expansion_curve: curve,
+                    ..default()
+                };
+                let radius = bass_radius_with(
                     BASS_EXPANSION_BEATS * 0.5,
                     size,
                     BASS_EXPANSION_BEATS,
                     &settings,
-                ),
-                bass_mid
-            );
-            let diamond_mid = diamond_radius_with(
-                DIAMOND_EXPANSION_BEATS * 0.5,
-                size,
-                DIAMOND_EXPANSION_BEATS,
-                &settings,
-            );
-            assert!((diamond_mid - 16.0_f32.lerp(diamond_end, 0.5)).abs() < 0.001);
+                );
+                assert!((radius - start.lerp(end, expected)).abs() < 0.001);
+            }
         }
+    }
+
+    #[test]
+    fn outgoing_triangles_use_independent_growth_and_movement_curves_and_clear_every_viewport_edge()
+    {
+        let start = 34.0 * 3.0_f32.sqrt();
+        for size in [
+            Vec2::new(1280.0, 720.0),
+            Vec2::new(400.0, 900.0),
+            Vec2::splat(200.0),
+        ] {
+            let mut settings = VisualSettings::default();
+            settings.shapes.outgoing_end_stroke_width = 40.0;
+            let end = size.length();
+            assert_eq!(
+                outgoing_length_with(0.0, start, size, &settings.shapes),
+                start
+            );
+            assert_eq!(
+                outgoing_length_with(1.0, start, size, &settings.shapes),
+                end
+            );
+            assert_eq!(
+                outgoing_length_with(2.0, start, size, &settings.shapes),
+                end
+            );
+            let midpoint = outgoing_length_with(0.5, start, size, &settings.shapes);
+            assert!((midpoint - start.lerp(end, 0.8660254)).abs() < 0.001);
+            for heading in [
+                Vec2::X,
+                Vec2::NEG_X,
+                Vec2::new(0.8, 0.6),
+                Vec2::new(-0.6, -0.8),
+            ] {
+                assert_eq!(
+                    outgoing_position_with(0.0, heading, size, start, &settings),
+                    Vec2::ZERO
+                );
+                let exit = outgoing_position_with(1.0, heading, size, start, &settings);
+                let midpoint = outgoing_position_with(0.5, heading, size, start, &settings);
+                assert!((midpoint - exit * 0.8660254).length() < 0.001);
+                // The entire perpendicular line plane, including its stroke, is
+                // beyond all four viewport corners at the movement deadline.
+                for corner in [
+                    size * 0.5,
+                    -size * 0.5,
+                    Vec2::new(size.x, -size.y) * 0.5,
+                    Vec2::new(-size.x, size.y) * 0.5,
+                ] {
+                    assert!(
+                        (exit - corner).dot(heading)
+                            > settings.shapes.outgoing_end_stroke_width * 0.5
+                    );
+                }
+            }
+            settings.shapes.outgoing_growth_curve = MotionCurve::QuadraticIn;
+            settings.shapes.outgoing_movement_curve = MotionCurve::Linear;
+            let length = outgoing_length_with(0.5, start, size, &settings.shapes);
+            let position = outgoing_position_with(0.5, Vec2::X, size, start, &settings);
+            let exit = outgoing_position_with(1.0, Vec2::X, size, start, &settings);
+            assert!((length - start.lerp(end, 0.25)).abs() < 0.001);
+            assert!((position - exit * 0.5).length() < 0.001);
+            settings.shapes.outgoing_growth_curve = MotionCurve::Linear;
+            assert_eq!(
+                outgoing_position_with(0.5, Vec2::X, size, start, &settings),
+                position
+            );
+            let length = outgoing_length_with(0.5, start, size, &settings.shapes);
+            assert!((length - start.lerp(end, 0.5)).abs() < 0.001);
+            settings.shapes.outgoing_movement_curve = MotionCurve::QuadraticIn;
+            assert_eq!(
+                outgoing_length_with(0.5, start, size, &settings.shapes),
+                length
+            );
+            assert!(
+                (outgoing_position_with(0.5, Vec2::X, size, start, &settings) - exit * 0.25)
+                    .length()
+                    < 0.001
+            );
+        }
+    }
+
+    #[test]
+    fn triangle_growth_spreads_the_base_and_retracts_the_nose_with_optional_inversion() {
+        let radius = 34.0;
+        let start = radius * 3.0_f32.sqrt();
+        let size = Vec2::new(1000.0, 800.0);
+        let mut settings = ShapeSettings {
+            outgoing_growth_curve: MotionCurve::Linear,
+            ..default()
+        };
+        let (scale, offset) = outgoing_triangle_geometry(0.0, start, size, &settings);
+        assert!((scale.truncate() - Vec2::splat(radius)).length() < 0.0001);
+        assert_eq!(offset, 0.0);
+        let (middle, offset) = outgoing_triangle_geometry(0.5, start, size, &settings);
+        assert!((middle.x - 17.0).abs() < 0.0001);
+        assert!((offset - -8.5).abs() < 0.0001);
+        assert!(((-0.5 * middle.x + offset) - -17.0).abs() < 0.0001);
+        assert!(middle.y > scale.y);
+        assert!((middle.x + offset - 8.5).abs() < 0.0001);
+        let (flat, offset) = outgoing_triangle_geometry(1.0, start, size, &settings);
+        assert!(flat.is_finite());
+        assert!((flat.x + offset - -17.0).abs() < 0.002);
+        settings.outgoing_nose_past_base = true;
+        for (depth, nose) in [(0.5, -42.5), (1.5, -93.5)] {
+            settings.outgoing_nose_depth = depth;
+            let (inverted, offset) = outgoing_triangle_geometry(1.0, start, size, &settings);
+            assert!(inverted.x < 0.0);
+            assert!((inverted.x + offset - nose).abs() < 0.0001);
+            assert!((-0.5 * inverted.x + offset - -17.0).abs() < 0.0001);
+        }
+        settings.outgoing_nose_past_base = false;
+        settings.outgoing_growth_curve = MotionCurve::QuadraticIn;
+        let (slower, _) = outgoing_triangle_geometry(0.5, start, size, &settings);
+        assert!((slower.x - 25.5).abs() < 0.0001);
+        assert!(slower.y < middle.y);
     }
 
     #[test]
@@ -2033,7 +2619,7 @@ mod tests {
     }
 
     #[test]
-    fn a_final_diamond_finishes_after_audio_ends_and_then_despawns() {
+    fn a_final_outgoing_finishes_after_audio_ends_and_then_despawns() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>();
         app.world_mut().spawn((Window::default(), PrimaryWindow));
@@ -2041,9 +2627,10 @@ mod tests {
             .world_mut()
             .spawn(NoteGeometry {
                 note: note(60, 0),
-                edge_fraction: 0.3,
+                from_right: false,
+                edge_percentile: 0.5,
                 color: ScenePalette::Neon.note_color(0.5, 100),
-                phase: GeometryPhase::Diamond,
+                phase: GeometryPhase::Outgoing,
                 clock: 0.1,
             })
             .id();
@@ -2054,7 +2641,7 @@ mod tests {
         assert!(app.world().get_entity(burst).is_ok());
         app.world_mut()
             .resource_mut::<Time<Real>>()
-            .advance_by(Duration::from_secs_f64(DIAMOND_EXPANSION_BEATS * 0.5));
+            .advance_by(Duration::from_secs_f64(OUTGOING_DURATION_BEATS * 0.5));
         app.world_mut().run_system_once(animate_geometry).unwrap();
         assert!(app.world().get_entity(burst).is_err());
     }

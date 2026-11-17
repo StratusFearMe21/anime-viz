@@ -84,8 +84,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, regional pitch ranges and approach/preroll calculation |
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
-| `src/visualizer.rs` | Pitch colors, bass/drum classification, triangles/diamonds and expanding bass/drum outlines with distance-based stroke tapering |
-| `src/note_outline.rs` | Closed Lyon stroke meshes, shared shape tessellation cache and per-note material uniforms |
+| `src/visualizer.rs` | Pitch colors, bass/drum classification, incoming/outgoing triangles and expanding bass/drum outlines with distance-based stroke tapering |
+| `src/note_outline.rs` | Cached Lyon outlines/analytic outgoing triangles and per-note material uniforms |
 | `src/note_outline.wgsl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
 | `src/dancer.rs` | Embedded clip validation, interpolated animation, musical clock and bass lightness response |
 | `src/bloom.rs` | All three HDR cameras, whole-scene bloom, compositing and live bloom amount |
@@ -481,7 +481,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   song uses Neon. README lists the exact sRGB hex values. The original two-color
   palettes are removed. Background regions use the first color's hue and
   saturation with the octave lightness envelope. The dancer uses the complete
-  first color as its baseline. Every note triangle, diamond and expanding bass/drum
+  first color as its baseline. Every incoming/outgoing triangle and expanding bass/drum
   shape interpolates colors two and three in Oklab using its linear pitch position
   within the SongFormer region's lowest/highest note-on bounds. Use
   `(key - lowest) / (highest - lowest)`, clamping to 0–1; the lowest pitch maps
@@ -518,58 +518,93 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   expanding. Use closed unit outlines normalized to a common outer radius,
   including the curved heart. `shapes.circle_resolution` controls circles and
   hearts; clamp heart detail to at least 32 segments for a recognizable outline.
-- Other notes launch velocity-scaled outline triangles from random points along
-  the screen perimeter. They travel for one MIDI-derived visual beat and reach the
-  center at the note's onset, then become expanding diamonds. Arrival is
-  resolved on render frames. NoteOff does not cancel the expanding diamond.
-  `VisualSettings.shapes.triangles_enabled` and `diamonds_enabled` both default to
-  true and have separate Settings → Note shapes checkboxes. Each flag controls
-  drawing only its corresponding phase. Always consume approaches and animate
-  `NoteGeometry`, including hidden phases, so disabling triangles preserves diamond
-  onsets and hidden diamonds still expire. Re-enabling reveals still-active shapes
-  at their current progress without restarting them. Bass circles and all drum
-  shapes, including drum triangles and diamonds, continue independently.
-- Outward expansion uses independent Bevy easing settings:
-  `shapes.diamond_expansion_curve` for diamonds and `shapes.bass_expansion_curve`
-  for bass circles and drum shapes. Both default to `CircularOut` and update
-  live through separate Settings → Note shapes controls.
-  Normalize age by each shape's
-  nominal duration (`shapes.diamond_expansion_beats` = 3.4 and
-  `shapes.bass_expansion_beats` = 6.3 visual beats). Clamp sampling
-  to the unit interval, and interpolate between the start radius and
-  the shape's target. Diamonds must despawn at the duration deadline;
-  the clamped curve no longer overshoots the radius limit. Triangle approach
-  motion remains linear and keeps its MIDI onset deadline.
-  Capture the configured beat count when expansion starts (bass/drums at spawn,
-  diamonds at their onset phase). Each shape retains a shared `VisualBeatClock`
-  and uses `(beats_at_seconds(now) - beats_at_seconds(onset)) / captured_beats`
-  for progress before applying easing. Tempo changes alter expansion/fade speed
-  continuously in position, without jumping phase. Do not multiply a captured
-  seconds-per-beat value or freeze the full expansion in seconds. Beat-count
-  settings apply to new phases; in-flight triangles retain their onset deadline.
-  The default clock uses 120 BPM for directly constructed effects without MIDI.
-- All note shapes use closed Lyon stroke meshes, including approach triangles,
-  melodic diamonds, bass circles and drum polygons/hearts. `NoteOutline` requires
-  `Mesh2d`, `MeshMaterial2d<OutlineMaterial>` and `NoFrustumCulling`: shader stroke
-  extrusion extends beyond the CPU mesh bounds. Use `StrokeTessellator` with
-  `LineJoin::MiterClip` and a 4.0 miter limit, retaining sharp polygon corners while
-  bounding acute heart cusp extensions. Close paths with Lyon's `close()` so the
-  first corner receives a proper join without duplicating the first segment.
-  Store unit centerline positions and Lyon extrusion vectors separately (position
-  and UV0 attributes). The vertex shader scales centerlines using `Transform` and
-  rotates stroke offsets with normalized model axes, preserving logical-pixel
-  widths during expansion. The existing default cameras map one world unit to
-  one logical pixel. Tessellate at reference radius 4096 to avoid tiny-segment
-  degeneracy on densely sampled curves. `OutlineCache` retains one current mesh
-  per `OutlineShape`, shared across all notes. `NoteOutline::tessellation_width`
-  pins bass/drum tessellation to the configured maximum width (at least the minimum)
-  while their rendered widths taper independently. None uses the rendered width,
-  as for melodic outlines. Rebuild once when that tessellation width changes,
-  or its circle/heart resolution changes; simple polygons ignore
-  circle resolution. Replace stale entries instead of caching every width edit.
-  Expansion, stroke tapering, motion, rotation, colors and fading never rebuild/upload geometry.
-  Per-note `OutlineMaterial` uniforms carry color, absolute alpha and stroke width;
-  update only changed uniforms. Bevy's `AsBindGroup` already uses encase for uniform
+- Other notes launch velocity-scaled outline triangles from the left/right halves
+  of the screen perimeter: each vertical edge plus its half of the top and bottom
+  edges. Alternate left/right halves for each eligible approach message,
+  including simultaneous and repeated pitches. `TriangleLaunchSequence` starts
+  left on each new song entity and preserves its next side across segments,
+  pause/resume, speed changes and seeks. Skipped bass/drum or invalid-song
+  approaches do not advance it; hidden triangle phases still consume turns.
+  Capture `NoteGeometry.from_right` and `edge_percentile` at spawn. Position uses the
+  full SongFormer region's note-on pitch percentile, shared by both halves and
+  including bass and drums. Precompute one 128-key percentile table per region
+  from finite-time, nonzero-velocity NoteOn counts during loading. Repeated pitches
+  contribute per occurrence, independent of velocity; never deduplicate pitches.
+  Use tied average rank `R(key) = count_below + count_equal / 2`, then normalize
+  `(R(key) - R(lowest)) / (R(highest) - R(lowest))` to 0–1 so the lowest pitch is
+  at bottom center and highest at top center. Map the percentile to logical-pixel
+  distance along the chosen half-perimeter (`width + height`): bottom center →
+  bottom corner → vertical edge → top corner → top center. The bottom/top segments
+  each have length `width / 2`, and the vertical segment has length `height`.
+  Percentile 0.5 is the vertical edge's midpoint. Empty/single-pitch regions use 0.5,
+  independently of the editable fallback color blend. `PitchBlend` remains the
+  separate linear color mapping. Repeated SongFormer labels still start new
+  distributions; notes before the first marker have their own distribution and
+  unmarked MIDI uses the whole song.
+  Resolve by original note onset, including exact boundaries and approaches before
+  a new segment. Recompute origins against logical window size each frame,
+  preserving assigned half, pitch percentile and flight phase through
+  landscape/portrait resizing. Incoming travel lasts one MIDI-derived visual beat.
+  `shapes.incoming_movement_curve` defaults to `Linear` and is editable live via
+  Incoming movement easing. Normalize source-time progress between the captured
+  approach/onset seconds and ease it before interpolating from the perimeter to
+  the center. Curve edits preserve note-onset deadlines, launch assignment and
+  outgoing phase timing. At onset, continue as a deforming closed triangle.
+  Capture the incoming heading, base width (`sqrt(3) * triangle_size`) and
+  `shapes.outgoing_duration_beats` in `OutgoingTiming` at the transition. Keep
+  the base perpendicular to that heading while its corners spread and its nose
+  retracts along the heading. The complete shape continues past the center.
+  Retain the captured heading and initial size through resizing. Arrival is
+  resolved on render frames. NoteOff does not cancel outgoing animation.
+  `VisualSettings.shapes.triangles_enabled` and `outgoing_enabled` both default
+  true and control the incoming/outgoing drawings independently. Hidden phases
+  keep animating and expiring; re-enabling reveals their current progress.
+  Bass circles and all drum outlines continue independently.
+- Outgoing triangles use independent `shapes.outgoing_growth_curve` and
+  `outgoing_movement_curve`, both defaulting to `CircularOut`. The same growth
+  value widens the base and retracts the nose. `outgoing_nose_past_base` defaults
+  false (flatten toward the base). When enabled, `outgoing_nose_depth` sets how
+  far beyond the base the nose finishes, in multiples of the initial tip-to-base
+  distance (default 0.5, UI 0–2). These appearance settings apply live.
+  With initial radius `R = captured_base_width / sqrt(3)`, growth `g` and enabled
+  depth `d` (zero when disabled), axial scale is `R * (1 - g * (1 + d))` and the
+  axial offset is `(scale_x - R) / 2`. This pins the base plane at `-R/2` while
+  the nose retracts. A tiny signed scale floor keeps the crossing finite. Base
+  width interpolates from its captured value to at least
+  `viewport_diagonal * outgoing_end_factor` (default factor 1).
+  `outgoing_duration_beats` defaults to 3.4 beats, independent of the incoming
+  one-beat approach. Movement uses the captured heading and viewport support,
+  plus the final trailing depth `R * (0.5 + 1.5*d)`, up to four half-widths of
+  stroke miter, and `outgoing_edge_margin` (default 24px), clearing the full shape.
+  Recompute target width/exit distance on resizing without restarting the clock.
+  Retire at the captured duration deadline. `outgoing_start_stroke_width` and
+  `outgoing_end_stroke_width` independently set the initial/final logical-pixel
+  widths (both 2px by default, UI 0.5–40px), interpolated with movement progress.
+  Stroke edits apply live and leave the incoming triangle's stroke independent.
+  Bass/drum expansion uses its separate `shapes.bass_expansion_curve`
+  (`CircularOut`) and 6.3-beat duration. Each phase retains a shared
+  `VisualBeatClock` and uses elapsed musical beats divided by its captured beat
+  count. Tempo changes, pauses, hitches and completion preserve musical phase.
+  The default clock uses 120 BPM for effects constructed directly without MIDI.
+- Incoming triangles, bass circles and drum outlines use cached closed Lyon
+  stroke meshes, with `MiterClip` joins and a 4.0 miter limit. Close paths once.
+  Store centerline positions and extrusion vectors separately, at reference
+  radius 4096. The vertex shader scales centerlines and rotates extrusion without
+  scaling stroke widths. `OutlineCache` keeps one current mesh per shape; bass
+  tessellation uses the configured maximum width, incoming triangles follow
+  their stroke width, and curve resolution changes refresh only curved meshes.
+  Outgoing triangles use a shared quad instead of retessellating during growth.
+  `OutlineShape::OutgoingTriangle` ignores width/resolution in its cache key.
+  The shader derives the triangle's three current edge planes from its signed
+  model axes, evaluates a fixed-width stroke band, clips miters at four
+  half-widths and antialiases with derivatives. The reflected axial basis handles
+  nose inversion, and a tiny scale floor handles the base crossing. This retains
+  sharp joined corners without thinning strokes, per-frame mesh uploads or
+  overlapping translucent faces. Other shapes retain their Lyon shader path.
+  `NoteOutline` requires `Mesh2d`, `MeshMaterial2d<OutlineMaterial>` and
+  `NoFrustumCulling`, since shader strokes/deformation exceed CPU mesh bounds.
+  Per-note uniforms carry color, alpha, width and the analytic-triangle flag.
+  Bevy's `AsBindGroup` uses encase for uniform
   layout, as it does for the laser material. Keep notes on render layer 0, above
   the dancer/background and below the separate star camera. Bass/drum rings start
   at `VisualSettings.circle_max_stroke_width` (18 logical pixels, at least the
@@ -711,8 +746,8 @@ palette inputs. `RenderingCapabilities` limits MSAA choices to the intersection
 supported by the HDR color and 2D depth attachment formats.
 
 Appearance settings apply live. Capture timing when each animation phase starts:
-background attack seconds/lifetime beats, laser travel, bass/diamond expansion
-beats, dancer flash seconds and wipe beats. Setting edits affect future phases;
+background attack seconds/lifetime beats, laser travel, bass expansion/outgoing travel
+beats, dancer flash seconds and wipe beats. Duration edits affect future phases;
 active musical phases keep following the tempo map, preserving
 onset deadlines and the tempo-map behavior. Bass classification
 changes apply to new notes. Bass/drum sizing controls apply live independently
@@ -756,7 +791,15 @@ twelve pitch classes and ten palette identities remain fixed.
 | Start songs paused | Off | On/off; affects the next song loaded |
 | Playback speed | 1.00× | 0.25×–2.00×; live, changes pitch too |
 | Bloom amount | 0.5 / 50% | 0–100% |
-| Triangle/diamond stroke | 2 px | 0.5–20 px |
+| Triangle stroke | 2 px | 0.5–20 px |
+| Incoming movement easing | Linear | Bevy easing curves; live |
+| Outgoing starting / ending stroke | 2 px / 2 px | Independent 0.5–40 px; live |
+| Outgoing travel duration | 3.4 visual beats, independent of the triangle approach | 0.001–64 beats |
+| Outgoing growth / movement easing | CircularOut / CircularOut | Independent Bevy easing curves |
+| Outgoing base span / window diagonal | 1.0 | 0.001–4 |
+| Outgoing exit margin | 24 logical px | 0–8192 px |
+| Push nose past base | Off | On/off; live |
+| Nose depth past base | 0.5× initial tip-to-base distance | 0–2×; live |
 | Bass/drum minimum stroke | 4 px | 0.5–20 px |
 | Bass/drum maximum stroke | 18 px | Minimum stroke–40 px |
 | Minimum stroke reached by | 100% of initial-radius-to-nearest-edge travel | 1–100% |
@@ -913,7 +956,7 @@ Unit tests alone do not submit GPU passes or validate audible synchronization.
 The ignored `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
 test draws all eleven note outline meshes through the actual HDR/toolbar pipeline,
 measures translucent corners (including path closure) against straight strokes,
-checks fixed logical-pixel widths during expansion and live 12px-to-4px edits,
+checks triangle deformation/nose inversion and fixed logical-pixel widths during expansion and live 12px-to-4px edits,
 reuses bass/drum tessellations while widths change, exercises
 bloom 0%/50%/100% and portrait resizing, and verifies cache rebuild counts.
 Screenshots go to a temporary `oscili-note-meshes-*` directory. CPU tests also

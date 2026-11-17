@@ -221,19 +221,24 @@ impl Default for BackgroundSettings {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeSettings {
     pub triangles_enabled: bool,
-    pub diamonds_enabled: bool,
+    pub outgoing_enabled: bool,
     pub bass_rings_enabled: bool,
     pub bass_cutoff: u8,
     pub bass_expansion_beats: f64,
     pub bass_expansion_curve: MotionCurve,
     pub min_despawn_radius: f32,
-    pub diamond_expansion_beats: f64,
-    pub diamond_expansion_curve: MotionCurve,
+    pub incoming_movement_curve: MotionCurve,
+    pub outgoing_duration_beats: f64,
+    pub outgoing_growth_curve: MotionCurve,
+    pub outgoing_movement_curve: MotionCurve,
+    pub outgoing_nose_past_base: bool,
+    pub outgoing_nose_depth: f32,
+    pub outgoing_start_stroke_width: f32,
+    pub outgoing_end_stroke_width: f32,
     pub triangle_base_size: f32,
     pub triangle_velocity_size: f32,
-    pub diamond_start_radius: f32,
-    pub diamond_end_factor: f32,
-    pub diamond_margin: f32,
+    pub outgoing_end_factor: f32,
+    pub outgoing_edge_margin: f32,
     pub bass_start_fraction: f32,
     pub bass_end_factor: f32,
     pub circle_resolution: usize,
@@ -244,19 +249,24 @@ impl Default for ShapeSettings {
     fn default() -> Self {
         Self {
             triangles_enabled: true,
-            diamonds_enabled: true,
+            outgoing_enabled: true,
             bass_rings_enabled: true,
             bass_cutoff: 48,
             bass_expansion_beats: 6.3,
             bass_expansion_curve: MotionCurve::CircularOut,
             min_despawn_radius: 300.0,
-            diamond_expansion_beats: 3.4,
-            diamond_expansion_curve: MotionCurve::CircularOut,
+            incoming_movement_curve: MotionCurve::QuadraticIn,
+            outgoing_duration_beats: 3.4,
+            outgoing_growth_curve: MotionCurve::CircularIn,
+            outgoing_movement_curve: MotionCurve::CircularOut,
+            outgoing_nose_past_base: false,
+            outgoing_nose_depth: 0.5,
+            outgoing_start_stroke_width: 16.0,
+            outgoing_end_stroke_width: 2.0,
             triangle_base_size: 18.0,
             triangle_velocity_size: 16.0,
-            diamond_start_radius: 16.0,
-            diamond_end_factor: 0.5,
-            diamond_margin: 24.0,
+            outgoing_end_factor: 1.0,
+            outgoing_edge_margin: 24.0,
             bass_start_fraction: 0.095,
             bass_end_factor: 0.5,
             circle_resolution: 256,
@@ -616,9 +626,13 @@ fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
 
 fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     ui.checkbox(&mut s.triangles_enabled, "Enable triangles")
-        .on_hover_text("Show incoming triangles. Diamonds still appear at each note's onset.");
-    ui.checkbox(&mut s.diamonds_enabled, "Enable diamonds")
-        .on_hover_text("Show expanding diamonds at each note's onset, independently of triangles.");
+        .on_hover_text(
+            "Show incoming triangles. The outgoing animation still starts at each note's onset.",
+        );
+    ui.checkbox(&mut s.outgoing_enabled, "Enable outgoing triangles")
+        .on_hover_text(
+            "Show triangles widening and retracting their nose as they travel past the center.",
+        );
     ui.checkbox(&mut s.bass_rings_enabled, "Enable bass rings")
         .on_hover_text(
             "Show expanding bass circles and drum outlines. Dancer flashes continue independently.",
@@ -643,17 +657,47 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         0.0..=8192.0,
         " px",
     );
+    curve_control(
+        ui,
+        "Incoming movement easing",
+        &mut s.incoming_movement_curve,
+    );
     number(
         ui,
-        "Diamond expansion duration",
-        &mut s.diamond_expansion_beats,
+        "Outgoing travel duration",
+        &mut s.outgoing_duration_beats,
         0.001..=64.0,
         " beats",
     );
+    curve_control(ui, "Outgoing growth easing", &mut s.outgoing_growth_curve);
     curve_control(
         ui,
-        "Diamond expansion easing",
-        &mut s.diamond_expansion_curve,
+        "Outgoing movement easing",
+        &mut s.outgoing_movement_curve,
+    );
+    ui.checkbox(&mut s.outgoing_nose_past_base, "Push nose past base");
+    ui.add_enabled_ui(s.outgoing_nose_past_base, |ui| {
+        number(
+            ui,
+            "Nose depth past base",
+            &mut s.outgoing_nose_depth,
+            0.0..=50.0,
+            " × initial depth",
+        );
+    });
+    number(
+        ui,
+        "Outgoing starting stroke",
+        &mut s.outgoing_start_stroke_width,
+        0.5..=40.0,
+        " px",
+    );
+    number(
+        ui,
+        "Outgoing ending stroke",
+        &mut s.outgoing_end_stroke_width,
+        0.5..=40.0,
+        " px",
     );
     number(
         ui,
@@ -671,22 +715,15 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     );
     number(
         ui,
-        "Diamond starting radius",
-        &mut s.diamond_start_radius,
-        0.0..=8192.0,
-        " px",
-    );
-    number(
-        ui,
-        "Diamond end fraction of width + height",
-        &mut s.diamond_end_factor,
+        "Outgoing base span / window diagonal",
+        &mut s.outgoing_end_factor,
         0.001..=4.0,
         "",
     );
     number(
         ui,
-        "Diamond edge margin",
-        &mut s.diamond_margin,
+        "Outgoing exit margin",
+        &mut s.outgoing_edge_margin,
         0.0..=8192.0,
         " px",
     );
@@ -1168,7 +1205,7 @@ fn transport_controls(
 fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
     number(
         ui,
-        "Triangle / diamond stroke",
+        "Triangle stroke",
         &mut s.triangle_stroke_width,
         0.5..=20.0,
         " px",
@@ -1419,7 +1456,13 @@ mod tests {
         settings.shapes.min_despawn_radius = 440.0;
         settings.shapes.bass_end_factor = 0.8;
         settings.shapes.fade_margin = 20.0;
-        settings.shapes.diamond_expansion_curve = MotionCurve::QuadraticIn;
+        settings.shapes.outgoing_growth_curve = MotionCurve::QuadraticIn;
+        settings.shapes.incoming_movement_curve = MotionCurve::QuadraticIn;
+        settings.shapes.outgoing_movement_curve = MotionCurve::CubicOut;
+        settings.shapes.outgoing_nose_past_base = true;
+        settings.shapes.outgoing_nose_depth = 1.5;
+        settings.shapes.outgoing_start_stroke_width = 16.0;
+        settings.shapes.outgoing_end_stroke_width = 4.0;
         for _ in 0..3 {
             frame(&ctx, &mut panel, &mut settings, vec![]);
         }
@@ -1436,9 +1479,9 @@ mod tests {
             &ctx,
             &mut panel,
             &mut settings,
-            text_position(&output.shapes, "Enable diamonds"),
+            text_position(&output.shapes, "Enable outgoing triangles"),
         );
-        assert!(!settings.shapes.diamonds_enabled);
+        assert!(!settings.shapes.outgoing_enabled);
         let output = frame(&ctx, &mut panel, &mut settings, vec![]);
         click(
             &ctx,
@@ -1447,13 +1490,18 @@ mod tests {
             text_position(&output.shapes, "Reset category"),
         );
         assert!(settings.shapes.triangles_enabled);
-        assert!(settings.shapes.diamonds_enabled);
+        assert!(settings.shapes.outgoing_enabled);
+        assert_eq!(settings.shapes.incoming_movement_curve, MotionCurve::Linear);
         assert_eq!(
             settings.shapes.bass_expansion_curve,
             MotionCurve::CircularOut
         );
         assert_eq!(
-            settings.shapes.diamond_expansion_curve,
+            settings.shapes.outgoing_growth_curve,
+            MotionCurve::CircularOut
+        );
+        assert_eq!(
+            settings.shapes.outgoing_movement_curve,
             MotionCurve::CircularOut
         );
         assert_eq!(
