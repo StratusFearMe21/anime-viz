@@ -210,13 +210,16 @@ impl Default for BackgroundSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeSettings {
+    pub triangles_enabled: bool,
+    pub diamonds_enabled: bool,
     pub bass_cutoff: u8,
     pub bass_expansion_beats: f64,
+    pub bass_expansion_curve: MotionCurve,
     pub min_despawn_radius: f32,
     pub stroke_reaction_beats: f64,
     pub diamond_expansion_beats: f64,
+    pub diamond_expansion_curve: MotionCurve,
     pub stroke_decay_beats: f64,
-    pub expansion_curve: MotionCurve,
     pub triangle_base_size: f32,
     pub triangle_velocity_size: f32,
     pub diamond_start_radius: f32,
@@ -235,13 +238,16 @@ pub struct ShapeSettings {
 impl Default for ShapeSettings {
     fn default() -> Self {
         Self {
+            triangles_enabled: true,
+            diamonds_enabled: true,
             bass_cutoff: 48,
             bass_expansion_beats: 6.3,
+            bass_expansion_curve: MotionCurve::CircularOut,
             min_despawn_radius: 300.0,
             stroke_reaction_beats: 2.2,
             diamond_expansion_beats: 3.4,
+            diamond_expansion_curve: MotionCurve::CircularOut,
             stroke_decay_beats: 0.5,
-            expansion_curve: MotionCurve::CircularOut,
             triangle_base_size: 18.0,
             triangle_velocity_size: 16.0,
             diamond_start_radius: 16.0,
@@ -595,6 +601,10 @@ fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
 }
 
 fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
+    ui.checkbox(&mut s.triangles_enabled, "Enable triangles")
+        .on_hover_text("Show incoming triangles. Diamonds still appear at each note's onset.");
+    ui.checkbox(&mut s.diamonds_enabled, "Enable diamonds")
+        .on_hover_text("Show expanding diamonds at each note's onset, independently of triangles.");
     number(ui, "Bass pitch cutoff", &mut s.bass_cutoff, 0..=128, "");
     number(
         ui,
@@ -602,6 +612,11 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         &mut s.bass_expansion_beats,
         0.001..=64.0,
         " beats",
+    );
+    curve_control(
+        ui,
+        "Bass / drum expansion easing",
+        &mut s.bass_expansion_curve,
     );
     number(
         ui,
@@ -623,6 +638,11 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         &mut s.diamond_expansion_beats,
         0.001..=64.0,
         " beats",
+    );
+    curve_control(
+        ui,
+        "Diamond expansion easing",
+        &mut s.diamond_expansion_curve,
     );
     number(
         ui,
@@ -729,7 +749,6 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         0.0..=1.0,
         "",
     );
-    curve_control(ui, "Expansion easing", &mut s.expansion_curve);
     ui.small("Sizes and easing update live. Durations and bass classification apply to new animation phases.");
 }
 
@@ -1324,6 +1343,8 @@ mod tests {
             ..default()
         };
         settings.lasers.length = 120.0;
+        settings.shapes.bass_expansion_curve = MotionCurve::Linear;
+        settings.shapes.diamond_expansion_curve = MotionCurve::QuadraticIn;
         for _ in 0..3 {
             frame(&ctx, &mut panel, &mut settings, vec![]);
         }
@@ -1332,7 +1353,33 @@ mod tests {
             &ctx,
             &mut panel,
             &mut settings,
+            text_position(&output.shapes, "Enable triangles"),
+        );
+        assert!(!settings.shapes.triangles_enabled);
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "Enable diamonds"),
+        );
+        assert!(!settings.shapes.diamonds_enabled);
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
             text_position(&output.shapes, "Reset category"),
+        );
+        assert!(settings.shapes.triangles_enabled);
+        assert!(settings.shapes.diamonds_enabled);
+        assert_eq!(
+            settings.shapes.bass_expansion_curve,
+            MotionCurve::CircularOut
+        );
+        assert_eq!(
+            settings.shapes.diamond_expansion_curve,
+            MotionCurve::CircularOut
         );
         assert_eq!(settings.triangle_stroke_width, 2.5);
         assert_eq!(settings.lasers.length, 120.0);

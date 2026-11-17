@@ -75,7 +75,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | App/plugin composition, File menu, Full outline toggle, Settings button, status and manual BPM control |
+| `src/main.rs` | App/plugin composition, File menu, Settings button, status and manual BPM control |
 | `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Essentia/SongFormer analysis and merge orchestration |
 | `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Twelve C–B regions, dominant-note flashes, independent horizontal lasers and resizing |
@@ -365,6 +365,10 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   new song. Resize regions using the primary window's logical dimensions.
   Run the background update/draw chain after `SceneThemeSystems`. Keep it in
   the first HDR scene pass, behind the dancer/notes and included in scene bloom.
+  `VisualSettings.lasers.enabled` defaults to true and is controlled by
+  Settings → Lasers → Enable lasers. Disabling consumes pending note messages
+  without spawning and clears active lasers; re-enabling affects subsequent
+  notes only. Background pitch flashes continue independently.
   Each qualifying NoteOn also creates an independent `PitchLaser` entity and
   material, even for simultaneous/unison notes. Pitch classes 0–5 (C through F)
   shoot right in landscape and up in portrait; 6–11 (F♯ through B) shoot left
@@ -441,8 +445,17 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   the screen perimeter. They travel for one MIDI-derived visual beat and reach the
   center at the note's onset, then become expanding diamonds. Arrival is
   resolved on render frames. NoteOff does not cancel the expanding diamond.
-- Outward expansion of diamonds, bass circles and drum polygons uses the chosen
-  Bevy easing function (`shapes.expansion_curve`, default `CircularOut`).
+  `VisualSettings.shapes.triangles_enabled` and `diamonds_enabled` both default to
+  true and have separate Settings → Note shapes checkboxes. Each flag controls
+  drawing only its corresponding phase. Always consume approaches and animate
+  `NoteGeometry`, including hidden phases, so disabling triangles preserves diamond
+  onsets and hidden diamonds still expire. Re-enabling reveals still-active shapes
+  at their current progress without restarting them. Bass circles and drum
+  polygons, including triangular drum polygons, continue independently.
+- Outward expansion uses independent Bevy easing settings:
+  `shapes.diamond_expansion_curve` for diamonds and `shapes.bass_expansion_curve`
+  for bass circles and drum polygons. Both default to `CircularOut` and update
+  live through separate Settings → Note shapes controls.
   Normalize age by each shape's
   nominal duration (`shapes.diamond_expansion_beats` = 3.4 and
   `shapes.bass_expansion_beats` = 6.3 visual beats). Clamp sampling
@@ -487,7 +500,7 @@ with a 7.74-second loop. The version-2 baked clip uses
 `motion_guided_linear` interpolation with closed silhouettes, interior strokes,
 and forward/backward optical-flow correspondences including the loop seam.
 
-- Default rendering shows only the outer silhouette. **Full outline** adds hair,
+- Default rendering shows only the outer silhouette. **Settings → Dancer → Full outline** adds hair,
   face, clothing and hands. The baseline stroke is the current palette's full
   first sRGB color; before any song loads, that is Neon's cyan `#00E5FF`.
 - Scale the dancer to fit 72% of window height and 86% of window width, then
@@ -586,7 +599,7 @@ onset deadlines and the established manual-BPM behavior. Bass classification
 changes apply to new notes. Rebuild retained bass/drum geometry only when its
 resolution/side-count settings change; preserve rotation, color and alpha.
 
-The toolbar and Settings share `VisualSettings.dancer.full_outline`. Resetting
+Settings → Dancer controls `VisualSettings.dancer.full_outline`. Resetting
 Dancer or all settings resets that flag too. Category reset changes only the
 selected category; global reset restores every value, including the ten palette
 color trios. No settings are written to disk. Opening/drawing controls must not

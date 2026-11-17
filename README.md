@@ -371,6 +371,9 @@ clears them. MIDI without `loudest` markers and audio-only songs leave the
 background at the selected idle color. Reprocess older companions to add the markers. The background
 stays behind the dancer and notes, shares the scene bloom, and resizes with the window.
 
+Lasers default to enabled. Turn off **Settings → Lasers → Enable lasers** to clear
+active bolts and stop new ones. Re-enabling applies to subsequent notes.
+
 With the default direction split, each qualifying note emits a short laser from the middle of its pitch region.
 In landscape, the first six regions (**C, C♯, D, D♯, E, F**) shoot right and the
 last six (**F♯, G, G♯, A, A♯, B**) shoot left, with a random Y position per laser.
@@ -418,8 +421,10 @@ Chords still launch one shape per note.
 
 Diamonds, bass circles and drum polygons use Bevy's built-in easing functions,
 with `CircularOut` as the default: they expand quickly at first, then slow as they
-approach the edge. `shapes.expansion_curve` in `VisualSettings`
-controls the shared easing through Settings → Note shapes. `shapes.diamond_expansion_beats` and `shapes.bass_expansion_beats`
+approach the edge. Settings → Note shapes has separate **Bass / drum expansion easing**
+and **Diamond expansion easing** controls. The first controls bass circles and drum
+polygons; the second controls diamonds. Both update live and default to `CircularOut`.
+`shapes.diamond_expansion_beats` and `shapes.bass_expansion_beats`
 default to nominal expansion durations of 3.4 and 6.3 visual beats, respectively.
 Each shape captures its visual beat length when created, so BPM edits affect
 subsequent shapes without jumping an existing shape's progress. A duration of N beats lasts
@@ -430,6 +435,13 @@ radius, whichever is larger, so small windows can still reach the threshold.
 Expansion clamps at its endpoint, and completed diamonds are removed by age.
 
 Other note-ons launch outline triangles from random points along the screen perimeter. Each starts **one beat before its note**, with travel time `60 / BPM` seconds and speed calculated from its distance to the center. The triangle becomes an expanding diamond on its note's onset; the diamond outline grows until it clears the screen. Note-offs do not interrupt an expanding diamond.
+
+**Settings → Note shapes → Enable triangles** and **Enable diamonds** control the
+two phases independently; both default to enabled. Turning off triangles hides
+their incoming flight while diamonds still appear at each note's onset. Turning
+off diamonds hides only the expansion after onset. Hidden phases keep their timing,
+so re-enabling shows any still-active shapes at their current progress. Bass circles
+and drum polygons remain enabled, including triangular drum polygons.
 
 During `process`, [`tools/estimate_bpm.py`](tools/estimate_bpm.py) uses Essentia's
 [`TempoCNN`](https://essentia.upf.edu/reference/std_TempoCNN.html) with the official
@@ -577,9 +589,9 @@ for. Circle resolution and drum side-count edits rebuild active geometry while
 preserving its color and opacity.
 
 **Reset category** restores only that category, and **Reset all settings** restores
-every category, including edited palette colors and Full outline. The toolbar's
-Full outline checkbox and Dancer settings share the same value. Settings last for
-the app session; closing the application restores defaults on the next launch.
+every category, including edited palette colors and the Dancer Full outline
+setting. Settings last for the app session; closing the application restores
+defaults on the next launch.
 
 **Settings → Rendering → Bloom amount** adjusts the glow across the entire scene: the
 background and pitch regions, every note shape, star wipe and the
@@ -638,8 +650,8 @@ It fits within 72% of the window height and 86% of the window width before apply
 These fit and minimum-height values are editable in Settings → Dancer.
 Smaller windows keep that minimum size, so the dancer may extend beyond the viewport.
 
-By default, only the outer silhouette is visible. Enable **Full outline** in the top
-toolbar to add the hair, face, clothing and hand strokes. The dancer uses the
+By default, only the outer silhouette is visible. Enable **Settings → Dancer →
+Full outline** to add the hair, face, clothing and hand strokes. The dancer uses the
 current palette's first color as its baseline. Bass note-ons (including drum
 hits on MIDI channel 10) briefly raise its OKHSL lightness toward white using
 80% of the available headroom at maximum velocity, retaining hue and saturation,

@@ -460,7 +460,7 @@ fn diamond_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSett
         duration,
         settings.diamond_start_radius,
         diamond_limit_with(size, settings),
-        settings.expansion_curve,
+        settings.diamond_expansion_curve,
     )
 }
 
@@ -490,11 +490,11 @@ fn animate_geometry(
         &mut DiamondTiming,
     )>,
 ) {
+    let settings = settings.as_deref().cloned().unwrap_or_default();
     let Ok(window) = windows.single() else {
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    let settings = settings.as_deref().cloned().unwrap_or_default();
     for (entity, mut shape, mut transform, mut timing) in &mut shapes {
         let song = shape.note.song;
         let alive = advance_clock(&mut shape.clock, song, &players, time.delta_secs_f64());
@@ -626,7 +626,7 @@ fn bass_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSetting
         .max(settings.min_despawn_radius)
         .max(size.min_element() * 0.5)
         .max(start);
-    expansion_radius_with(age, duration, start, end, settings.expansion_curve)
+    expansion_radius_with(age, duration, start, end, settings.bass_expansion_curve)
 }
 
 #[cfg(test)]
@@ -655,9 +655,15 @@ fn bass_opacity(radius: f32, size: Vec2, settings: &VisualSettings) -> f32 {
     remaining * remaining * (1.0 + 2.0 * t)
 }
 
-fn draw_geometry(mut gizmos: Gizmos, shapes: Query<(&NoteGeometry, &Transform)>) {
+fn draw_geometry(
+    mut gizmos: Gizmos,
+    shapes: Query<(&NoteGeometry, &Transform)>,
+    settings: Res<VisualSettings>,
+) {
     for (shape, transform) in &shapes {
         let vertices: &[Vec2] = match shape.phase {
+            GeometryPhase::Triangle if !settings.shapes.triangles_enabled => continue,
+            GeometryPhase::Diamond if !settings.shapes.diamonds_enabled => continue,
             GeometryPhase::Triangle => &[
                 Vec2::X,
                 Vec2::new(-0.5, 0.866_025_4),
@@ -680,6 +686,136 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use std::time::Duration;
+
+    #[test]
+    fn triangle_and_diamond_visibility_are_independent_and_preserve_note_lifetimes() {
+        use bevy::gizmos::GizmoHandles;
+        use std::any::TypeId;
+
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>()
+            .init_resource::<Assets<GizmoAsset>>()
+            .init_gizmo_group::<DefaultGizmoConfigGroup>()
+            .add_message::<MidiNoteApproachEvent>()
+            .add_message::<MidiNoteEvent>()
+            .add_systems(
+                Update,
+                (
+                    spawn_geometry,
+                    spawn_bass_rings,
+                    animate_geometry,
+                    draw_geometry,
+                )
+                    .chain(),
+            );
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let mut playback = MidiPlayback::new(default());
+        playback.schedule_start(0.0);
+        let song = app.world_mut().spawn(playback).id();
+        let triangle = MidiNoteEvent {
+            song,
+            seconds: 0.5,
+            approach_seconds: 0.0,
+            ..note(60, 0)
+        };
+        let diamond = MidiNoteEvent {
+            seconds: 0.0,
+            approach_seconds: -0.5,
+            ..triangle
+        };
+        let counts = |app: &mut App| {
+            let world = app.world_mut();
+            (
+                world.query::<&NoteGeometry>().iter(world).count(),
+                world.query::<&BassPulse>().iter(world).count(),
+            )
+        };
+        let drawn_vertices = |app: &App| {
+            let world = app.world();
+            let Some(handle) = world
+                .resource::<GizmoHandles>()
+                .handles()
+                .get(&TypeId::of::<DefaultGizmoConfigGroup>())
+                .and_then(Option::as_ref)
+            else {
+                return 0;
+            };
+            world
+                .resource::<Assets<GizmoAsset>>()
+                .get(handle)
+                .unwrap()
+                .strip_positions
+                .iter()
+                .filter(|position| position.is_finite())
+                .count()
+        };
+
+        for note in [triangle, diamond] {
+            app.world_mut().write_message(MidiNoteApproachEvent(note));
+        }
+        app.update();
+        assert_eq!(counts(&mut app), (2, 0));
+        assert_eq!(drawn_vertices(&app), 9); // Four triangle and five diamond vertices.
+
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .triangles_enabled = false;
+        app.update();
+        assert_eq!(counts(&mut app), (2, 0));
+        assert_eq!(drawn_vertices(&app), 5);
+
+        // Approaches received while triangles are hidden still produce diamonds.
+        for note in [triangle, diamond] {
+            app.world_mut().write_message(MidiNoteApproachEvent(note));
+        }
+        for (key, channel) in [(36, 0), (60, DRUM_CHANNEL)] {
+            app.world_mut().write_message(MidiNoteEvent {
+                song,
+                ..note(key, channel)
+            });
+        }
+        app.update();
+        assert_eq!(counts(&mut app), (4, 2));
+        assert_eq!(drawn_vertices(&app), 10);
+
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.shapes.triangles_enabled = true;
+            settings.shapes.diamonds_enabled = false;
+        }
+        app.update();
+        assert_eq!(drawn_vertices(&app), 8);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .triangles_enabled = false;
+        app.update();
+        assert_eq!(drawn_vertices(&app), 0);
+        assert_eq!(counts(&mut app), (4, 2));
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.shapes.triangles_enabled = true;
+            settings.shapes.diamonds_enabled = true;
+        }
+        app.update();
+        assert_eq!(drawn_vertices(&app), 18);
+
+        // Hidden phases still expire rather than accumulating invisible entities.
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = false;
+        app.world_mut().despawn(song);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(2.0));
+        app.update();
+        assert_eq!(counts(&mut app), (0, 2));
+        assert_eq!(drawn_vertices(&app), 0);
+    }
 
     #[test]
     fn live_shape_size_changes_keep_an_existing_diamonds_retirement_deadline() {
@@ -1118,6 +1254,61 @@ mod tests {
             let early = bass_radius(BASS_EXPANSION_BEATS * 0.25, size) - bass_start;
             let late = bass_end - bass_radius(BASS_EXPANSION_BEATS * 0.75, size);
             assert!(early > late);
+
+            let mut settings = ShapeSettings {
+                bass_expansion_curve: MotionCurve::Linear,
+                diamond_expansion_curve: MotionCurve::QuadraticIn,
+                ..default()
+            };
+            let bass_mid = bass_radius_with(
+                BASS_EXPANSION_BEATS * 0.5,
+                size,
+                BASS_EXPANSION_BEATS,
+                &settings,
+            );
+            let diamond_mid = diamond_radius_with(
+                DIAMOND_EXPANSION_BEATS * 0.5,
+                size,
+                DIAMOND_EXPANSION_BEATS,
+                &settings,
+            );
+            assert!((bass_mid - bass_start.lerp(bass_end, 0.5)).abs() < 0.001);
+            assert!((diamond_mid - 16.0_f32.lerp(diamond_end, 0.25)).abs() < 0.001);
+
+            settings.bass_expansion_curve = MotionCurve::QuadraticIn;
+            assert_eq!(
+                diamond_radius_with(
+                    DIAMOND_EXPANSION_BEATS * 0.5,
+                    size,
+                    DIAMOND_EXPANSION_BEATS,
+                    &settings,
+                ),
+                diamond_mid
+            );
+            let bass_mid = bass_radius_with(
+                BASS_EXPANSION_BEATS * 0.5,
+                size,
+                BASS_EXPANSION_BEATS,
+                &settings,
+            );
+            assert!((bass_mid - bass_start.lerp(bass_end, 0.25)).abs() < 0.001);
+            settings.diamond_expansion_curve = MotionCurve::Linear;
+            assert_eq!(
+                bass_radius_with(
+                    BASS_EXPANSION_BEATS * 0.5,
+                    size,
+                    BASS_EXPANSION_BEATS,
+                    &settings,
+                ),
+                bass_mid
+            );
+            let diamond_mid = diamond_radius_with(
+                DIAMOND_EXPANSION_BEATS * 0.5,
+                size,
+                DIAMOND_EXPANSION_BEATS,
+                &settings,
+            );
+            assert!((diamond_mid - 16.0_f32.lerp(diamond_end, 0.5)).abs() < 0.001);
         }
     }
 

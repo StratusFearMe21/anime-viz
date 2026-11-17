@@ -112,4 +112,7 @@ The Rust `process` command reruns BPM estimation even with cached transcriptions
 and embeds the BPM as a standard Tempo meta event during merging. The shared
 high-resolution clock uses that tempo; notes and markers keep their original
 seconds. Analysis failures preserve the previous merged companion. Playback uses
-the loaded MIDI tempo, or 120 BPM when it is absent, without invoking Python.
+the first explicit MIDI tempo, doubled once for visuals when at or below 100 BPM
+(including 100 → 200 BPM), without invoking Python. Missing tempo uses 120 BPM.
+Manual visual BPM entries are used directly without doubling. These visual tempo
+choices leave the MIDI file and note/marker timestamps unchanged.
