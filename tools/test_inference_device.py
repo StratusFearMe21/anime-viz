@@ -32,19 +32,35 @@ class DevicePolicyTests(unittest.TestCase):
         self.assertEqual(policy.torch_device(torch, "sections", "cuda"), "cuda:2")
         torch.cuda.set_device.assert_called_once_with(2)
 
-    def test_free_memory_is_used_instead_of_total_and_budget_is_per_stage(self):
-        torch = self.torch([5 * policy.GIB])
-        self.assertEqual(policy.torch_device(torch, "piano", "cuda"), "cuda:0")
-        self.assertIsNone(policy.torch_device(torch, "bass", "cuda"))
-        self.assertIsNone(policy.torch_device(torch, "sections", "cuda"))
+    def test_only_songformer_is_gated_by_free_memory(self):
+        for stage in policy.STAGES:
+            with self.subTest(stage=stage):
+                torch = self.torch([0])
+                expected = None if stage == "sections" else "cuda:0"
+                self.assertEqual(policy.torch_device(torch, stage, "cuda"), expected)
 
-    def test_overrides_cannot_bypass_songformer_floor_and_bad_budgets_fail(self):
-        with patch.dict(os.environ, {"OSCILI_VRAM_GIB": '{"sections":1,"bass":2}'}):
+    def test_legacy_overrides_cannot_gate_other_stages_or_bypass_songformer_floor(self):
+        overrides = dict.fromkeys(policy.STAGES, 1024)
+        overrides["sections"] = 1
+        with patch.dict(os.environ, {"OSCILI_VRAM_GIB": json.dumps(overrides)}):
             self.assertEqual(policy.required_bytes("sections"), 8 * policy.GIB + 1)
-            self.assertEqual(policy.required_bytes("bass"), int(2.5 * policy.GIB))
-        for value in ['[]', '{"unknown":1}', '{"bass":0}', '{"bass":true}', '{"bass":NaN}']:
+            for stage in policy.STAGES:
+                if stage != "sections":
+                    with self.subTest(stage=stage):
+                        self.assertEqual(policy.required_bytes(stage), 0)
+                        self.assertEqual(policy.torch_device(self.torch([0]), stage, "cuda"), "cuda:0")
+
+    def test_songformer_override_can_raise_the_strict_memory_requirement(self):
+        with patch.dict(os.environ, {"OSCILI_VRAM_GIB": '{"sections":10}'}):
+            self.assertEqual(policy.required_bytes("sections"), 10 * policy.GIB + 1)
+            self.assertIsNone(policy.torch_device(self.torch([10 * policy.GIB]), "sections", "cuda"))
+            self.assertEqual(policy.torch_device(self.torch([10 * policy.GIB + 1]), "sections", "cuda"), "cuda:0")
+
+    def test_bad_songformer_budgets_fail(self):
+        for value in ['[]', '{"unknown":1}', '{"sections":0}', '{"sections":true}',
+                      '{"sections":NaN}', '{"sections":Infinity}', '{"sections":-1}', '{"sections":"8"}']:
             with patch.dict(os.environ, {"OSCILI_VRAM_GIB": value}), self.assertRaises(ValueError):
-                policy.required_bytes("bass")
+                policy.required_bytes("sections")
 
     def test_probe_failure_does_not_claim_no_cuda_and_visibility_is_untouched(self):
         with patch.object(policy.subprocess, "run", side_effect=FileNotFoundError):
@@ -54,13 +70,30 @@ class DevicePolicyTests(unittest.TestCase):
             self.assertEqual(policy.cuda_inventory()[0][1], 8 * policy.GIB)
             self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "1")
 
-    def test_hardware_candidates_skip_small_cuda_and_only_offer_supported_backends(self):
-        for free, expected in [(8 * policy.GIB, ["xpu", "mps", "cpu"]),
+    def test_hardware_candidates_only_apply_memory_gate_to_songformer(self):
+        for free, expected in [(0, ["xpu", "mps", "cpu"]),
+                               (8 * policy.GIB, ["xpu", "mps", "cpu"]),
                                (8 * policy.GIB + 1, ["cuda", "xpu", "mps", "cpu"])]:
             with patch.object(policy, "cuda_inventory", return_value=[("GPU-one", free, 24 * policy.GIB)]), patch.object(policy, "intel_gpu_present", return_value=True), patch.object(policy.sys, "platform", "darwin"):
                 self.assertEqual(list(policy.backend_candidates("sections")), expected)
-                self.assertEqual(list(policy.backend_candidates("drums")), ["cuda", "cpu"])
-                self.assertEqual(list(policy.backend_candidates("bpm")), ["cuda", "cpu"])
+                for stage in policy.STAGES:
+                    if stage != "sections":
+                        with self.subTest(stage=stage, free=free):
+                            expected_backends = ["cuda", "cpu"] if stage in policy.CUDA_CPU_ONLY else ["cuda", "xpu", "mps", "cpu"]
+                            self.assertEqual(list(policy.backend_candidates(stage)), expected_backends)
+
+    def test_failed_hardware_probe_defers_to_worker_and_absent_cuda_is_skipped(self):
+        for inventory, expected in [(None, ["cuda", "cpu"]), ([], ["cpu"])]:
+            with patch.object(policy, "cuda_inventory", return_value=inventory):
+                self.assertEqual(list(policy.backend_candidates("bpm")), expected)
+
+    def test_failed_runtime_memory_query_only_excludes_songformer(self):
+        for stage in policy.STAGES:
+            with self.subTest(stage=stage):
+                torch = self.torch([policy.GIB])
+                torch.cuda.mem_get_info = Mock(side_effect=RuntimeError("memory query failed"))
+                expected = None if stage == "sections" else "cuda:0"
+                self.assertEqual(policy.torch_device(torch, stage, "cuda"), expected)
 
     def test_runtime_availability_and_failed_initialization(self):
         torch = self.torch(xpu=True, mps=True)

@@ -8,29 +8,27 @@ import subprocess
 import sys
 
 GIB = 1024 ** 3
-# Conservative starting budgets, NOT measured peak usage. Activations and audio
-# length also matter, so workers must still handle an accelerator OOM.
-VRAM_GIB = {
-    "separate": 8, "piano": 4, "drums": 4, "guitar": 4, "vocals": 4,
-    "other": 4, "bass": 8, "velocity": 4, "sections": 8, "bpm": 1,
-}
+STAGES = (
+    "separate", "piano", "drums", "guitar", "vocals",
+    "other", "bass", "velocity", "sections", "bpm",
+)
+SONGFORMER_CUDA_GIB = 8
 CUDA_CPU_ONLY = {"drums", "bpm"}
 
 
 def required_bytes(stage):
+    """Only SongFormer has a CUDA free-memory requirement."""
+    if stage != "sections":
+        return 0
     overrides = json.loads(os.environ.get("OSCILI_VRAM_GIB", "{}"))
-    if not isinstance(overrides, dict) or overrides.keys() - VRAM_GIB.keys():
+    if not isinstance(overrides, dict) or overrides.keys() - set(STAGES):
         raise ValueError("OSCILI_VRAM_GIB must be a JSON object with known inference stage names")
-    for value in overrides.values():
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-            raise ValueError("OSCILI_VRAM_GIB budgets must be finite positive numbers")
-    budget = overrides.get(stage, VRAM_GIB[stage])
-    if stage == "sections":
-        # SongFormer has a mandatory STRICTLY greater than 8 GiB free rule,
-        # including when an override attempts to lower its budget.
-        return max(8 * GIB, int(budget * GIB)) + 1
-    # Leave room for the display, runtime initialization and concurrent users.
-    return int((budget + 0.5) * GIB)
+    # Accept legacy stage keys, but only the SongFormer override has an effect.
+    budget = overrides.get("sections", SONGFORMER_CUDA_GIB)
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) or budget <= 0:
+        raise ValueError("OSCILI_VRAM_GIB sections budget must be a finite positive number")
+    # Overrides cannot lower SongFormer's strict >8 GiB free rule.
+    return max(SONGFORMER_CUDA_GIB * GIB, int(budget * GIB)) + 1
 
 
 def cuda_inventory():
@@ -82,8 +80,7 @@ def backend_candidates(stage):
         yield "cuda"
     elif inventory:
         free = max(free for _, free, _ in inventory)
-        comparison = ">" if stage == "sections" else ">="
-        print(f"{stage}: skipping CUDA ({free / GIB:.1f} GiB free; need {comparison}{required / GIB:.1f} GiB including reserve)", file=sys.stderr)
+        print(f"{stage}: skipping CUDA ({free / GIB:.1f} GiB free; need >{(required - 1) / GIB:.1f} GiB)", file=sys.stderr)
     if stage not in CUDA_CPU_ONLY:
         if intel_gpu_present():
             yield "xpu"
@@ -105,17 +102,18 @@ def torch_device(torch, stage, backend):
         return None
     candidates = []
     for index in range(runtime.device_count()):
-        try:
-            if backend == "cuda":
+        free = 0
+        if backend == "cuda":
+            try:
                 free, total = runtime.mem_get_info(index)
                 print(f"{stage}: cuda:{index}: {free / GIB:.1f}/{total / GIB:.1f} GiB free/total", file=sys.stderr)
-                if free < required:
+            except RuntimeError as error:
+                print(f"{stage}: cannot query {backend}:{index}: {error}", file=sys.stderr)
+                if stage == "sections":
                     continue
-            else:
-                free = 0
-            candidates.append((free, index))
-        except RuntimeError as error:
-            print(f"{stage}: cannot query {backend}:{index}: {error}", file=sys.stderr)
+            if free < required:
+                continue
+        candidates.append((free, index))
     for _, index in sorted(candidates, key=lambda item: (-item[0], item[1])):
         device = f"{backend}:{index}"
         try:

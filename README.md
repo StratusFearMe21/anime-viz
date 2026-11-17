@@ -133,30 +133,23 @@ Incomplete or invalid model output is not promoted to the cache.
 Every inference stage runs through `tools/run_inference.py`. Its Python device
 helper queries NVIDIA free/total VRAM using `nvidia-smi`, then checks the actual
 runtime in the worker environment. A missing or failed NVIDIA query defers to
-the worker's CUDA probe. PyTorch chooses the visible CUDA device with the most
-free memory that meets that stage's budget, then tries Intel XPU, Apple MPS,
-and CPU. Unavailable backends are skipped. Each failed accelerator attempt exits
+the worker's CUDA probe. PyTorch prefers the visible CUDA device with the most
+free memory, then tries Intel XPU, Apple MPS, and CPU. Only SongFormer has a
+minimum free-memory requirement; every other stage attempts an available CUDA
+device regardless of reported VRAM, even if its memory query fails.
+Unavailable backends are skipped. Each failed accelerator attempt exits
 before retrying in a fresh process, releasing model allocations. Out-of-memory
 and unsupported accelerator-operation errors trigger fallback; audio, model,
 download, and filesystem errors still stop processing.
 
 **SongFormer requires strictly more than 8 GiB of free CUDA VRAM.** A card with
 8 GiB total VRAM cannot qualify. The same floor applies to direct SongFormer
-script calls, including an explicit `--device cuda`. Other stages start with
-these conservative estimates, plus 0.5 GiB of reserve:
-
-| Stage name | Estimated VRAM (GiB) |
-| --- | --- |
-| `separate`, `bass` | 8 |
-| `piano`, `drums`, `guitar`, `vocals`, `other`, `velocity` | 4 |
-| `bpm` | 1 |
-
-These are initial routing estimates, not measured peak requirements; audio
-length and intermediate tensors also affect memory use. Set `OSCILI_VRAM_GIB`
-to a JSON object to adjust individual budgets, for example
-`OSCILI_VRAM_GIB='{"bass":6,"sections":10}'`. The `sections` budget includes
-its reserve and requires strictly more than the chosen value; overrides cannot
-lower its mandatory 8 GiB floor. Decisions and fallback reasons go to stderr.
+script calls, including an explicit `--device cuda`. Separation, transcription,
+velocity prediction, and BPM estimation have no VRAM threshold or reserve.
+Set `OSCILI_VRAM_GIB='{"sections":10}'` to raise SongFormer's requirement to
+strictly more than 10 GiB free; overrides cannot lower its mandatory 8 GiB floor.
+Legacy entries for other stages are ignored. Actual accelerator out-of-memory
+errors still trigger fallback. Decisions and fallback reasons go to stderr.
 
 XPU detection uses Intel display adapters on Linux/Windows and is confirmed by
 PyTorch before loading a model. The dispatcher chooses the appropriate Torch
@@ -443,40 +436,74 @@ finish after playback ends, clear for a new song, adapt to the viewport, and
 share the scene bloom.
 
 With the default bass cutoff, each melodic note below MIDI key 48 / C3 launches a circle from
-the center. Percussion hits on MIDI channel 10 launch regular polygons instead,
-with `sides = drum_base_sides + MIDI key − lowest drum key in the song`
-(default base: 3). The lowest drum pitch is
-a triangle, the next semitone is a square, then a pentagon, and so on; gaps
-between pitches count too. The baseline is determined from all drum note-ons in
-the MIDI before playback. Each drum polygon gets its own random rotation about
-the center when spawned and keeps that orientation as it expands.
+the center. Percussion hits on MIDI channel 10 select an expanding outline from
+a fixed set of basic shapes:
 
-Circles and drum polygons expand outward and smoothly fade to transparent only
-after reaching both the configured minimum radius and the nearest
-screen edge. `shapes.min_despawn_radius` in
-Settings → Note shapes sets that minimum to 300 logical pixels by default, keeping rings visible
-in very wide or short windows. Every additional bass/drum note briefly thickens
-the stroke of every circle or drum polygon still expanding, then the width decays.
-Overlapping hits combine with a capped width and do not reset travel or change
-colors. `shapes.stroke_reaction_beats` sets each stroke reaction's lifetime to 2.2 visual
-beats. `shapes.stroke_decay_beats` independently sets its exponential decay scale to
-0.5 visual beats. Each hit captures its own beat length, including hits on rings
-created before a BPM edit.
-Chords still launch one shape per note.
+| MIDI key | Drum | Shape |
+| --- | --- | --- |
+| 35 | Kick | Circle |
+| 38 | Snare | Square |
+| 42 | Closed hi-hat | Triangle |
+| 46 | Open hi-hat | Trapezoid |
+| 47 | Tom | Hexagon |
+| 49 | Cymbal/crash | Pentagon |
+| 51 | Ride cymbal | Diamond |
+| Any other key | Fallback | Heart |
 
-Diamonds, bass circles and drum polygons use Bevy's built-in easing functions,
+The same drum pitch always selects the same shape across songs. Each drum shape
+gets its own random rotation at spawn and keeps that orientation as it expands.
+All outlines share a common outer radius; the diamond is a tall rhombus so it
+remains distinct from a rotated square. **Circle / heart segments** in Note shapes
+controls curved outline detail, with a minimum of 32 segments for hearts.
+
+Bass and drum shapes use velocity for both brightness and expansion distance.
+**Settings → Note shapes → Bass / drum minimum edge offset** and
+**Bass / drum maximum edge offset** set the expansion targets in logical pixels
+relative to the nearest screen edge. Negative offsets stop inside that edge;
+positive offsets extend beyond it. The defaults are **−150 px** and **−10 px**.
+Drum expansion uses the velocity's percentile rank among hits of that same MIDI
+pitch across the whole song. The quietest observed velocity selects the minimum
+offset and the strongest selects the maximum. Intermediate velocities use their
+average occurrence ranks, stretched across that range, so clustered velocities
+produce more varied sizes. Different drum pitches have independent mappings;
+identical velocities within one pitch always select the same size. A pitch with
+only one distinct velocity uses the midpoint, with no random variation.
+
+For example, if a kick occurs equally often at velocities 110, 111 and 127,
+those velocities select the minimum, midpoint and maximum offsets. In a
+1280 × 720 logical-pixel window, the nearest edge is 360 px from the center,
+giving default target radii of 210, 280 and 350 px. These targets describe each
+outline's outer centerline radius. Melodic bass retains the linear velocity
+1–127 mapping, with velocity 64 at the midpoint.
+The drum mappings are computed once while loading MIDI and stay fixed through
+the song. Active shapes retain their ranks after playback ends. Original MIDI
+velocities still control brightness; the MIDI is not modified.
+Offsets that would put the target at or past the center clamp to a 1 px radius;
+the starting radius also shrinks as needed so shapes never contract.
+The controls replace the former minimum retirement radius and diagonal end factor.
+
+Bass and drum shapes keep a constant stroke
+width throughout expansion and fading, set by **Settings → Note shapes → Bass / drum
+stroke** (12 logical pixels by default). Later bass/drum hits leave existing
+shapes' width, travel, color and rotation unchanged. Chords launch one shape per note.
+
+Melodic diamonds and expanding bass/drum shapes use Bevy's built-in easing functions,
 with `CircularOut` as the default: they expand quickly at first, then slow as they
 approach the edge. Settings → Note shapes has separate **Bass / drum expansion easing**
-and **Diamond expansion easing** controls. The first controls bass circles and drum
-polygons; the second controls diamonds. Both update live and default to `CircularOut`.
+and **Diamond expansion easing** controls. The first controls expanding bass/drum
+shapes; the second controls the melodic triangle-to-diamond phase. Both update
+live and default to `CircularOut`.
 `shapes.diamond_expansion_beats` and `shapes.bass_expansion_beats`
-default to nominal expansion durations of 3.4 and 6.3 visual beats, respectively.
+default to nominal expansion durations of 3.4 and 1.0 visual beats, respectively.
 Each shape captures its visual beat length when created, so BPM edits affect
 subsequent shapes without jumping an existing shape's progress. A duration of N beats lasts
 `N × 60 / visual BPM` seconds; at 120 BPM, each beat is half a second.
-Bass fading still depends on radius, so the quicker initial expansion reaches
-the fade band sooner. Bass expansion targets the half-diagonal or the minimum
-radius, whichever is larger, so small windows can still reach the threshold.
+Expansion offsets and resizing update active shapes without restarting their
+captured timing. Fade start/end now refer to the fraction of each shape's eased
+expansion toward its own target, defaulting to **75%/100%**. The 100% endpoint
+lets a shape reach its selected radius before disappearing. Lowering **Fade gone
+by** makes it disappear earlier along that path. Even targets inside the screen
+or clamped to a tiny radius finish fading normally.
 Expansion clamps at its endpoint, and completed diamonds are removed by age.
 
 Other note-ons launch outline triangles from random points along the screen perimeter. Each starts **one beat before its note**, with travel time `60 / BPM` seconds and speed calculated from its distance to the center. The triangle becomes an expanding diamond on its note's onset; the diamond outline grows until it clears the screen. Note-offs do not interrupt an expanding diamond.
@@ -486,7 +513,7 @@ two phases independently; both default to enabled. Turning off triangles hides
 their incoming flight while diamonds still appear at each note's onset. Turning
 off diamonds hides only the expansion after onset. Hidden phases keep their timing,
 so re-enabling shows any still-active shapes at their current progress. Bass circles
-and drum polygons remain enabled, including triangular drum polygons.
+and all drum shapes remain enabled, including drum triangles and diamonds.
 
 During `process`, [`tools/estimate_bpm.py`](tools/estimate_bpm.py) uses Essentia's
 [`TempoCNN`](https://essentia.upf.edu/reference/std_TempoCNN.html) with the official
@@ -572,26 +599,33 @@ Before any song is loaded, the idle palette defaults to Neon and can be changed
 in Settings → Palettes. Audio-only songs also start
 with a shuffled palette. The dancer's baseline is the complete first color;
 background regions use its hue and saturation with the octave-dependent
-lightness envelope described above. Triangles, diamonds, bass circles and drum
-polygons interpolate between colors two and three in **Oklab**, using the pitch
-range of their SongFormer region: `(key - lowest) / (highest - lowest)`.
-The region's lowest note uses color two and its highest uses color three.
-Ranges are precomputed when the MIDI loads from note-ons across all tracks,
-including percussion, using original onset times. Each section marker starts
-a new range, including repeated and silent sections, even when no palette wipe
+lightness envelope described above. Triangles, diamonds and expanding bass/drum
+shapes interpolate between colors two and three in **Oklab**, using each pitch's
+percentile rank within its SongFormer region. This replaces the former linear
+scaling between the lowest and highest pitch. It uses the same quantile transform
+as drum expansion: equal pitches share their average occurrence rank, and the
+lowest and highest observed ranks select colors two and three. For example,
+pitches 60, 61 and 84 occurring equally often select the low, middle and high
+colors, giving clustered pitches more distinct colors. Repeated notes count
+toward the distribution, with one vote per nonzero-velocity onset; higher MIDI
+keys stay toward the high-note color, without octave folding.
+The quantile lookups are precomputed when MIDI loads from note-ons across all
+tracks, including percussion, using original onset times. Each section marker starts
+a new distribution, including repeated and silent sections, even when no palette wipe
 occurs. A note exactly on a boundary belongs to the new region. Notes before
 the first marker form their own region; without section markers, the whole song
-shares one range. Empty or single-pitch regions use the fallback blend setting,
+shares one distribution. Empty or single-pitch regions use the fallback blend setting,
 which defaults to the midpoint.
 Approaching triangles use their future onset's region. Each shape retains this
-relative pitch position through palette changes and after playback ends.
+pitch percentile through palette changes and after playback ends.
 After interpolation and conversion to linear RGB, `velocity / 127`, multiplied
 by the configurable note-brightness gain (default 1), scales all
 three channels. This scales relative luminance without changing chromaticity
 or stroke opacity: higher velocities are brighter, and velocity 127 uses the
-full palette blend. Expansion fading controls alpha separately.
-Palette changes recolor active shapes using each note's captured relative pitch and
-velocity while preserving motion, fading and stroke reactions.
+full palette blend. Bass/drum velocity also selects the expansion distance
+described above. Expansion fading controls alpha separately.
+Palette changes recolor active shapes using each note's captured pitch percentile and
+velocity while preserving motion, fading and stroke width.
 Default palette colors live in [`src/settings.rs`](src/settings.rs);
 [`src/scene_theme.rs`](src/scene_theme.rs) resolves them during playback.
 
@@ -626,11 +660,11 @@ above. Fields show their units and enforce valid ranges.
 
 Appearance edits apply to active visuals without resetting their phase, placement
 or rotation. Timing edits apply to new animation phases: existing flashes, lasers,
-expanding shapes, stroke impulses, dancer flashes and active wipes retain their
+expanding shapes, dancer flashes and active wipes retain their
 captured timing. Bass classification applies to new notes. Manual BPM retains its
-existing behavior. Circle fade start/end default to 75%/95% of the nearest-edge
-distance, with stroke margin, minimum retirement radius and edge contact accounted
-for. Circle resolution and drum side-count edits rebuild active geometry while
+existing behavior. Bass/drum edge offsets apply live, with velocity determining
+each shape's target. Fade start/end default to 75%/100% of its eased expansion.
+Circle / heart resolution edits rebuild active curved geometry while
 preserving its color and opacity.
 
 **Reset category** restores only that category, and **Reset all settings** restores
@@ -654,7 +688,7 @@ The note and star cameras reuse the shared multisampled attachment directly,
 avoiding two full-screen MSAA writeback copies. This depends on having no
 post-processing between those cameras; bloom remains on the final camera.
 Bass/drum geometry only uploads again when its color, absolute fade opacity,
-resolution or side count changes.
+or curve resolution changes.
 
 Before the camera passes, a shader-free window clear keeps Vulkan presentation
 valid while Bevy 0.19's output pipelines compile at startup or after resizing.

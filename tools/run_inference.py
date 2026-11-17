@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one offline stage with VRAM-aware CUDA → XPU → MPS → CPU selection."""
+"""Run one offline stage with CUDA → XPU → MPS → CPU selection."""
 
 import argparse
 from contextlib import redirect_stdout
@@ -13,7 +13,7 @@ import tempfile
 import traceback
 
 from inference_device import (
-    CUDA_CPU_ONLY, VRAM_GIB, accelerator_failure, backend_candidates, torch_device,
+    CUDA_CPU_ONLY, STAGES, accelerator_failure, backend_candidates, torch_device,
 )
 
 TOOLS = Path(__file__).resolve().parent
@@ -156,7 +156,7 @@ def run_worker(stage, backend, arguments):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=VRAM_GIB, required=True)
+    parser.add_argument("--stage", choices=STAGES, required=True)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--backend", choices=("cuda", "xpu", "mps", "cpu"), default="cpu", help=argparse.SUPPRESS)
     parser.add_argument("arguments", nargs=argparse.REMAINDER)

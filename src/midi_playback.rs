@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use bevy_seedling::prelude::{Audio, AudioTime};
 
 use crate::{
-    midi::{DRUM_CHANNEL, MidiSequence, NoteKind, SongStage, TimedNote},
+    midi::{MidiSequence, NoteKind, SongStage, TimedNote},
     player::{MusicPlayerSystems, SongAudio},
 };
 
@@ -82,7 +82,6 @@ pub struct MidiPlayback {
     next: usize,
     next_approach: usize,
     next_stage: usize,
-    lowest_drum_key: Option<u8>,
     audio_start: Option<f64>,
     position: Option<f64>,
     started: bool,
@@ -93,6 +92,7 @@ pub struct MidiPlayback {
 impl MidiPlayback {
     pub fn new(mut sequence: MidiSequence) -> Self {
         sequence.ensure_pitch_ranges();
+        sequence.ensure_drum_velocity_ranks();
         let note_ends = note_end_times(&sequence.notes);
         let mut approaches: Vec<_> = sequence
             .notes
@@ -104,12 +104,6 @@ impl MidiPlayback {
         // Keep each voice's release attached while sorting simultaneous approaches.
         approaches.sort_by(|(a, _), (b, _)| a.approach_seconds.total_cmp(&b.approach_seconds));
         let (approaches, approach_ends): (Vec<_>, Vec<_>) = approaches.into_iter().unzip();
-        // Inspect the whole song so shapes do not change when a lower drum first plays.
-        let lowest_drum_key = approaches
-            .iter()
-            .filter(|note| note.channel == DRUM_CHANNEL)
-            .map(|note| note.key)
-            .min();
         Self {
             sequence,
             approaches,
@@ -118,7 +112,6 @@ impl MidiPlayback {
             next: 0,
             next_approach: 0,
             next_stage: 0,
-            lowest_drum_key,
             audio_start: None,
             position: None,
             started: false,
@@ -174,16 +167,16 @@ impl MidiPlayback {
         self.position
     }
 
-    pub fn lowest_drum_key(&self) -> Option<u8> {
-        self.lowest_drum_key
-    }
-
     pub fn is_loudest_at(&self, track: usize, seconds: f64) -> bool {
         self.sequence.is_loudest_at(track, seconds)
     }
 
     pub fn pitch_blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
         self.sequence.pitch_blend_option_at(seconds, key)
+    }
+
+    pub fn drum_expansion_blend(&self, key: u8, velocity: u8) -> Option<f32> {
+        self.sequence.drum_expansion_blend(key, velocity)
     }
 
     fn update_clock(&mut self, audio_now: Option<f64>, sampler_position: Option<f64>) {
@@ -467,44 +460,6 @@ mod tests {
                 .map(|note| note.0.end_seconds)
                 .collect::<Vec<_>>(),
             [Some(0.5), Some(1.0), Some(0.3), Some(0.4), None, Some(1.3)]
-        );
-    }
-
-    #[test]
-    fn drum_baseline_uses_all_drum_note_ons_including_later_tracks() {
-        let drum = |seconds, key, track, kind| TimedNote {
-            channel: DRUM_CHANNEL,
-            key,
-            track,
-            ..note(seconds, kind)
-        };
-        let sequence = MidiSequence {
-            bpm: None,
-            notes: vec![
-                TimedNote {
-                    key: 12,
-                    ..note(0.0, NoteKind::On)
-                },
-                drum(0.0, 51, 0, NoteKind::On),
-                drum(1.0, 20, 0, NoteKind::Off),
-                drum(2.0, 42, 1, NoteKind::On),
-                drum(100.0, 35, 2, NoteKind::On),
-            ],
-            ..default()
-        };
-        let mut playback = MidiPlayback::new(sequence);
-        assert_eq!(playback.lowest_drum_key(), Some(35));
-        playback.due_notes(2.0);
-        playback.set_visual_bpm(90.0);
-        assert_eq!(playback.lowest_drum_key(), Some(35));
-        assert_eq!(
-            MidiPlayback::new(MidiSequence {
-                bpm: None,
-                notes: vec![note(0.0, NoteKind::On)],
-                ..default()
-            })
-            .lowest_drum_key(),
-            None
         );
     }
 

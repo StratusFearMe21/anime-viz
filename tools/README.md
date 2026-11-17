@@ -23,7 +23,9 @@ uv run --project tools --extra xpu python tools/mark_song_segments.py song.flac 
 ```
 
 Retain `--extra xpu` on later uv commands to keep the XPU builds installed.
-Auto device selection tries CUDA, then XPU, then CPU.
+Auto device selection tries CUDA, then XPU, MPS, and CPU. Only SongFormer
+requires strictly more than 8 GiB of free CUDA VRAM; all other models attempt
+available CUDA without a memory threshold, retaining fallback on runtime failure.
 
 `--json` takes only the audio path and emits an array of `start`/`end`/`label`
 objects to stdout, with diagnostics on stderr. It does not open a MIDI file.
