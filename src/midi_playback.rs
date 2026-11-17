@@ -1,12 +1,15 @@
 //! Dispatch notes from the audio playhead and turn them into short-lived Bevy entities.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use bevy::prelude::*;
 use bevy_seedling::prelude::{Audio, AudioTime};
 
 use crate::{
-    midi::{MidiSequence, NoteKind, SongStage, TimedNote},
+    midi::{BeatTimeline, MidiSequence, NoteKind, SongStage, TimedNote},
     player::{MusicPlayer, MusicPlayerSystems, SongAudio},
 };
 
@@ -15,15 +18,24 @@ pub struct MidiPlaybackPlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MidiPlaybackSystems;
 
+/// Retain a song's tempo map for musical animation, including after completion.
+#[derive(Component, Clone, Debug, Default, Deref)]
+pub struct VisualBeatClock(BeatTimeline);
+
 impl Plugin for MidiPlaybackPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MusicPlayer>()
             .add_message::<MidiNoteEvent>()
             .add_message::<MidiNoteApproachEvent>()
             .add_message::<MidiSongStageEvent>()
+            .add_message::<MidiSeekEvent>()
             .add_systems(
                 Update,
-                (dispatch_notes, spawn_note_entities)
+                (
+                    reset_held_notes_on_seek,
+                    dispatch_notes,
+                    spawn_note_entities,
+                )
                     .chain()
                     .in_set(MidiPlaybackSystems)
                     .after(MusicPlayerSystems),
@@ -57,6 +69,12 @@ pub struct MidiSongStageEvent {
     pub label: String,
 }
 
+#[derive(Message, Clone, Copy, Debug)]
+pub struct MidiSeekEvent {
+    pub song: Entity,
+    pub seconds: f64,
+}
+
 impl MidiNoteEvent {
     fn from_timed(song: Entity, note: &TimedNote, end_seconds: Option<f64>) -> Self {
         Self {
@@ -76,7 +94,7 @@ impl MidiNoteEvent {
 #[derive(Component)]
 #[require(ActiveMidiNotes, Transform, Visibility)]
 pub struct MidiPlayback {
-    sequence: MidiSequence,
+    sequence: Arc<MidiSequence>,
     approaches: Vec<TimedNote>,
     note_ends: Vec<Option<f64>>,
     approach_ends: Vec<Option<f64>>,
@@ -86,14 +104,20 @@ pub struct MidiPlayback {
     audio_start: Option<f64>,
     position: Option<f64>,
     started: bool,
+    awaiting_seek: bool,
     paused: bool,
     paused_at: Option<f64>,
+    playback_speed: f64,
 }
 
 impl MidiPlayback {
     pub fn new(mut sequence: MidiSequence) -> Self {
         sequence.ensure_pitch_ranges();
         sequence.ensure_drum_velocity_ranks();
+        Self::from_shared(Arc::new(sequence))
+    }
+
+    pub fn from_shared(sequence: Arc<MidiSequence>) -> Self {
         let note_ends = note_end_times(&sequence.notes);
         let mut approaches: Vec<_> = sequence
             .notes
@@ -116,8 +140,10 @@ impl MidiPlayback {
             audio_start: None,
             position: None,
             started: false,
+            awaiting_seek: false,
             paused: false,
             paused_at: None,
+            playback_speed: 1.0,
         }
     }
 
@@ -126,8 +152,61 @@ impl MidiPlayback {
         self.position = Some(-self.preroll_seconds());
     }
 
+    pub fn shared_sequence(&self) -> Arc<MidiSequence> {
+        self.sequence.clone()
+    }
+
+    /// Reposition cursors without replaying the interval crossed by a seek.
+    pub fn seek_to(&mut self, seconds: f64) {
+        self.position = Some(seconds);
+        self.audio_start = None;
+        self.paused_at = None;
+        self.started = true;
+        self.awaiting_seek = true;
+        self.next = self
+            .sequence
+            .notes
+            .partition_point(|note| note.seconds < seconds);
+        self.next_approach = self
+            .approaches
+            .partition_point(|note| note.seconds < seconds);
+        self.next_stage = self
+            .sequence
+            .stages
+            .partition_point(|stage| stage.seconds <= seconds);
+    }
+
+    pub fn stages_through(&self, seconds: f64) -> &[SongStage] {
+        let end = self
+            .sequence
+            .stages
+            .partition_point(|stage| stage.seconds <= seconds);
+        &self.sequence.stages[..end]
+    }
+
     pub fn preroll_seconds(&self) -> f64 {
         self.sequence.preroll_seconds()
+    }
+
+    /// Preserve the remaining source-song lead-in when its wall-clock rate changes.
+    /// Once playing, the sampler remains the source of truth; never scale it again.
+    pub fn set_playback_speed(&mut self, speed: f64, audio_now: Option<f64>) {
+        if !speed.is_finite() || speed <= 0.0 || speed == self.playback_speed {
+            return;
+        }
+        let reference = if self.paused {
+            self.paused_at
+        } else {
+            audio_now
+        };
+        if !self.started
+            && let Some((reference, start)) = reference.zip(self.audio_start.as_mut())
+        {
+            let remaining = ((*start - reference) * self.playback_speed).max(0.0);
+            *start = reference + remaining / speed;
+            self.position = Some((-remaining).min(-f64::EPSILON));
+        }
+        self.playback_speed = speed;
     }
 
     pub fn set_paused(&mut self, paused: bool, audio_now: Option<f64>) {
@@ -135,6 +214,14 @@ impl MidiPlayback {
             return;
         }
         if paused {
+            if !self.started
+                && let Some((now, position)) = audio_now.zip(self.position)
+                && let Some(start) = &mut self.audio_start
+            {
+                // Freeze the last drawn position, including the fraction since
+                // its last frame, rather than skipping it when resuming.
+                *start = now + (-position).max(0.0) / self.playback_speed;
+            }
             self.paused_at = audio_now;
         } else if !self.started
             && let Some((now, pause)) = audio_now.zip(self.paused_at)
@@ -157,7 +244,7 @@ impl MidiPlayback {
     /// Existing triangles retain their arrival deadline; future ones use the new beat length.
     #[cfg(test)]
     pub fn set_visual_bpm(&mut self, bpm: f64) {
-        self.sequence.set_visual_bpm(bpm);
+        Arc::make_mut(&mut self.sequence).set_visual_bpm(bpm);
         if bpm.is_finite() && bpm > 0.0 {
             for note in &mut self.approaches {
                 note.approach_seconds = note.seconds - 60.0 / bpm;
@@ -167,6 +254,15 @@ impl MidiPlayback {
 
     pub fn position_seconds(&self) -> Option<f64> {
         self.position
+    }
+
+    pub fn visual_beat_clock(&self) -> VisualBeatClock {
+        VisualBeatClock(self.sequence.tempos.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_position(&mut self, seconds: f64) {
+        self.update_clock(None, Some(seconds));
     }
 
     pub fn bpm_at_seconds(&self, seconds: f64) -> f64 {
@@ -200,11 +296,12 @@ impl MidiPlayback {
         if let Some(position) = sampler_position {
             self.position = Some(position);
             self.started = true;
+            self.awaiting_seek = false;
         } else if !self.started
             && let Some((now, start)) = audio_now.zip(self.audio_start)
         {
             // Hold just before zero until the sampler confirms the audio actually started.
-            self.position = Some((now - start).min(-f64::EPSILON));
+            self.position = Some(((now - start) * self.playback_speed).min(-f64::EPSILON));
         }
     }
 
@@ -261,6 +358,44 @@ fn note_end_times(notes: &[TimedNote]) -> Vec<Option<f64>> {
 #[derive(Component, Default)]
 struct ActiveMidiNotes(HashMap<(usize, u8, u8), VecDeque<Entity>>);
 
+fn reset_held_notes_on_seek(
+    mut seeks: MessageReader<MidiSeekEvent>,
+    mut songs: Query<(&MidiPlayback, &mut ActiveMidiNotes)>,
+    mut commands: Commands,
+) {
+    for seek in seeks.read() {
+        let Ok((playback, mut active)) = songs.get_mut(seek.song) else {
+            continue;
+        };
+        for voices in active.0.values() {
+            for &entity in voices {
+                commands.entity(entity).try_despawn();
+            }
+        }
+        active.0.clear();
+        for (index, note) in playback
+            .sequence
+            .notes
+            .iter()
+            .enumerate()
+            .take(playback.next)
+        {
+            let end = playback.note_ends[index];
+            if note.kind == NoteKind::On && end.is_none_or(|end| end >= seek.seconds) {
+                let event = MidiNoteEvent::from_timed(seek.song, note, end);
+                let entity = commands
+                    .spawn((MidiNoteEntity { note: event }, ChildOf(seek.song)))
+                    .id();
+                active
+                    .0
+                    .entry((note.track, note.channel, note.key))
+                    .or_default()
+                    .push_back(entity);
+            }
+        }
+    }
+}
+
 /// A held MIDI note. Its parent is the song's `SamplePlayer` entity.
 #[derive(Component, Debug)]
 pub struct MidiNoteEntity {
@@ -284,6 +419,9 @@ fn dispatch_notes(
             audio_time.as_ref().map(|time| time.now().0),
             audio.position_seconds(song),
         );
+        if playback.awaiting_seek {
+            continue; // Wait for the sampler to acknowledge the seek before new onsets.
+        }
         let Some(position) = playback.position_seconds() else {
             continue;
         };
@@ -366,6 +504,111 @@ mod tests {
             velocity: 90,
             kind,
         }
+    }
+
+    #[test]
+    fn seeking_repositions_notes_approaches_and_stages_without_replaying_the_gap() {
+        let mut playback = MidiPlayback::new(MidiSequence {
+            notes: vec![
+                note(0.0, NoteKind::On),
+                note(0.5, NoteKind::Off),
+                note(1.0, NoteKind::On),
+                note(1.5, NoteKind::Off),
+                note(2.0, NoteKind::On),
+            ],
+            stages: vec![
+                SongStage {
+                    seconds: 0.0,
+                    label: "intro".into(),
+                },
+                SongStage {
+                    seconds: 1.0,
+                    label: "verse".into(),
+                },
+                SongStage {
+                    seconds: 2.0,
+                    label: "chorus".into(),
+                },
+            ],
+            ..default()
+        });
+        playback.schedule_start(20.0);
+        playback.seek_to(1.25);
+        assert_eq!(playback.position_seconds(), Some(1.25));
+        assert!(playback.ready_to_start(None));
+        assert!(playback.due_notes(1.25).is_empty());
+        assert!(playback.approaching_notes(1.25).is_empty());
+        assert!(playback.due_stages(1.25).is_empty());
+        assert_eq!(playback.stages_through(1.25).last().unwrap().label, "verse");
+        assert_eq!(playback.approaching_notes(1.5)[0].seconds, 2.0);
+        playback.seek_to(0.75);
+        assert_eq!(playback.approaching_notes(0.75)[0].seconds, 1.0);
+        assert!(playback.approaching_notes(0.75).is_empty());
+        assert_eq!(playback.due_notes(1.0)[0].kind, NoteKind::On);
+        assert_eq!(playback.due_stages(1.0)[0].label, "verse");
+        playback.seek_to(1.0);
+        assert_eq!(playback.due_notes(1.0).len(), 1);
+        assert!(playback.due_notes(1.0).is_empty());
+        assert!(playback.due_stages(1.0).is_empty()); // Theme restores the boundary stage.
+    }
+
+    #[test]
+    fn paused_seek_rebuilds_held_voices_and_releases_overlapping_notes_in_fifo_order() {
+        let mut app = app();
+        let mut playback = MidiPlayback::new(MidiSequence {
+            notes: vec![
+                note(0.0, NoteKind::On),
+                note(0.25, NoteKind::On),
+                note(1.0, NoteKind::Off),
+                note(2.0, NoteKind::Off),
+            ],
+            ..default()
+        });
+        playback.set_paused(true, None);
+        let song = app.world_mut().spawn(playback).id();
+        for (target, count) in [(0.5, 2), (1.5, 1), (1.0, 2), (0.0, 0)] {
+            app.world_mut()
+                .get_mut::<MidiPlayback>(song)
+                .unwrap()
+                .seek_to(target);
+            app.world_mut().write_message(MidiSeekEvent {
+                song,
+                seconds: target,
+            });
+            app.update();
+            assert_eq!(notes(&mut app).len(), count);
+        }
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .seek_to(1.0);
+        app.world_mut()
+            .write_message(MidiSeekEvent { song, seconds: 1.0 });
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_paused(false, None);
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(1.0);
+        app.update();
+        let held = notes(&mut app);
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            app.world()
+                .get::<MidiNoteEntity>(held[0])
+                .unwrap()
+                .note
+                .end_seconds,
+            Some(2.0)
+        );
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(2.0);
+        app.update();
+        assert!(notes(&mut app).is_empty());
     }
 
     #[test]
@@ -503,6 +746,59 @@ mod tests {
         assert!(playback.approaching_notes(0.02).is_empty());
         assert_eq!(playback.approaching_notes(0.5).len(), 1);
         assert!(playback.approaching_notes(0.5).is_empty());
+    }
+
+    #[test]
+    fn speed_changes_preserve_preroll_position_deadlines_and_launched_approaches() {
+        let mut playback = MidiPlayback::new(MidiSequence {
+            notes: vec![note(0.0, NoteKind::On), note(1.0, NoteKind::On)],
+            ..default()
+        });
+        playback.set_playback_speed(0.5, None);
+        playback.schedule_start(21.0); // Half a source second takes one real second.
+        playback.update_clock(Some(20.0), None);
+        assert_eq!(playback.position_seconds(), Some(-0.5));
+        assert_eq!(playback.approaching_notes(-0.5).len(), 1);
+        playback.update_clock(Some(20.5), None);
+        assert_eq!(playback.position_seconds(), Some(-0.25));
+        playback.set_playback_speed(2.0, Some(20.5));
+        assert_eq!(playback.position_seconds(), Some(-0.25));
+        assert!(!playback.ready_to_start(Some(20.624)));
+        assert!(playback.ready_to_start(Some(20.625)));
+        playback.update_clock(Some(20.5625), None);
+        assert_eq!(playback.position_seconds(), Some(-0.125));
+        assert!(playback.approaching_notes(-0.125).is_empty());
+        playback.update_clock(Some(20.7), Some(0.02));
+        assert_eq!(playback.due_notes(0.02).len(), 1);
+        playback.set_playback_speed(0.25, Some(21.0));
+        playback.update_clock(Some(22.0), Some(0.5));
+        // Once started, the sampler already accounts for speed. Do not scale it.
+        assert_eq!(playback.position_seconds(), Some(0.5));
+        assert!(playback.due_notes(0.5).is_empty());
+        assert_eq!(playback.approaching_notes(0.5).len(), 1);
+        assert!(playback.approaching_notes(0.5).is_empty());
+    }
+
+    #[test]
+    fn changing_speed_during_paused_preroll_keeps_the_frozen_position() {
+        let mut playback = MidiPlayback::new(MidiSequence {
+            notes: vec![note(0.0, NoteKind::On)],
+            ..default()
+        });
+        playback.schedule_start(20.0);
+        playback.update_clock(Some(19.75), None);
+        playback.set_paused(true, Some(19.8));
+        playback.set_playback_speed(0.5, Some(25.0));
+        playback.update_clock(Some(25.0), None);
+        assert_eq!(playback.position_seconds(), Some(-0.25));
+        assert!(!playback.ready_to_start(Some(25.0)));
+        playback.set_playback_speed(2.0, Some(26.0));
+        assert_eq!(playback.position_seconds(), Some(-0.25));
+        playback.set_paused(false, Some(30.0));
+        assert!(!playback.ready_to_start(Some(30.124)));
+        assert!(playback.ready_to_start(Some(30.125)));
+        playback.update_clock(Some(30.0625), None);
+        assert_eq!(playback.position_seconds(), Some(-0.125));
     }
 
     #[test]

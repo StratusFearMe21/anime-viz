@@ -1,4 +1,7 @@
-use crate::scene_theme::ScenePalette;
+use crate::{
+    player::{MusicPlayer, PlaybackProgress},
+    scene_theme::ScenePalette,
+};
 use bevy::{
     core_pipeline::tonemapping::Tonemapping, post_process::bloom::BloomCompositeMode,
     window::PresentMode, winit::UpdateMode,
@@ -19,6 +22,7 @@ impl Plugin for VisualSettingsPlugin {
 #[derive(Resource, Clone, PartialEq)]
 pub struct VisualSettings {
     pub start_songs_paused: bool,
+    pub playback_speed: f64,
     pub bloom_amount: f32,
     pub lasers: LaserSettings,
     pub rendering: RenderingSettings,
@@ -39,6 +43,7 @@ impl Default for VisualSettings {
     fn default() -> Self {
         Self {
             start_songs_paused: false,
+            playback_speed: 1.0,
             bloom_amount: 0.5,
             lasers: LaserSettings::default(),
             rendering: RenderingSettings::default(),
@@ -492,9 +497,19 @@ pub struct SettingsUi<'w> {
 }
 
 impl SettingsUi<'_> {
-    pub fn show(&mut self, context: &egui::Context) {
+    pub fn show(&mut self, context: &egui::Context, player: &mut MusicPlayer) {
         let mut values = self.values.clone();
-        show_settings_with_capabilities(context, &mut self.panel, &mut values, &self.capabilities);
+        match show_settings_with_capabilities(
+            context,
+            &mut self.panel,
+            &mut values,
+            &self.capabilities,
+            player.progress(),
+        ) {
+            Some(TransportAction::TogglePause) => player.toggle_pause(),
+            Some(TransportAction::Seek(seconds)) => player.seek_to(seconds),
+            None => {}
+        }
         self.values.set_if_neq(values);
     }
 }
@@ -1078,7 +1093,63 @@ pub fn show_settings(
     panel: &mut SettingsPanel,
     settings: &mut VisualSettings,
 ) {
-    show_settings_with_capabilities(context, panel, settings, &RenderingCapabilities::default());
+    show_settings_with_capabilities(
+        context,
+        panel,
+        settings,
+        &RenderingCapabilities::default(),
+        None,
+    );
+}
+
+#[derive(Debug, PartialEq)]
+enum TransportAction {
+    TogglePause,
+    Seek(f64),
+}
+
+fn transport_controls(
+    ui: &mut egui::Ui,
+    progress: Option<PlaybackProgress>,
+) -> Option<TransportAction> {
+    let mut action = None;
+    ui.add_enabled_ui(progress.is_some(), |ui| {
+        let progress = progress.unwrap_or(PlaybackProgress {
+            position: 0.0,
+            duration: 0.0,
+            playing: false,
+        });
+        let mut position = progress.position;
+        ui.horizontal(|ui| {
+            if ui
+                .button(if progress.playing { "Pause" } else { "Play" })
+                .clicked()
+            {
+                action = Some(TransportAction::TogglePause);
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut position, 0.0..=progress.duration.max(f64::EPSILON))
+                        .text("Position")
+                        .show_value(false),
+                )
+                .on_hover_text("Seek within the song. Paused playback stays paused.")
+                .changed()
+            {
+                action = Some(TransportAction::Seek(position));
+            }
+            let timestamp = |seconds: f64| {
+                let seconds = seconds.max(0.0) as u64;
+                format!("{}:{:02}", seconds / 60, seconds % 60)
+            };
+            ui.label(format!(
+                "{} / {}",
+                timestamp(position),
+                timestamp(progress.duration)
+            ));
+        });
+    });
+    action
 }
 fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
     number(
@@ -1110,10 +1181,21 @@ fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
 }
 
 impl VisualSettings {
+    pub fn playback_speed(&self) -> f64 {
+        if self.playback_speed.is_finite() {
+            self.playback_speed.clamp(0.25, 2.0)
+        } else {
+            1.0
+        }
+    }
+
     fn reset_category(&mut self, category: SettingsCategory) {
         let defaults = Self::default();
         match category {
-            SettingsCategory::General => self.start_songs_paused = defaults.start_songs_paused,
+            SettingsCategory::General => {
+                self.start_songs_paused = defaults.start_songs_paused;
+                self.playback_speed = defaults.playback_speed;
+            }
             SettingsCategory::Background => self.background = defaults.background,
             SettingsCategory::Lasers => self.lasers = defaults.lasers,
             SettingsCategory::Shapes => {
@@ -1142,7 +1224,9 @@ fn show_settings_with_capabilities(
     panel: &mut SettingsPanel,
     settings: &mut VisualSettings,
     capabilities: &RenderingCapabilities,
-) {
+    progress: Option<PlaybackProgress>,
+) -> Option<TransportAction> {
+    let mut action = None;
     egui::Window::new("Settings")
         .open(&mut panel.open)
         .resizable(true)
@@ -1161,6 +1245,17 @@ fn show_settings_with_capabilities(
                 .max_height((ui.available_height() - 45.0).max(120.0))
                 .show(ui, |ui| match panel.category {
                     SettingsCategory::General => {
+                        action = transport_controls(ui, progress);
+                        ui.separator();
+                        ui.add(
+                            egui::Slider::new(&mut settings.playback_speed, 0.25..=2.0)
+                                .text("Playback speed")
+                                .suffix("×")
+                                .fixed_decimals(2)
+                                .step_by(0.01),
+                        );
+                        ui.small("Applies live. Speed and pitch change together; 1.00× is normal.");
+                        ui.separator();
                         ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
                         ui.small("Applies to the next song loaded. Press Space to play or pause.");
                     }
@@ -1207,6 +1302,7 @@ fn show_settings_with_capabilities(
                 ui.small("Session only");
             });
         });
+    action
 }
 
 #[cfg(test)]
@@ -1352,6 +1448,185 @@ mod tests {
                 "drawing {} changed a value",
                 category.label()
             );
+        }
+    }
+
+    #[test]
+    fn transport_controls_seek_and_toggle_next_to_the_position_above_speed() {
+        fn run(
+            ctx: &egui::Context,
+            progress: Option<PlaybackProgress>,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, Option<TransportAction>) {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 1000.0),
+                )),
+                events,
+                ..default()
+            });
+            let action = show_settings_with_capabilities(
+                ctx,
+                &mut SettingsPanel {
+                    open: true,
+                    category: SettingsCategory::General,
+                },
+                &mut VisualSettings::default(),
+                &RenderingCapabilities::default(),
+                progress,
+            );
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            (output, action)
+        }
+        fn rail(shape: &egui::Shape, y: f32) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.width() >= 80.0
+                        && rect.rect.height() <= 10.0
+                        && (rect.rect.center().y - y).abs() < 4.0 =>
+                {
+                    Some(rect.rect)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| rail(s, y)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let progress = PlaybackProgress {
+            position: 25.0,
+            duration: 100.0,
+            playing: true,
+        };
+        let playing = Some(progress);
+        for _ in 0..3 {
+            run(&ctx, playing, vec![]);
+        }
+        let (output, action) = run(&ctx, playing, vec![]);
+        assert!(action.is_none());
+        let position = text_position(&output.shapes, "Position");
+        let button = text_position(&output.shapes, "Pause");
+        assert!((button.y - position.y).abs() < 2.0);
+        assert!(position.y < text_position(&output.shapes, "Playback speed").y);
+        text_position(&output.shapes, "0:25 / 1:40");
+        let track = output
+            .shapes
+            .iter()
+            .find_map(|s| rail(&s.shape, position.y))
+            .unwrap();
+        let click = |pos, progress| {
+            let mut actions = Vec::new();
+            for pressed in [true, false] {
+                let (_, action) = run(
+                    &ctx,
+                    progress,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                if let Some(action) = action {
+                    actions.push(action);
+                }
+            }
+            actions
+        };
+        assert_eq!(click(button, playing), [TransportAction::TogglePause]);
+        let actions = click(
+            egui::pos2(track.left() + track.width() * 0.8, track.center().y),
+            playing,
+        );
+        assert!(actions.iter().any(
+            |a| matches!(a, TransportAction::Seek(seconds) if *seconds > 70.0 && *seconds < 90.0)
+        ));
+        let paused = Some(PlaybackProgress {
+            playing: false,
+            ..progress
+        });
+        let (output, _) = run(&ctx, paused, vec![]);
+        let play = text_position(&output.shapes, "Play");
+        assert_eq!(click(play, paused), [TransportAction::TogglePause]);
+        run(&ctx, None, vec![]);
+        assert!(click(play, None).is_empty());
+        assert!(click(track.center(), None).is_empty());
+    }
+
+    #[test]
+    fn playback_slider_changes_speed_and_category_reset_preserves_other_settings() {
+        fn track(shape: &egui::Shape, y: f32) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.width() >= 80.0
+                        && rect.rect.height() <= 10.0
+                        && (rect.rect.center().y - y).abs() < 4.0 =>
+                {
+                    Some(rect.rect)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| track(s, y)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut panel = SettingsPanel {
+            open: true,
+            category: SettingsCategory::General,
+        };
+        let mut settings = VisualSettings::default();
+        settings.lasers.length = 120.0;
+        settings.start_songs_paused = true;
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, &mut settings, vec![]);
+        }
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        let label = text_position(&output.shapes, "Playback speed");
+        let rail = output
+            .shapes
+            .iter()
+            .find_map(|s| track(&s.shape, label.y))
+            .expect("visible speed slider");
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            egui::pos2(rail.left() + rail.width() * 0.9, rail.center().y),
+        );
+        assert!(settings.playback_speed > 1.0 && settings.playback_speed <= 2.0);
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "Reset category"),
+        );
+        assert_eq!(settings.playback_speed, 1.0);
+        assert!(!settings.start_songs_paused);
+        assert_eq!(settings.lasers.length, 120.0);
+    }
+
+    #[test]
+    fn playback_speed_sanitizes_nonfinite_and_out_of_range_values() {
+        for (input, expected) in [
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (-1.0, 0.25),
+            (0.0, 0.25),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (4.0, 2.0),
+        ] {
+            let settings = VisualSettings {
+                playback_speed: input,
+                ..default()
+            };
+            assert_eq!(settings.playback_speed(), expected);
         }
     }
 

@@ -252,6 +252,28 @@ game's `text::tests` filter and Q/T controls do not apply here.
   displays `Paused`. The session-only `VisualSettings.start_songs_paused` toggle
   defaults to false and applies when the next song finishes loading, including
   audio-only songs; editing it does not pause or resume the current song.
+- Settings → Playback has a session-only `VisualSettings.playback_speed` slider,
+  0.25×–2.00×, default 1.00×. It changes Seedling `PlaybackSettings.speed` live
+  for the current song, including while paused, and applies on load to both
+  MIDI-backed and audio-only songs. Clamp finite values to that range; nonfinite
+  values use 1.0. Playback-category/global reset restores 1.0. Speed and pitch
+  change together; do not add pitch-preserving processing or rewrite MIDI.
+  Keep the song entity, playback ID/cursors and source-song timestamps intact.
+- Settings → Playback has a source-time seek bar above speed, elapsed/total time,
+  and an adjacent Play/Pause button. Disable transport until a song loads. Clamp
+  seeks to the decoded sample duration; preserve pause and speed. Active seeks
+  retain the song entity. Hold paused seeks until resume so Seedling does not
+  interpret a stopped `PlayFrom::Seconds` as completion. For an actual audio seek,
+  set `PlayFrom::Seconds` and force a fresh play notification ID, reject the old
+  sampler playhead until acknowledgement, then restore `PlayFrom::Resume`.
+  Keep one loaded sample handle and shared `Arc<MidiSequence>` for finished-song
+  Play (restart at zero) and seeking without file I/O or reanalysis. Space still
+  only toggles an active song. `PlaybackProgress` reports original source seconds.
+  Broadcast `MidiSeekEvent` before MIDI dispatch. Reposition note/approach/stage
+  cursors without replaying skipped notes, restore held voices with their FIFO
+  releases, and allow exact-boundary notes to dispatch once. Clear transient
+  geometry, flashes, lasers and wipes; restore the dancer's absolute beat phase
+  and destination stage/palette while preserving an active song's palette order.
 - Companion lookup tries `.mid`, `.midi`, `.MID`, then `.MIDI` in the song's
   directory with the same basename. File I/O and expensive analysis stay off the
   render/audio thread. Playback reads BPM from MIDI and performs no tempo analysis.
@@ -306,11 +328,12 @@ Torch's download/cache mechanism. No Python or audio beat analysis runs during
 playback. This processes live-performance recordings, not live microphone input.
 
 `MidiSequence::bpm` retains the first explicit Tempo for metadata, and `tempos`
-stores a seconds-based map with integrated beat positions. Notes retain the
-original tempo-map/SMPTE/sequential timing in seconds. Approaches subtract one
-musical beat through that map, including tempo boundaries. Dancer and wipe clocks
-integrate exact beat differences across changes and frame hitches. Shapes already
-in flight retain their captured deadlines. No manual BPM control or playback-time
+stores a shared `BeatTimeline` with integrated beat positions. `VisualBeatClock`
+clones share its immutable map, keeping effect clocks valid after song removal.
+Notes retain the original tempo-map/SMPTE/sequential timing in seconds. Approaches subtract one
+musical beat through that map, including tempo boundaries. Dancer, wipes,
+expanding shapes and background fades use beat differences across tempo changes
+and frame hitches. In-flight triangles retain their captured onset deadlines. No manual BPM control or playback-time
 doubling remains. Missing tempo and audio-only songs use 120 BPM. Reprocess older
 merged files to replace their constant tempo map.
 
@@ -332,6 +355,23 @@ active, shift the audio-start deadline by the paused duration when resuming.
 After audio starts, resume from the sampler's existing playhead without seeking
 or resetting MIDI cursors. Geometry, pitch flashes and scene wipes keep using
 the frozen MIDI position. Freeze both dancer motion and bass-flash decay too.
+
+Playback speed is a sampler rate, not a second multiplier on the observed
+playhead or MIDI tempo map. Keep timing APIs in original source-song seconds.
+Convert initial preroll to real audio-clock seconds by dividing by speed.
+`MidiPlayback::set_playback_speed` rebases an unstarted deadline around the
+remaining source-song position, using the frozen pause anchor while paused.
+Do not relaunch approaches, replay notes or let rate edits bypass pause.
+After audio starts, consume the actual sampler playhead without scaling it.
+
+`MusicPlayer` retains the last played rate after completion. `PlaybackTime`
+converts real deltas to source-song deltas for finishing shapes, flashes, lasers
+and wipes. These fallback clocks use that last rate even if the idle setting is
+subsequently edited. Dancer smoothing predicts `real_delta * speed`, retaining
+its wall-time correction coefficient; dancer bass-flash decay scales by speed
+and freezes when paused. Scene ordering and playback-ID acknowledgement stay
+unchanged. Offline Beat This! tempo bounds apply to the source map, independently
+of the session playback multiplier.
 
 The update order is `MusicPlayerSystems` → `MidiPlaybackSystems` →
 `SceneThemeSystems` → background, visualizer and dancer system chains.
@@ -377,8 +417,13 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   parsed `loudest` timeline at the note's onset. Ignore NoteOffs, drum channel 9
   and notes without matching markers; do not infer dominance from velocities.
   Use a smooth attack of up to 20 ms (at most 10% of a beat), then smoothstep
-  decay to black by one captured visual beat from onset. Capture the note's
-  `seconds - approach_seconds` so future tempo changes affect future hits.
+  decay to black after the captured `background.lifetime_beats` count from onset.
+  Retain the song's shared `VisualBeatClock` and calculate elapsed musical beats
+  from the original note onset on each frame. The decay follows tempo changes
+  without jumping; do not infer seconds per beat from `approach_seconds`.
+  Capture attack seconds, capped by the next `attack_fraction` of a musical beat
+  and less than the complete lifetime. Keep the short attack in seconds, then
+  normalize the beat-based decay after the attack's musical position.
   Animate the attack and decay in OKHSL lightness. Retriggers ease from existing
   lightness toward the new octave-dependent peak while restarting the envelope,
   including lower-octave retriggers. Follow
@@ -494,10 +539,14 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   the shape's target. Diamonds must despawn at the duration deadline;
   the clamped curve no longer overshoots the radius limit. Triangle approach
   motion remains linear and keeps its MIDI onset deadline.
-  Convert original audio-second ages to beats using the note's captured
-  `seconds - approach_seconds`, with a 120 BPM fallback for invalid intervals.
-  Each shape keeps the beat length from creation; tempo changes affect new
-  shapes without changing an in-flight triangle's deadline or expansion phase.
+  Capture the configured beat count when expansion starts (bass/drums at spawn,
+  diamonds at their onset phase). Each shape retains a shared `VisualBeatClock`
+  and uses `(beats_at_seconds(now) - beats_at_seconds(onset)) / captured_beats`
+  for progress before applying easing. Tempo changes alter expansion/fade speed
+  continuously in position, without jumping phase. Do not multiply a captured
+  seconds-per-beat value or freeze the full expansion in seconds. Beat-count
+  settings apply to new phases; in-flight triangles retain their onset deadline.
+  The default clock uses 120 BPM for directly constructed effects without MIDI.
 - Bass circles and drum shapes are retained per-entity `Gizmo`/`GizmoAsset` shapes
   with unit geometry scaled by `Transform`. Use the single
   `VisualSettings.circle_stroke_width` (12 logical pixels by default) throughout
@@ -536,8 +585,9 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   Update strip alpha **absolutely** each frame, retaining RGB and NaN strip
   separators; cumulative alpha multiplication breaks live fade adjustments.
 - On a new song, clear `TransientGeometry`. After natural completion, active
-  bursts use a real-time fallback to finish. In-flight triangles stop if their
-  owning song disappears.
+  bursts advance their second-based position with real-time deltas and use their
+  retained tempo map to finish; extrapolate the final tempo beyond the map.
+  In-flight triangles stop if their owning song disappears.
 
 ## Dancer animation
 
@@ -640,8 +690,9 @@ palette inputs. `RenderingCapabilities` limits MSAA choices to the intersection
 supported by the HDR color and 2D depth attachment formats.
 
 Appearance settings apply live. Capture timing when each animation phase starts:
-background attack/lifetime, laser travel, bass/diamond expansion,
-dancer flashes and active wipes. Timing edits affect future phases, preserving
+background attack seconds/lifetime beats, laser travel, bass/diamond expansion
+beats, dancer flash seconds and wipe beats. Setting edits affect future phases;
+active musical phases keep following the tempo map, preserving
 onset deadlines and the tempo-map behavior. Bass classification
 changes apply to new notes. Velocity expansion offsets apply live without
 restarting shape clocks. Rebuild retained circle/heart geometry only when its
@@ -681,6 +732,7 @@ twelve pitch classes and ten palette identities remain fixed.
 | Original setting | Default | UI bounds |
 | --- | --- | --- |
 | Start songs paused | Off | On/off; affects the next song loaded |
+| Playback speed | 1.00× | 0.25×–2.00×; live, changes pitch too |
 | Bloom amount | 0.5 / 50% | 0–100% |
 | Triangle/diamond stroke | 2 px | 0.5–20 px |
 | Bass/drum stroke | 12 px | 0.5–20 px |
@@ -796,7 +848,10 @@ intervals, deterministic ties, drum/vocal exclusion and invalid audio. Backgroun
 cover onset-time selection, octave mapping/OKHSL lightness, hue/saturation retention, simultaneous octaves,
 attack/beat decay, retriggers, independent laser directions/heights/timing/colors/lifecycles,
 completion/reset, background layers and resizing; parser tests cover grouped markers,
-same-time notes, tempo maps, SMPTE and sequential timing. Beat-tracker tests exercise the real DBN minimum tempo and mock neural inference
+same-time notes, tempo maps, SMPTE and sequential timing. Musical animation tests
+cover fractional/off-beat spans, faster/slower tempos, hitches, pauses, retained
+beat-count settings and effect completion after the song entity is removed.
+Beat-tracker tests exercise the real DBN minimum tempo and mock neural inference
 without model downloads. MIDI tests cover beat-map rounding/drift, changing tempos
 and preserved event seconds. Run the real tracker on sample audio after configuration changes.
 
@@ -853,6 +908,18 @@ test forces a single-sampler pool and verifies replay starts at zero without
 consuming the previous song's playhead or skipping its opening MIDI note.
 Run it with the required nightly flags/features and `-- --ignored --exact
 --nocapture`; it requires a working native audio device.
+
+The ignored `player::tests::native_speed_changes_keep_audio_playhead_and_midi_synchronized`
+test uses generated silent audio and MIDI to verify real 0.5×/2× sample playhead
+rates, speed changes while paused, scaled preroll, source-time MIDI dispatch
+without duplicates, live/paused forward/backward seeks and restart after natural
+completion. Active seeks and pause/resume keep the song entity. Run it with the same
+nightly flags/features and `-- --ignored --exact --nocapture`; it requires native
+audio-device access. Unit tests also cover the speed slider/reset, finite bounds,
+load/live settings for audio-only/MIDI songs, paused preroll rebasing, dancer
+prediction at all supported rates and the last-rate completion clock.
+Transport tests exercise the seek bar and Play/Pause button, disabled controls,
+original audio duration, cursor rebasing, and overlapping held-voice releases.
 
 The root contains source media and example songs/MIDI pairs (`anime-dancing.mp4`,
 `Shakah [7XgE1qprmeo].flac/.mid`, `kryos.flac/.mid`, and

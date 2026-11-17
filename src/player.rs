@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use bevy::{
     asset::LoadState,
@@ -8,7 +11,7 @@ use bevy::{
 };
 use bevy_egui::input::EguiWantsInput;
 use bevy_seedling::{
-    firewheel::nodes::sampler::{PlaybackState, SamplerState},
+    firewheel::nodes::sampler::{PlayFrom, PlaybackState, SamplerState},
     node::AudioState,
     pool::Sampler,
     prelude::{Audio, AudioSample, AudioTime, DurationSeconds, PlaybackSettings, SamplePlayer},
@@ -16,7 +19,7 @@ use bevy_seedling::{
 
 use crate::{
     midi::{self, MidiLoadResult, NoteKind},
-    midi_playback::MidiPlayback,
+    midi_playback::{MidiPlayback, MidiSeekEvent},
     settings::VisualSettings,
 };
 
@@ -28,6 +31,7 @@ pub struct MusicPlayerSystems;
 impl Plugin for MusicPlayerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MusicPlayer>()
+            .add_message::<MidiSeekEvent>()
             .init_resource::<VisualSettings>()
             .init_resource::<ButtonInput<KeyCode>>()
             .add_systems(
@@ -67,6 +71,49 @@ struct CurrentSong {
     visual_bpm: f64,
     tempo_source: &'static str,
     paused: bool,
+    playback_speed: f64,
+    sample: Handle<AudioSample>,
+    sequence: Option<Arc<midi::MidiSequence>>,
+    duration_seconds: f64,
+    position_seconds: f64,
+    requested_seek: Option<f64>,
+    audio_seek: Option<f64>,
+    seek_issued: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackProgress {
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+}
+
+type SongPlaybackData = (
+    &'static mut PlaybackSettings,
+    Option<&'static mut MidiPlayback>,
+    Option<&'static Sampler>,
+);
+
+#[derive(SystemParam)]
+struct PlaybackControl<'w, 's> {
+    songs: Query<'w, 's, SongPlaybackData, With<Song>>,
+    samplers: Query<'w, 's, &'static AudioState<SamplerState>>,
+    commands: Commands<'w, 's>,
+    seeks: MessageWriter<'w, MidiSeekEvent>,
+}
+
+/// Advance effects in source-song seconds when the sampler is no longer present.
+/// While playing, effects continue to read the sampler's actual source position.
+#[derive(SystemParam)]
+pub struct PlaybackTime<'w> {
+    real: Res<'w, Time<Real>>,
+    player: Option<Res<'w, MusicPlayer>>,
+}
+
+impl PlaybackTime<'_> {
+    pub fn delta_seconds(&self) -> f64 {
+        self.real.delta_secs_f64() * self.player.as_ref().map_or(1.0, |p| p.playback_speed())
+    }
 }
 
 #[derive(Component)]
@@ -114,6 +161,40 @@ impl MusicPlayer {
     pub fn tempo(&self) -> Option<(f64, &'static str)> {
         let song = self.current.as_ref()?;
         Some((song.visual_bpm, song.tempo_source))
+    }
+
+    pub fn playback_speed(&self) -> f64 {
+        self.current
+            .as_ref()
+            .map_or(1.0, |song| song.playback_speed)
+    }
+
+    pub fn progress(&self) -> Option<PlaybackProgress> {
+        let song = self.current.as_ref()?;
+        Some(PlaybackProgress {
+            position: song.position_seconds,
+            duration: song.duration_seconds,
+            playing: song.entity.is_some() && !song.paused,
+        })
+    }
+
+    pub fn toggle_pause(&mut self) {
+        if let Some(song) = &mut self.current {
+            if song.entity.is_some() {
+                song.paused = !song.paused;
+            } else {
+                song.paused = false;
+                song.requested_seek = Some(0.0);
+            }
+        }
+    }
+
+    pub fn seek_to(&mut self, seconds: f64) {
+        if seconds.is_finite()
+            && let Some(song) = &mut self.current
+        {
+            song.requested_seek = Some(seconds.clamp(0.0, song.duration_seconds));
+        }
     }
 
     pub(crate) fn update_midi_tempo(&mut self, entity: Entity, bpm: f64) {
@@ -179,11 +260,10 @@ fn toggle_playback(
     mut player: ResMut<MusicPlayer>,
 ) {
     if keys.just_pressed(KeyCode::Space)
+        && player.song_entity().is_some()
         && !ui_input.is_some_and(|input| input.wants_any_keyboard_input())
-        && let Some(song) = &mut player.current
-        && song.entity.is_some()
     {
-        song.paused = !song.paused;
+        player.toggle_pause();
     }
 }
 
@@ -220,6 +300,7 @@ fn play_loaded_song(
     server: Res<AssetServer>,
     audio_time: Option<Res<Time<Audio>>>,
     settings: Res<VisualSettings>,
+    samples: Res<Assets<AudioSample>>,
 ) {
     let Some(mut pending) = player.pending.take() else {
         return;
@@ -239,10 +320,23 @@ fn play_loaded_song(
                 commands.entity(entity).try_despawn();
             }
 
+            let playback_speed = settings.playback_speed();
+            let duration_seconds = samples.get(&pending.sample).map_or(0.0, |sample| {
+                let data = sample.get();
+                data.len_frames() as f64
+                    / f64::from(
+                        data.sample_rate()
+                            .unwrap_or(sample.original_sample_rate())
+                            .get(),
+                    )
+            });
             let mut song = commands.spawn((
                 Song,
                 Name::new(song_name(&pending.path)),
-                SamplePlayer::new(pending.sample),
+                SamplePlayer::new(pending.sample.clone()),
+                PlaybackSettings::default()
+                    .with_speed(playback_speed)
+                    .with_playback(false),
             ));
             let visual_bpm = midi_bpm.unwrap_or(120.0);
             let tempo_source = if midi_bpm.is_some() {
@@ -254,6 +348,7 @@ fn play_loaded_song(
                 "Visual tempo: {visual_bpm:.1} BPM ({tempo_source}); one beat = {:.3}s",
                 60.0 / visual_bpm
             );
+            let mut sequence = None;
             let midi_status = match pending.midi.take().expect("MIDI load task completed") {
                 Ok(Some(companion)) => {
                     let count = companion
@@ -269,11 +364,13 @@ fn play_loaded_song(
                         companion.path.display()
                     );
                     let mut playback = MidiPlayback::new(companion.sequence);
+                    sequence = Some(playback.shared_sequence());
+                    playback.set_playback_speed(playback_speed, None);
                     if let Some(time) = &audio_time {
-                        let start = time.delay(DurationSeconds(playback.preroll_seconds()));
+                        let start = time
+                            .delay(DurationSeconds(playback.preroll_seconds() / playback_speed));
                         playback.schedule_start(start.0);
                     }
-                    song.insert(PlaybackSettings::default().with_playback(false));
                     song.insert(playback);
                     status
                 }
@@ -292,6 +389,14 @@ fn play_loaded_song(
                 visual_bpm,
                 tempo_source,
                 paused: settings.start_songs_paused,
+                playback_speed,
+                sample: pending.sample,
+                sequence,
+                duration_seconds,
+                position_seconds: 0.0,
+                requested_seek: None,
+                audio_seek: None,
+                seek_issued: false,
             });
         }
         LoadState::Failed(error) => {
@@ -304,33 +409,128 @@ fn play_loaded_song(
 }
 
 fn update_song_playback(
-    player: Res<MusicPlayer>,
+    mut player: ResMut<MusicPlayer>,
     audio_time: Option<Res<Time<Audio>>>,
-    mut songs: Query<(&mut PlaybackSettings, Option<&mut MidiPlayback>), With<Song>>,
+    control: PlaybackControl,
+    configuration: Res<VisualSettings>,
 ) {
-    let Some(current) = &player.current else {
+    let Some(current) = &mut player.current else {
         return;
     };
+    let PlaybackControl {
+        mut songs,
+        samplers,
+        mut commands,
+        mut seeks,
+    } = control;
+    if current.entity.is_none()
+        && let Some(target) = current.requested_seek.take()
+    {
+        let mut entity = commands.spawn((
+            Song,
+            Name::new(song_name(&current.path)),
+            SamplePlayer::new(current.sample.clone()),
+            PlaybackSettings::default()
+                .with_speed(configuration.playback_speed())
+                .with_playback(false),
+        ));
+        if let Some(sequence) = &current.sequence {
+            let mut playback = MidiPlayback::from_shared(sequence.clone());
+            playback.seek_to(target);
+            playback.set_playback_speed(configuration.playback_speed(), None);
+            playback.set_paused(current.paused, None);
+            current.visual_bpm = playback.bpm_at_seconds(target);
+            entity.insert(playback);
+        }
+        let song = entity.id();
+        current.entity = Some(song);
+        current.position_seconds = target;
+        current.playback_speed = configuration.playback_speed();
+        current.audio_seek = Some(target);
+        current.seek_issued = false;
+        seeks.write(MidiSeekEvent {
+            song,
+            seconds: target,
+        });
+        return;
+    }
     let Some(entity) = current.entity else {
         return;
     };
-    let Ok((mut settings, playback)) = songs.get_mut(entity) else {
+    let Ok((mut settings, mut playback, sampler)) = songs.get_mut(entity) else {
         return;
     };
     let audio_now = audio_time.as_ref().map(|time| time.now().0);
-    let ready = if let Some(mut playback) = playback {
+    if let Some(target) = current.requested_seek.take() {
+        if let Some(playback) = playback.as_mut() {
+            playback.seek_to(target);
+            current.visual_bpm = playback.bpm_at_seconds(target);
+        }
+        current.position_seconds = target;
+        current.audio_seek = Some(target);
+        current.seek_issued = false;
+        seeks.write(MidiSeekEvent {
+            song: entity,
+            seconds: target,
+        });
+    }
+    let speed = configuration.playback_speed();
+    if current.playback_speed != speed {
+        current.playback_speed = speed;
+    }
+    if settings.speed != speed {
+        settings.speed = speed;
+    }
+    let ready = if let Some(playback) = playback.as_mut() {
         playback.set_paused(current.paused, audio_now);
+        playback.set_playback_speed(speed, audio_now);
         playback.ready_to_start(audio_now)
     } else {
         true
     };
     let play = !current.paused && ready;
+    if current.paused {
+        if settings.play_from != PlayFrom::Resume {
+            settings.play_from = PlayFrom::Resume;
+        }
+        current.seek_issued = false;
+    } else if let Some(target) = current.audio_seek
+        && !current.seek_issued
+    {
+        settings.play_from = PlayFrom::Seconds(target);
+        settings.play(); // New ID prevents consuming the pre-seek sampler state.
+        current.seek_issued = true;
+    }
     if play != *settings.play {
         if play {
             settings.play();
         } else {
             settings.pause();
         }
+    }
+    if let Some(sampler) = sampler
+        && *settings.play
+        && let Ok(state) = samplers.get(sampler.sampler())
+        && state.0.playback_state_and_id() == (PlaybackState::Playing, settings.play.id())
+    {
+        current.position_seconds = sampler
+            .try_playhead_seconds()
+            .map_or(current.position_seconds, |position| {
+                position.0.clamp(0.0, current.duration_seconds)
+            });
+        current.audio_seek = None;
+        current.seek_issued = false;
+        if settings.play_from != PlayFrom::Resume {
+            settings.play_from = PlayFrom::Resume;
+        }
+    }
+    if current.paused
+        && let Some(playback) = playback
+    {
+        current.position_seconds = playback
+            .position_seconds()
+            .unwrap_or(current.position_seconds)
+            .max(0.0);
     }
 }
 
@@ -340,6 +540,7 @@ fn track_completion(mut player: ResMut<MusicPlayer>, songs: Query<(), With<Song>
         && !songs.contains(entity)
     {
         current.entity = None;
+        current.position_seconds = current.duration_seconds;
     }
 }
 
@@ -446,6 +647,246 @@ mod tests {
             .unwrap()
             .entity
             .unwrap()
+    }
+
+    #[test]
+    fn seek_preserves_pause_and_speed_and_finished_transport_reuses_loaded_assets() {
+        let fixture = Fixture::new();
+        for with_midi in [false, true] {
+            let path = fixture.wav(
+                if with_midi {
+                    "seek midi.wav"
+                } else {
+                    "seek audio.wav"
+                },
+                &vec![0; 48_000 * 4],
+            );
+            if with_midi {
+                fs::write(path.with_extension("mid"), b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0").unwrap();
+            }
+            let mut app = fixture.app();
+            app.add_plugins(crate::midi_playback::MidiPlaybackPlugin);
+            {
+                let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                settings.start_songs_paused = true;
+                settings.playback_speed = 1.5;
+            }
+            select(&mut app, Some(path));
+            let song = current_entity(&app);
+            let sample = app
+                .world()
+                .get::<SamplePlayer>(song)
+                .unwrap()
+                .sample
+                .clone();
+            assert_eq!(
+                app.world()
+                    .resource::<MusicPlayer>()
+                    .progress()
+                    .unwrap()
+                    .duration,
+                4.0
+            );
+            app.world_mut().resource_mut::<MusicPlayer>().seek_to(0.25);
+            app.update();
+            assert_eq!(current_entity(&app), song);
+            assert!(app.world().resource::<MusicPlayer>().is_paused());
+            assert_eq!(
+                app.world()
+                    .resource::<MusicPlayer>()
+                    .progress()
+                    .unwrap()
+                    .position,
+                0.25
+            );
+            assert!(!*app.world().get::<PlaybackSettings>(song).unwrap().play);
+            assert_eq!(
+                app.world().get::<PlaybackSettings>(song).unwrap().play_from,
+                PlayFrom::Resume
+            );
+            if with_midi {
+                assert_eq!(
+                    app.world()
+                        .get::<MidiPlayback>(song)
+                        .unwrap()
+                        .position_seconds(),
+                    Some(0.25)
+                );
+                let mut held = app
+                    .world_mut()
+                    .query::<&crate::midi_playback::MidiNoteEntity>();
+                assert_eq!(held.iter(app.world()).count(), 1);
+            }
+            app.world_mut().resource_mut::<MusicPlayer>().toggle_pause();
+            app.update();
+            let settings = app.world().get::<PlaybackSettings>(song).unwrap();
+            assert!(*settings.play);
+            assert_eq!(settings.speed, 1.5);
+            assert_eq!(settings.play_from, PlayFrom::Seconds(0.25));
+            app.world_mut().resource_mut::<MusicPlayer>().seek_to(-3.0);
+            app.update();
+            assert_eq!(
+                app.world()
+                    .resource::<MusicPlayer>()
+                    .progress()
+                    .unwrap()
+                    .position,
+                0.0
+            );
+            app.world_mut().despawn(song);
+            app.update();
+            assert_eq!(
+                app.world()
+                    .resource::<MusicPlayer>()
+                    .progress()
+                    .unwrap()
+                    .position,
+                4.0
+            );
+            app.world_mut().resource_mut::<MusicPlayer>().toggle_pause();
+            app.update();
+            app.update();
+            let restarted = current_entity(&app);
+            assert_ne!(restarted, song);
+            assert_eq!(
+                app.world().get::<SamplePlayer>(restarted).unwrap().sample,
+                sample
+            );
+            assert_eq!(
+                app.world()
+                    .get::<PlaybackSettings>(restarted)
+                    .unwrap()
+                    .speed,
+                1.5
+            );
+            assert_eq!(
+                app.world()
+                    .get::<PlaybackSettings>(restarted)
+                    .unwrap()
+                    .play_from,
+                PlayFrom::Seconds(0.0)
+            );
+            assert_eq!(
+                app.world().get::<MidiPlayback>(restarted).is_some(),
+                with_midi
+            );
+        }
+    }
+
+    #[test]
+    fn speed_applies_on_load_and_live_without_replacing_the_song_even_when_paused() {
+        let fixture = Fixture::new();
+        for with_midi in [false, true] {
+            let mut app = fixture.app();
+            app.init_resource::<Time<Audio>>();
+            let path = fixture.song(if with_midi {
+                "speed midi.wav"
+            } else {
+                "speed audio.wav"
+            });
+            if with_midi {
+                fs::write(path.with_extension("mid"), b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0").unwrap();
+            }
+            {
+                let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                settings.start_songs_paused = true;
+                settings.playback_speed = 0.5;
+            }
+            select(&mut app, Some(path));
+            let song = current_entity(&app);
+            let sample = app
+                .world()
+                .get::<SamplePlayer>(song)
+                .unwrap()
+                .sample
+                .clone();
+            assert_eq!(
+                app.world().get::<PlaybackSettings>(song).unwrap().speed,
+                0.5
+            );
+            assert!(!*app.world().get::<PlaybackSettings>(song).unwrap().play);
+            if with_midi {
+                let playback = app.world().get::<MidiPlayback>(song).unwrap();
+                assert_eq!(playback.position_seconds(), Some(-0.5));
+            }
+            app.world_mut()
+                .resource_mut::<VisualSettings>()
+                .playback_speed = 2.0;
+            app.update();
+            assert_eq!(current_entity(&app), song);
+            assert_eq!(
+                app.world().get::<SamplePlayer>(song).unwrap().sample,
+                sample
+            );
+            assert_eq!(
+                app.world().get::<PlaybackSettings>(song).unwrap().speed,
+                2.0
+            );
+            assert!(!*app.world().get::<PlaybackSettings>(song).unwrap().play);
+            assert_eq!(app.world().resource::<MusicPlayer>().playback_speed(), 2.0);
+            if with_midi {
+                assert_eq!(
+                    app.world()
+                        .get::<MidiPlayback>(song)
+                        .unwrap()
+                        .position_seconds(),
+                    Some(-0.5)
+                );
+            }
+            press_space(&mut app);
+            // With MIDI the visual lead-in is still pending; audio-only starts immediately.
+            if !with_midi {
+                assert!(*app.world().get::<PlaybackSettings>(song).unwrap().play);
+            }
+            assert_eq!(
+                app.world().get::<PlaybackSettings>(song).unwrap().speed,
+                2.0
+            );
+        }
+    }
+
+    #[test]
+    fn finishing_visuals_advance_at_the_last_played_speed() {
+        use bevy::ecs::system::RunSystemOnce;
+        let fixture = Fixture::new();
+        let mut app = fixture.app();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .playback_speed = 0.5;
+        select(&mut app, Some(fixture.song("tail speed.wav")));
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.2));
+        let delta = app
+            .world_mut()
+            .run_system_once(|time: PlaybackTime| time.delta_seconds())
+            .unwrap();
+        assert!((delta - 0.1).abs() < 1e-9);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .playback_speed = 2.0;
+        app.update();
+        let song = current_entity(&app);
+        app.world_mut().despawn(song);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<MusicPlayer>()
+                .song_entity()
+                .is_none()
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .playback_speed = 0.25;
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.2));
+        let delta = app
+            .world_mut()
+            .run_system_once(|time: PlaybackTime| time.delta_seconds())
+            .unwrap();
+        assert!((delta - 0.4).abs() < 1e-9);
     }
 
     fn press_space(app: &mut App) {
@@ -771,6 +1212,302 @@ mod tests {
             .dancer
             .full_outline = std::env::var_os("OSCILI_BENCHMARK_FULL_OUTLINE").is_some();
         assert!(app.run().is_success());
+    }
+
+    #[test]
+    #[ignore = "requires a working native audio device"]
+    fn native_speed_changes_keep_audio_playhead_and_midi_synchronized() {
+        #[derive(Resource, Default)]
+        struct Observed(Vec<(NoteKind, u8, f64)>);
+
+        let fixture = Fixture::new();
+        let path = fixture.wav("native speed.wav", &vec![0; 48_000 * 8]);
+        use midly::{
+            Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
+        };
+        let mut track = vec![TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::Tempo(500_000.into())),
+        }];
+        for (delta, key, on) in [
+            (0, 60, true),
+            (480, 60, false),
+            (480, 64, true),
+            (480, 64, false),
+        ] {
+            track.push(TrackEvent {
+                delta: delta.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: if on {
+                        MidiMessage::NoteOn {
+                            key: key.into(),
+                            vel: 100.into(),
+                        }
+                    } else {
+                        MidiMessage::NoteOff {
+                            key: key.into(),
+                            vel: 0.into(),
+                        }
+                    },
+                },
+            });
+        }
+        track.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        Smf {
+            header: Header::new(Format::SingleTrack, Timing::Metrical(480.into())),
+            tracks: vec![track],
+        }
+        .save(path.with_extension("mid"))
+        .unwrap();
+        let mut app = fixture.app();
+        app.add_plugins((
+            bevy::transform::TransformPlugin,
+            bevy_seedling::SeedlingPlugins,
+            crate::midi_playback::MidiPlaybackPlugin,
+        ))
+        .init_resource::<Observed>()
+        .add_systems(
+            Update,
+            (|mut events: MessageReader<crate::midi_playback::MidiNoteEvent>,
+              mut observed: ResMut<Observed>| {
+                observed.0.extend(
+                    events
+                        .read()
+                        .map(|note| (note.kind, note.key, note.seconds)),
+                );
+            })
+            .after(crate::midi_playback::MidiPlaybackSystems),
+        );
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.start_songs_paused = true;
+            settings.playback_speed = 0.5;
+        }
+        app.finish();
+        app.cleanup();
+        select(&mut app, Some(path));
+        let song = current_entity(&app);
+        let pump = |app: &mut App, seconds: f64| {
+            let end = Instant::now() + Duration::from_secs_f64(seconds);
+            while Instant::now() < end {
+                app.update();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let position = |app: &App| {
+            app.world()
+                .get::<Sampler>(song)
+                .unwrap()
+                .try_playhead_seconds()
+                .unwrap()
+                .0
+        };
+        pump(&mut app, 0.1);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .playback_speed = 2.0;
+        pump(&mut app, 0.1);
+        assert!(!app.world().get::<Sampler>(song).unwrap().is_playing());
+        assert_eq!(
+            app.world()
+                .get::<MidiPlayback>(song)
+                .unwrap()
+                .position_seconds(),
+            Some(-0.5)
+        );
+        press_space(&mut app);
+        pump(&mut app, 0.12);
+        assert!(!app.world().get::<Sampler>(song).unwrap().is_playing());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app.world().get::<Sampler>(song).unwrap().is_playing() {
+            assert!(
+                Instant::now() < deadline,
+                "speed-adjusted preroll never started audio"
+            );
+            pump(&mut app, 0.01);
+        }
+        pump(&mut app, 0.06);
+        let before = position(&app);
+        let started = Instant::now();
+        pump(&mut app, 0.45);
+        let elapsed = started.elapsed().as_secs_f64();
+        let fast_advance = position(&app) - before;
+        assert!(
+            (fast_advance - elapsed * 2.0).abs() < 0.12,
+            "2x advanced {fast_advance}s in {elapsed}s"
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .playback_speed = 0.5;
+        pump(&mut app, 0.06);
+        let before = position(&app);
+        let started = Instant::now();
+        pump(&mut app, 0.45);
+        let elapsed = started.elapsed().as_secs_f64();
+        let slow_advance = position(&app) - before;
+        assert!(
+            (slow_advance - elapsed * 0.5).abs() < 0.07,
+            "0.5x advanced {slow_advance}s in {elapsed}s"
+        );
+        let midi_position = app
+            .world()
+            .get::<MidiPlayback>(song)
+            .unwrap()
+            .position_seconds()
+            .unwrap();
+        assert!((midi_position - position(&app)).abs() < 0.04);
+        press_space(&mut app);
+        pump(&mut app, 0.12);
+        let frozen = position(&app);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .playback_speed = 1.5;
+        pump(&mut app, 0.12);
+        assert_eq!(position(&app), frozen);
+        assert!(!app.world().get::<Sampler>(song).unwrap().is_playing());
+        press_space(&mut app);
+        pump(&mut app, 0.3);
+        assert!(position(&app) > frozen + 0.25 && position(&app) < frozen + 0.65);
+        assert_eq!(current_entity(&app), song);
+        let observed = &app.world().resource::<Observed>().0;
+        for (key, seconds) in [(60, 0.0), (64, 1.0)] {
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter(|&&(kind, k, time)| kind == NoteKind::On && k == key && time == seconds)
+                    .count(),
+                1
+            );
+        }
+        // A live seek must replace the playback ID before reading a pooled
+        // sampler again, and keep source-time MIDI aligned at the same speed.
+        let old_id = app.world().get::<PlaybackSettings>(song).unwrap().play.id();
+        app.world_mut().resource_mut::<MusicPlayer>().seek_to(4.0);
+        app.update();
+        assert_ne!(
+            app.world().get::<PlaybackSettings>(song).unwrap().play.id(),
+            old_id
+        );
+        assert_eq!(
+            app.world()
+                .get::<MidiPlayback>(song)
+                .unwrap()
+                .position_seconds(),
+            Some(4.0)
+        );
+        pump(&mut app, 0.15);
+        assert!(
+            (4.05..4.4).contains(&position(&app)),
+            "live seek: {}",
+            position(&app)
+        );
+        app.update(); // Compare clocks in a fresh frame rather than after the pump's sleep.
+        assert!(
+            (app.world()
+                .get::<MidiPlayback>(song)
+                .unwrap()
+                .position_seconds()
+                .unwrap()
+                - position(&app))
+            .abs()
+                < 0.04,
+            "seek clocks: MIDI {:?}, sampler {}",
+            app.world()
+                .get::<MidiPlayback>(song)
+                .unwrap()
+                .position_seconds(),
+            position(&app)
+        );
+
+        app.world_mut().resource_mut::<MusicPlayer>().toggle_pause();
+        pump(&mut app, 0.1);
+        app.world_mut().resource_mut::<MusicPlayer>().seek_to(0.75);
+        pump(&mut app, 0.15);
+        assert!(!app.world().get::<Sampler>(song).unwrap().is_playing());
+        assert_eq!(
+            app.world()
+                .get::<MidiPlayback>(song)
+                .unwrap()
+                .position_seconds(),
+            Some(0.75)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<MusicPlayer>()
+                .progress()
+                .unwrap()
+                .position,
+            0.75
+        );
+        app.world_mut().resource_mut::<MusicPlayer>().toggle_pause();
+        pump(&mut app, 0.3);
+        assert!(
+            (1.0..1.4).contains(&position(&app)),
+            "paused seek resume: {}",
+            position(&app)
+        );
+        let observed = &app.world().resource::<Observed>().0;
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|&&(kind, key, _)| kind == NoteKind::On && key == 60)
+                .count(),
+            1
+        );
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|&&(kind, key, _)| kind == NoteKind::On && key == 64)
+                .count(),
+            2
+        );
+        app.world_mut().resource_mut::<MusicPlayer>().seek_to(0.1);
+        pump(&mut app, 0.15);
+        assert!(
+            (0.15..0.5).contains(&position(&app)),
+            "backward live seek: {}",
+            position(&app)
+        );
+        assert_eq!(current_entity(&app), song);
+        assert_eq!(
+            app.world().get::<PlaybackSettings>(song).unwrap().speed,
+            1.5
+        );
+
+        // Natural completion retains loaded audio/MIDI for the transport Play button.
+        app.world_mut().resource_mut::<MusicPlayer>().seek_to(7.9);
+        pump(&mut app, 0.3);
+        assert!(
+            app.world()
+                .resource::<MusicPlayer>()
+                .song_entity()
+                .is_none()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<MusicPlayer>()
+                .progress()
+                .unwrap()
+                .position,
+            8.0
+        );
+        app.world_mut().resource_mut::<MusicPlayer>().toggle_pause();
+        pump(&mut app, 0.2);
+        let restarted = current_entity(&app);
+        let resumed = app
+            .world()
+            .get::<MidiPlayback>(restarted)
+            .unwrap()
+            .position_seconds()
+            .unwrap();
+        assert!((0.05..0.6).contains(&resumed), "restart: {resumed}");
+        println!(
+            "Native speed/seek check passed: 2x {fast_advance:.3}s, 0.5x {slow_advance:.3}s; live/paused seeks, backward seeks and restart stay synchronized"
+        );
     }
 
     #[test]

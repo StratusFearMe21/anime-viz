@@ -13,8 +13,8 @@ use palette::{FromColor, LinSrgb, Mix, Oklab, Srgb};
 use rand::{Rng, seq::SliceRandom};
 
 use crate::{
-    midi_playback::{MidiPlayback, MidiPlaybackSystems, MidiSongStageEvent},
-    player::MusicPlayer,
+    midi_playback::{MidiPlayback, MidiPlaybackSystems, MidiSeekEvent, MidiSongStageEvent},
+    player::{MusicPlayer, PlaybackTime},
     settings::{PaletteSettings, TransitionSettings, VisualSettings},
 };
 
@@ -228,7 +228,7 @@ impl Plugin for SceneThemePlugin {
             .add_systems(Startup, setup_star)
             .add_systems(
                 Update,
-                (update_theme, draw_star)
+                (reset_on_seek, update_theme, draw_star)
                     .chain()
                     .in_set(SceneThemeSystems)
                     .after(MidiPlaybackSystems),
@@ -273,6 +273,35 @@ impl Default for StageTheme {
 }
 
 impl StageTheme {
+    /// Snap to the destination stage without replaying wipes crossed by a seek.
+    fn seek_to(
+        &mut self,
+        seconds: f64,
+        stages: &[crate::midi::SongStage],
+        palette: &mut ScenePalette,
+    ) {
+        self.stage = None;
+        self.wipes.clear();
+        self.clock = seconds;
+        *palette = self.palette_order[0];
+        let Some(song) = self.song else {
+            return;
+        };
+        for stage in stages {
+            self.stage(
+                &MidiSongStageEvent {
+                    song,
+                    seconds: stage.seconds,
+                    label: stage.label.clone(),
+                },
+                *palette,
+            );
+            if let Some(wipe) = self.wipes.pop_front() {
+                *palette = wipe.target;
+            }
+        }
+    }
+
     #[cfg(test)]
     fn sync_song(&mut self, song: Option<Entity>, palette: &mut ScenePalette, rng: &mut impl Rng) {
         self.sync_song_with(song, palette, rng, &PaletteSettings::default());
@@ -422,11 +451,36 @@ impl StageTheme {
     }
 }
 
+fn reset_on_seek(
+    mut seeks: MessageReader<MidiSeekEvent>,
+    player: Res<MusicPlayer>,
+    playbacks: Query<&MidiPlayback>,
+    mut theme: ResMut<StageTheme>,
+    mut palette: ResMut<ScenePalette>,
+    settings: Res<VisualSettings>,
+) {
+    for seek in seeks
+        .read()
+        .filter(|seek| Some(seek.song) == player.song_entity())
+    {
+        theme.sync_song_with(
+            Some(seek.song),
+            &mut palette,
+            &mut rand::rng(),
+            &settings.palettes,
+        );
+        let stages = playbacks
+            .get(seek.song)
+            .map_or(&[][..], |playback| playback.stages_through(seek.seconds));
+        theme.seek_to(seek.seconds, stages, &mut palette);
+    }
+}
+
 fn update_theme(
     player: Res<MusicPlayer>,
     playbacks: Query<&MidiPlayback>,
     mut stages: MessageReader<MidiSongStageEvent>,
-    time: Res<Time<Real>>,
+    time: PlaybackTime,
     mut theme: ResMut<StageTheme>,
     mut palette: ResMut<ScenePalette>,
     configuration: (Option<Res<VisualSettings>>, Local<ScenePalette>),
@@ -454,7 +508,7 @@ fn update_theme(
     let clock = if let Some(playback) = theme.song.and_then(|song| playbacks.get(song).ok()) {
         playback.position_seconds().unwrap_or(theme.clock)
     } else {
-        theme.clock + time.delta_secs_f64()
+        theme.clock + time.delta_seconds()
     };
     let bpm = player.tempo().map_or(120.0, |(bpm, _)| bpm);
     let playback = theme.song.and_then(|song| playbacks.get(song).ok());
@@ -711,6 +765,45 @@ mod tests {
             &mut StdRng::seed_from_u64(42),
         );
         (theme, palette)
+    }
+
+    #[test]
+    fn seeking_restores_stage_colors_in_both_directions_without_replaying_wipes_or_reshuffling() {
+        let (mut theme, mut palette) = song_theme();
+        let order = theme.palette_order;
+        let playback = MidiPlayback::new(crate::midi::MidiSequence {
+            stages: [
+                (0.0, "silent"),
+                (0.5, "intro"),
+                (1.0, "verse"),
+                (1.25, "verse"),
+                (1.5, "silent"),
+                (2.0, "chorus"),
+            ]
+            .into_iter()
+            .map(|(seconds, label)| crate::midi::SongStage {
+                seconds,
+                label: label.into(),
+            })
+            .collect(),
+            ..default()
+        });
+        theme.seek_to(2.0, playback.stages_through(2.0), &mut palette);
+        assert_eq!(palette, order[2]);
+        assert_eq!(theme.stage.as_deref(), Some("chorus"));
+        assert!(theme.wipes.is_empty());
+        theme.stage(&event(2.5, "chorus"), palette);
+        assert!(theme.wipes.is_empty());
+        theme.stage(&event(3.0, "verse"), palette);
+        assert_eq!(theme.wipes.front().unwrap().target, order[3]);
+        theme.seek_to(0.75, playback.stages_through(0.75), &mut palette);
+        assert_eq!(palette, order[0]);
+        assert_eq!(theme.stage.as_deref(), Some("intro"));
+        assert!(theme.wipes.is_empty());
+        assert_eq!(theme.clock, 0.75);
+        theme.seek_to(0.0, playback.stages_through(0.0), &mut palette);
+        assert!(theme.stage.is_none());
+        assert_eq!(theme.palette_order, order);
     }
 
     #[test]

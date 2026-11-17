@@ -5,6 +5,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
@@ -35,7 +36,7 @@ pub struct TimedNote {
     pub kind: NoteKind,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MidiSequence {
     pub notes: Vec<TimedNote>,
     pub loudest: Vec<LoudestTracks>,
@@ -44,7 +45,47 @@ pub struct MidiSequence {
     pub drum_velocity_ranks: DrumVelocityRanks,
     /// First explicit MIDI tempo, in BPM; absent when the file has no tempo event.
     pub bpm: Option<f64>,
-    pub tempos: Vec<SongTempo>,
+    pub tempos: BeatTimeline,
+}
+
+/// Immutable song timing shared by playback and effects that outlive the song entity.
+/// Parsing builds this before sharing it; effect clones retain only an Arc.
+#[derive(Debug, Clone, Default)]
+pub struct BeatTimeline(Arc<Vec<SongTempo>>);
+
+impl BeatTimeline {
+    pub fn bpm_at_seconds(&self, seconds: f64) -> f64 {
+        let index = self
+            .0
+            .partition_point(|p| p.seconds <= seconds)
+            .saturating_sub(1);
+        self.0.get(index).map_or(120.0, |p| p.bpm)
+    }
+
+    pub fn beats_at_seconds(&self, seconds: f64) -> f64 {
+        let index = self
+            .0
+            .partition_point(|p| p.seconds <= seconds)
+            .saturating_sub(1);
+        self.0.get(index).map_or(seconds * 2.0, |p| {
+            p.beat + (seconds - p.seconds) * p.bpm / 60.0
+        })
+    }
+
+    pub fn seconds_at_beat(&self, beat: f64) -> f64 {
+        let index = self.0.partition_point(|p| p.beat <= beat).saturating_sub(1);
+        self.0
+            .get(index)
+            .map_or(beat * 0.5, |p| p.seconds + (beat - p.beat) * 60.0 / p.bpm)
+    }
+
+    pub fn elapsed_beats(&self, start: f64, now: f64) -> f64 {
+        self.beats_at_seconds(now) - self.beats_at_seconds(start)
+    }
+
+    pub fn seconds_for_beats(&self, start: f64, beats: f64) -> f64 {
+        self.seconds_at_beat(self.beats_at_seconds(start) + beats) - start
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,7 +214,7 @@ impl MergedTempoMap {
 }
 
 /// Simultaneous `loudest` markers replace the selected tracks until the next change.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LoudestTracks {
     pub seconds: f64,
     pub tracks: Vec<usize>,
@@ -186,11 +227,11 @@ pub struct SongStage {
 }
 
 /// Cached pitch quantiles for each SongFormer interval on the original audio clock.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RegionPitchRanges(Vec<PitchRegion>);
 
 /// Whole-song expansion ranks per drum pitch, initialized on the loading task.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DrumVelocityRanks(Option<BTreeMap<u8, [f32; 128]>>);
 
 /// Map average occurrence ranks onto 0–1, sharing one result for tied values.
@@ -251,7 +292,7 @@ impl DrumVelocityRanks {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PitchRegion {
     seconds: f64,
     quantiles: Option<[f32; 128]>,
@@ -838,39 +879,33 @@ impl MidiSequence {
     }
 
     pub fn bpm_at_seconds(&self, seconds: f64) -> f64 {
-        let index = self
-            .tempos
-            .partition_point(|p| p.seconds <= seconds)
-            .saturating_sub(1);
-        self.tempos.get(index).map_or(120.0, |p| p.bpm)
+        self.tempos.bpm_at_seconds(seconds)
     }
 
     pub fn beats_at_seconds(&self, seconds: f64) -> f64 {
-        let index = self
-            .tempos
-            .partition_point(|p| p.seconds <= seconds)
-            .saturating_sub(1);
-        self.tempos.get(index).map_or(seconds * 2.0, |p| {
-            p.beat + (seconds - p.seconds) * p.bpm / 60.0
-        })
+        self.tempos.beats_at_seconds(seconds)
     }
 
     pub fn seconds_at_beat(&self, beat: f64) -> f64 {
-        let index = self
-            .tempos
-            .partition_point(|p| p.beat <= beat)
-            .saturating_sub(1);
-        self.tempos
-            .get(index)
-            .map_or(beat * 0.5, |p| p.seconds + (beat - p.beat) * 60.0 / p.bpm)
+        self.tempos.seconds_at_beat(beat)
     }
 
     fn push_tempo(&mut self, seconds: f64, bpm: f64) {
         let beat = self.beats_at_seconds(seconds);
-        if self.tempos.last().is_some_and(|p| p.seconds == seconds) {
-            self.tempos.pop();
+        let tempos = Arc::make_mut(&mut self.tempos.0);
+        if tempos.last().is_some_and(|p| p.seconds == seconds) {
+            tempos.pop();
         }
-        self.tempos.push(SongTempo { seconds, bpm, beat });
+        tempos.push(SongTempo { seconds, bpm, beat });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_tempos(changes: &[(f64, f64)]) -> Self {
+        let mut sequence = Self::default();
+        for &(seconds, bpm) in changes {
+            sequence.push_tempo(seconds, bpm);
+        }
+        sequence
     }
 
     pub fn preroll_seconds(&self) -> f64 {
@@ -1199,6 +1234,21 @@ mod tests {
         assert_eq!(sequence.bpm_at_seconds(0.5), 200.0);
         assert_eq!(sequence.bpm_at_seconds(0.8), 100.0);
         assert!((sequence.seconds_at_beat(3.0) - 1.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn retained_beat_timeline_counts_fractional_spans_preroll_and_the_tail() {
+        let timeline = MidiSequence::with_test_tempos(&[(0.0, 120.0), (0.5, 240.0), (1.0, 90.0)])
+            .tempos
+            .clone();
+        // The sequence is gone, but its timing remains usable by final effects.
+        assert!((timeline.elapsed_beats(0.25, 0.75) - 1.5).abs() < 1e-12);
+        assert!((timeline.elapsed_beats(0.25, 1.2) - 2.8).abs() < 1e-12);
+        assert!((timeline.seconds_for_beats(0.25, 3.4) - 1.35).abs() < 1e-12);
+        assert!((timeline.elapsed_beats(0.25, 1.6) - 3.4).abs() < 1e-12);
+        assert!((timeline.elapsed_beats(-0.5, 0.0) - 1.0).abs() < 1e-12);
+        assert!((timeline.elapsed_beats(2.0, 4.0) - 3.0).abs() < 1e-12);
+        assert_eq!(BeatTimeline::default().elapsed_beats(1.0, 2.0), 2.0);
     }
 
     fn event(delta: u32, kind: TrackEventKind<'static>) -> TrackEvent<'static> {

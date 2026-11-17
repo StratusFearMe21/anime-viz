@@ -247,7 +247,7 @@ fn toolbar(
 
     // egui takes mutable values even when no control changes. Only notify the
     // rendering systems when the user actually edits a setting.
-    settings.show(context);
+    settings.show(context, &mut player);
 
     Ok(())
 }

@@ -41,6 +41,28 @@ keyboard focus. Enable **Settings → Playback → Start songs paused** to load 
 songs paused, then press Space to begin. This setting defaults to off, lasts for
 the session, and does not change the current song's playback state.
 
+**Settings → Playback** has a seek bar above the speed control, with a
+**Play/Pause** button alongside it and elapsed/total song time. Drag or click
+the bar to jump forward or backward. Seeking keeps the current speed and paused
+state, clears old visual effects, and aligns MIDI, the dancer and scene colors
+with the new position. Times refer to the original recording at every speed.
+After the song finishes, Play restarts it; the bar can also restart from another
+position. Controls are disabled until a song is loaded.
+
+**Settings → Playback → Playback speed** changes music and visuals live from
+**0.25× to 2.00×**, defaulting to **1.00×**. Pitch changes with speed: 0.5× is
+half speed and an octave lower; 2× is double speed and an octave higher. The
+setting also applies to subsequently loaded songs and lasts for the session.
+Playback-category and global resets restore normal speed. Changing it while
+paused keeps the song paused and applies the new rate on resume.
+
+MIDI timestamps and tempo maps stay on the original song clock. Visuals follow
+the sampler's actual position, so changing speed needs no song reprocessing and
+does not restart the song or replay notes. Preroll preserves its remaining
+musical distance when speed changes; finishing animations retain the last played
+speed after the audio ends. Second-based visual envelopes follow playback speed,
+while the dancer's clock correction keeps its wall-time smoothing scale.
+
 The first build compiles the engine and takes considerably longer than subsequent builds.
 
 Use the explicit command above so the required compiler flags are applied.
@@ -401,11 +423,13 @@ do not trigger flashes.
 Selection is checked at the note's onset, including markers at
 the same time, so slow render frames do not apply a later selection to old notes.
 
-By default, a flash rises over at most 20 ms, capped at 10% of its captured beat, and smoothly
-fades to black by one visual beat after its onset. Settings → Background controls
-attack, lifetime, brightness and layout. Each flash captures its envelope timing
-using the MIDI tempo map;
-future tempo changes affect future flashes. Repeated notes ease from the region's
+By default, a flash rises over at most 20 ms, capped at the next 10% of a
+musical beat, and smoothly fades to black after one musical beat from onset.
+Settings → Background controls attack, lifetime, brightness and layout. Each flash captures its lifetime in
+beats and its short attack in seconds. After the attack, fade progress follows
+the MIDI tempo map on every frame, speeding up or slowing down with the music
+without jumping in brightness. Lifetime and attack edits apply to new flashes.
+Repeated notes ease from the region's
 current lightness to the new note's octave-dependent peak, then fade in OKHSL
 lightness to black while retaining hue and saturation.
 Flashes follow the sampler clock and
@@ -500,9 +524,16 @@ shapes; the second controls the melodic triangle-to-diamond phase. Both update
 live and default to `CircularOut`.
 `shapes.diamond_expansion_beats` and `shapes.bass_expansion_beats`
 default to nominal expansion durations of 3.4 and 1.0 visual beats, respectively.
-Each shape captures its visual beat length when created, so tempo changes affect
-subsequent shapes without jumping an existing shape's progress. A duration of N beats lasts
-`N × 60 / visual BPM` seconds; at 120 BPM, each beat is half a second.
+Each expansion captures its configured beat count when the phase starts. On every
+frame, progress is the musical beats elapsed since the note onset divided by
+that captured count, followed by the chosen easing curve. For example, a
+3.4-beat diamond speeds up and slows down with MIDI tempo changes while its size
+stays continuous. It reaches the end of expansion after exactly 3.4 musical beats;
+bass/drum fading follows that same eased progress. Duration-setting edits apply
+to new phases. At a steady 120 BPM, 3.4 beats still take 1.7 seconds.
+Active effects retain a shared copy of the song's tempo map, so final effects
+continue correctly after completion using real-time advancement and the map's
+final tempo. Pausing freezes their sampler position and musical progress.
 Expansion offsets and resizing update active shapes without restarting their
 captured timing. Fade start/end now refer to the fraction of each shape's eased
 expansion toward its own target, defaulting to **75%/100%**. The 100% endpoint
@@ -511,7 +542,10 @@ by** makes it disappear earlier along that path. Even targets inside the screen
 or clamped to a tiny radius finish fading normally.
 Expansion clamps at its endpoint, and completed diamonds are removed by age.
 
-Other note-ons launch outline triangles from random points along the screen perimeter. Each starts **one beat before its note**, with travel time `60 / BPM` seconds and speed calculated from its distance to the center. The triangle becomes an expanding diamond on its note's onset; the diamond outline grows until it clears the screen. Note-offs do not interrupt an expanding diamond.
+Other note-ons launch outline triangles from random points along the screen
+perimeter. Each starts **one musical beat before its note**, with the launch
+timestamp calculated through the tempo map. Travel remains linear in seconds
+so each triangle reaches the center at its original note onset. The triangle becomes an expanding diamond on its note's onset; the diamond outline grows until it clears the screen. Note-offs do not interrupt an expanding diamond.
 
 **Settings → Note shapes → Enable triangles** and **Enable diamonds** control the
 two phases independently; both default to enabled. Turning off triangles hides
@@ -547,15 +581,15 @@ uv run --project tools --extra xpu --locked python tools/track_beats.py path/to/
 ```
 
 Playback follows every companion MIDI tempo change. Note approaches span one
-musical beat through the tempo map; the dancer and scene wipes integrate beats
-across changes, including frames that cross multiple changes. Shapes already in
-flight keep their arrival deadlines. The bottom toolbar has no BPM adjustment.
+musical beat through the tempo map; the dancer, scene wipes, expanding shapes
+and background fades integrate beats across changes, including frame hitches.
+In-flight triangles keep their arrival deadlines. The bottom toolbar has no BPM adjustment.
 Audio-only songs use 120 BPM.
 
 The top and bottom toolbars hide in fullscreen and return when you leave it.
 An open Settings panel also hides during fullscreen and returns afterward.
 
-Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. The final diamonds and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
+Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock at the selected playback speed, and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. The final diamonds and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
 
 Replaying or replacing a song starts its visuals from the beginning. MIDI and
 dancer updates wait for the audio sampler to acknowledge the new playback, so a
@@ -660,9 +694,9 @@ above. Fields show their units and enforce valid ranges.
 Appearance edits apply to active visuals without resetting their phase, placement
 or rotation. Timing edits apply to new animation phases: existing flashes, lasers,
 expanding shapes, dancer flashes and active wipes retain their
-captured timing. Bass classification applies to new notes. Manual BPM retains its
-existing behavior. Bass/drum edge offsets apply live, with velocity determining
-each shape's target. Fade start/end default to 75%/100% of its eased expansion.
+captured beat counts or second-based timings. Active beat-based effects continue
+to follow MIDI tempo changes. Bass classification applies to new notes. Bass/drum
+edge offsets apply live, with velocity determining each shape's target. Fade start/end default to 75%/100% of its eased expansion.
 Circle / heart resolution edits rebuild active curved geometry while
 preserving its color and opacity.
 
@@ -750,7 +784,8 @@ No video decoder or image-processing library runs in the engine; the baked asset
 embedded into the executable. Interpolation evaluates directly from the baked vector
 correspondence on each frame. The animation clock smooths audio buffer updates at the
 render rate while staying anchored to the sampler. The correction scale is
-0.08 seconds; frames lasting 0.1 seconds or more catch up directly to the sampler.
+0.08 real seconds; its prediction uses the selected playback speed. Frames lasting
+0.1 seconds or more catch up directly to the sampler.
 
 The source dance is **120 BPM**. Playback speed follows the local MIDI tempo
 relative to 120 BPM. The loop lasts 7.74 seconds at its original speed. Dance

@@ -13,8 +13,10 @@ use palette::{FromColor, Okhsl, Srgb};
 
 use crate::{
     midi::{DRUM_CHANNEL, NoteKind},
-    midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
-    player::MusicPlayer,
+    midi_playback::{
+        MidiNoteEvent, MidiPlayback, MidiPlaybackSystems, MidiSeekEvent, VisualBeatClock,
+    },
+    player::{MusicPlayer, PlaybackTime},
     scene_theme::{ScenePalette, SceneThemeSystems},
     settings::{BackgroundSettings, LayoutMode, VisualSettings},
 };
@@ -32,6 +34,7 @@ impl Plugin for PitchBackgroundPlugin {
             .add_systems(
                 Update,
                 (
+                    reset_on_seek,
                     update_flashes,
                     draw_background,
                     spawn_lasers,
@@ -45,6 +48,25 @@ impl Plugin for PitchBackgroundPlugin {
 }
 
 const PITCH_CLASSES: usize = 12;
+
+fn reset_on_seek(
+    mut seeks: MessageReader<MidiSeekEvent>,
+    player: Res<MusicPlayer>,
+    mut flashes: ResMut<PitchFlashes>,
+    lasers: Query<Entity, With<PitchLaser>>,
+    mut commands: Commands,
+) {
+    let mut sought = false;
+    for seek in seeks.read() {
+        sought |= Some(seek.song) == player.song_entity();
+    }
+    if sought {
+        flashes.hits.fill(None);
+        for entity in &lasers {
+            commands.entity(entity).try_despawn();
+        }
+    }
+}
 #[cfg(test)]
 const ATTACK_SECONDS: f64 = 0.02;
 /// Starting OKHSL lightness at middle C, before octave scaling and scene bloom.
@@ -283,38 +305,48 @@ impl PitchLaser {
 #[derive(Component)]
 struct BackgroundStrip(usize);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PitchFlash {
     song: Entity,
     onset: f64,
     clock: f64,
-    beat_seconds: f64,
+    beat_clock: VisualBeatClock,
+    lifetime_beats: f64,
     attack_seconds: f64,
+    attack_beats: f64,
     initial_lightness: f32,
     peak_lightness: f32,
 }
 
 impl PitchFlash {
+    fn expired_at(&self, clock: f64) -> bool {
+        self.beat_clock.elapsed_beats(self.onset, clock) >= self.lifetime_beats
+    }
+
+    #[cfg(test)]
     fn lightness_at(&self, clock: f64) -> f32 {
-        let age = clock - self.onset;
-        if age < 0.0 || age >= self.beat_seconds {
+        self.lightness_with_peak(clock, self.peak_lightness)
+    }
+
+    fn lightness_with_peak(&self, clock: f64, peak: f32) -> f32 {
+        let age_seconds = clock - self.onset;
+        let age_beats = self.beat_clock.elapsed_beats(self.onset, clock);
+        if age_seconds < 0.0 || age_beats >= self.lifetime_beats {
             return 0.0;
         }
-        let attack = self.attack_seconds;
-        if age < attack {
+        if age_seconds < self.attack_seconds {
             self.initial_lightness
-                + (self.peak_lightness - self.initial_lightness) * smoothstep(age / attack)
+                + (peak - self.initial_lightness) * smoothstep(age_seconds / self.attack_seconds)
         } else {
-            self.peak_lightness * (1.0 - smoothstep((age - attack) / (self.beat_seconds - attack)))
+            peak * (1.0
+                - smoothstep(
+                    (age_beats - self.attack_beats) / (self.lifetime_beats - self.attack_beats),
+                ))
         }
     }
 
     fn lightness_with(&self, clock: f64, settings: &BackgroundSettings) -> f32 {
-        Self {
-            peak_lightness: restyle_lightness(self.peak_lightness, settings),
-            ..*self
-        }
-        .lightness_at(clock)
+        self.lightness_with_peak(clock, restyle_lightness(self.peak_lightness, settings))
     }
 
     fn advance(&mut self, playback: Option<&MidiPlayback>, delta: f64) {
@@ -415,14 +447,13 @@ impl PitchFlashes {
         if !self.accepts_note(note, playback) {
             return;
         }
-        // Capture this note's visual beat. Future BPM edits affect future hits.
-        let beat = note.seconds - note.approach_seconds;
-        let beat_seconds = beat * settings.lifetime_beats;
+        let beat_clock = playback.visual_beat_clock();
+        let duration_seconds = beat_clock.seconds_for_beats(note.seconds, settings.lifetime_beats);
         let clock = playback.position_seconds().unwrap_or(note.seconds);
-        if !beat_seconds.is_finite()
-            || beat_seconds <= 0.0
+        if !duration_seconds.is_finite()
+            || duration_seconds <= 0.0
             || clock < note.seconds
-            || clock >= note.seconds + beat_seconds
+            || beat_clock.elapsed_beats(note.seconds, clock) >= settings.lifetime_beats
         {
             return;
         }
@@ -435,17 +466,23 @@ impl PitchFlashes {
             hit.peak_lightness = hit.peak_lightness.max(peak_lightness);
             return;
         }
-        let initial_lightness =
-            self.hits[pitch].map_or(0.0, |hit| hit.lightness_with(note.seconds, settings));
+        let initial_lightness = self.hits[pitch]
+            .as_ref()
+            .map_or(0.0, |hit| hit.lightness_with(note.seconds, settings));
+        // Keep the attack short in seconds; the remaining fade follows musical beats.
+        let attack_seconds = settings
+            .attack_seconds
+            .min(beat_clock.seconds_for_beats(note.seconds, settings.attack_fraction))
+            .min(duration_seconds * 0.99);
+        let attack_beats = beat_clock.elapsed_beats(note.seconds, note.seconds + attack_seconds);
         self.hits[pitch] = Some(PitchFlash {
             song: note.song,
             onset: note.seconds,
             clock,
-            beat_seconds,
-            attack_seconds: settings
-                .attack_seconds
-                .min(beat * settings.attack_fraction)
-                .min(beat_seconds * 0.99),
+            beat_clock,
+            lifetime_beats: settings.lifetime_beats,
+            attack_seconds,
+            attack_beats,
             initial_lightness,
             peak_lightness,
         });
@@ -512,7 +549,7 @@ fn animate_lasers(
     mut commands: Commands,
     windows: Query<&Window, With<PrimaryWindow>>,
     playbacks: Query<&MidiPlayback>,
-    time: Res<Time<Real>>,
+    time: PlaybackTime,
     scene: (
         Res<PitchFlashes>,
         Res<ScenePalette>,
@@ -538,7 +575,7 @@ fn animate_lasers(
             continue;
         }
         let playback = playbacks.get(laser.song).ok();
-        laser.advance(playback, time.delta_secs_f64());
+        laser.advance(playback, time.delta_seconds());
         if laser.progress() >= 1.0 {
             commands.entity(entity).try_despawn();
             continue;
@@ -565,7 +602,7 @@ fn update_flashes(
     player: Res<MusicPlayer>,
     playbacks: Query<&MidiPlayback>,
     mut notes: MessageReader<MidiNoteEvent>,
-    time: Res<Time<Real>>,
+    time: PlaybackTime,
     mut flashes: ResMut<PitchFlashes>,
     settings: Option<Res<VisualSettings>>,
 ) {
@@ -573,8 +610,8 @@ fn update_flashes(
     flashes.sync_song(player.song_entity());
     for slot in &mut flashes.hits {
         if let Some(hit) = slot {
-            hit.advance(playbacks.get(hit.song).ok(), time.delta_secs_f64());
-            if hit.clock >= hit.onset + hit.beat_seconds {
+            hit.advance(playbacks.get(hit.song).ok(), time.delta_seconds());
+            if hit.expired_at(hit.clock) {
                 *slot = None;
             }
         }
@@ -612,7 +649,7 @@ fn draw_background(
         } else {
             Visibility::Hidden
         });
-        let lightness = flashes.hits[strip.0].map_or(0.0, |hit| {
+        let lightness = flashes.hits[strip.0].as_ref().map_or(0.0, |hit| {
             hit.lightness_with(hit.clock, &settings.background)
         });
         let color = strip_color(lightness, *palette, &settings);
@@ -830,12 +867,18 @@ mod tests {
             app.world().get::<Sprite>(strip).unwrap().custom_size,
             Some(Vec2::new(1200.0, 50.0))
         );
-        let hit = app.world().resource::<PitchFlashes>().hits[0].unwrap();
-        assert_eq!(hit.beat_seconds, 0.5);
+        let hit = app.world().resource::<PitchFlashes>().hits[0]
+            .as_ref()
+            .unwrap();
+        assert_eq!(hit.lifetime_beats, 1.0);
         assert_eq!(hit.lightness_at(0.5), 0.0);
     }
 
     fn playback() -> MidiPlayback {
+        playback_with_tempos(&[])
+    }
+
+    fn playback_with_tempos(changes: &[(f64, f64)]) -> MidiPlayback {
         MidiPlayback::new(MidiSequence {
             loudest: vec![
                 LoudestTracks {
@@ -847,7 +890,7 @@ mod tests {
                     tracks: vec![3, 4],
                 },
             ],
-            ..default()
+            ..MidiSequence::with_test_tempos(changes)
         })
     }
 
@@ -928,12 +971,16 @@ mod tests {
         for first_key in (0..=127u8).step_by(12) {
             let mut flashes = flashes();
             flashes.trigger(&note(0.0, first_key, 2), &playback());
-            let peak = flashes.hits[0].unwrap().lightness_at(ATTACK_SECONDS);
+            let peak = flashes.hits[0]
+                .as_ref()
+                .unwrap()
+                .lightness_at(ATTACK_SECONDS);
             assert!(peak >= previous && (0.0..=1.0).contains(&peak));
             for key in first_key..=first_key.saturating_add(11).min(127) {
                 flashes.trigger(&note(0.0, key, 2), &playback());
                 assert_eq!(
                     flashes.hits[usize::from(key % 12)]
+                        .as_ref()
                         .unwrap()
                         .lightness_at(ATTACK_SECONDS),
                     peak
@@ -985,7 +1032,7 @@ mod tests {
                     &playback(),
                 );
             }
-            let hit = flashes.hits[0].unwrap();
+            let hit = flashes.hits[0].as_ref().unwrap();
             assert_eq!(hit.lightness_at(ATTACK_SECONDS), octave_lightness(84));
             assert_eq!(hit.lightness_at(0.5), 0.0);
         }
@@ -995,9 +1042,9 @@ mod tests {
     fn lower_octave_retrigger_eases_to_its_lower_peak_without_a_brightness_cut() {
         let mut flashes = flashes();
         flashes.trigger(&note(0.0, 84, 2), &playback());
-        let before = flashes.hits[0].unwrap().lightness_at(0.2);
+        let before = flashes.hits[0].as_ref().unwrap().lightness_at(0.2);
         flashes.trigger(&note(0.2, 36, 2), &playback());
-        let hit = flashes.hits[0].unwrap();
+        let hit = flashes.hits[0].as_ref().unwrap();
         assert_eq!(hit.lightness_at(0.2), before);
         assert!(before > octave_lightness(36));
         assert_eq!(hit.lightness_at(0.22), octave_lightness(36));
@@ -1012,8 +1059,8 @@ mod tests {
                 approach_seconds: -beat_seconds,
                 ..note(0.0, 60, 2)
             };
-            flashes.trigger(&note, &playback());
-            let hit = flashes.hits[0].unwrap();
+            flashes.trigger(&note, &playback_with_tempos(&[(0.0, 60.0 / beat_seconds)]));
+            let hit = flashes.hits[0].as_ref().unwrap();
             let peak = ATTACK_SECONDS.min(beat_seconds * 0.1);
             assert_eq!(hit.lightness_at(0.0), 0.0);
             assert_eq!(hit.lightness_at(peak), SEGMENT_LIGHTNESS_BASELINE);
@@ -1025,12 +1072,62 @@ mod tests {
     }
 
     #[test]
+    fn flash_fade_counts_fractional_beats_across_changes_pauses_and_completion() {
+        let mut playback = playback_with_tempos(&[(0.0, 120.0), (0.5, 240.0), (1.0, 90.0)]);
+        playback.set_test_position(0.25);
+        let mut flashes = flashes();
+        let settings = BackgroundSettings {
+            lifetime_beats: 3.4,
+            attack_seconds: 0.0,
+            ..default()
+        };
+        flashes.trigger_with(&note(0.25, 60, 4), &playback, &settings);
+        let hit = flashes.hits[0].as_mut().unwrap();
+        playback.set_test_position(0.75);
+        hit.advance(Some(&playback), 0.5);
+        let expected = SEGMENT_LIGHTNESS_BASELINE * (1.0 - smoothstep(1.5 / 3.4));
+        assert!((hit.lightness_at(hit.clock) - expected).abs() < 1e-6);
+        playback.set_paused(true, None);
+        playback.set_test_position(1.2);
+        hit.advance(Some(&playback), 10.0);
+        assert!((hit.lightness_at(hit.clock) - expected).abs() < 1e-6);
+        playback.set_paused(false, None);
+        playback.set_test_position(1.2);
+        hit.advance(Some(&playback), 0.0);
+        let expected = SEGMENT_LIGHTNESS_BASELINE * (1.0 - smoothstep(2.8 / 3.4));
+        assert!((hit.lightness_at(hit.clock) - expected).abs() < 1e-6);
+        drop(playback);
+        hit.advance(None, 0.1);
+        assert!(!hit.expired_at(hit.clock));
+        assert!(hit.lightness_at(hit.clock) > 0.0);
+        hit.advance(None, 0.301);
+        assert!(hit.expired_at(hit.clock));
+        assert_eq!(hit.lightness_at(hit.clock), 0.0);
+    }
+
+    #[test]
+    fn hitch_skips_flashes_that_already_expired_on_the_tempo_map() {
+        let mut playback = playback_with_tempos(&[(0.0, 120.0), (0.5, 240.0)]);
+        playback.set_test_position(1.1);
+        let mut flashes = flashes();
+        flashes.trigger_with(
+            &note(0.5, 60, 4),
+            &playback,
+            &BackgroundSettings {
+                lifetime_beats: 2.0,
+                ..default()
+            },
+        );
+        assert!(flashes.hits.iter().all(Option::is_none));
+    }
+
+    #[test]
     fn repeating_a_pitch_restarts_the_flash_without_cutting_its_brightness() {
         let mut flashes = flashes();
         flashes.trigger(&note(0.0, 60, 2), &playback());
-        let previous = flashes.hits[0].unwrap().lightness_at(0.2);
+        let previous = flashes.hits[0].as_ref().unwrap().lightness_at(0.2);
         flashes.trigger(&note(0.2, 72, 2), &playback());
-        let hit = flashes.hits[0].unwrap();
+        let hit = flashes.hits[0].as_ref().unwrap();
         assert_eq!(hit.lightness_at(0.2), previous);
         assert_eq!(hit.lightness_at(0.22), octave_lightness(72));
         assert_eq!(hit.lightness_at(0.7), 0.0);
@@ -1072,12 +1169,14 @@ mod tests {
             song: note(0.0, 60, 2).song,
             onset: 0.0,
             clock: 0.02,
-            beat_seconds: 0.5,
+            beat_clock: VisualBeatClock::default(),
+            lifetime_beats: 1.0,
             attack_seconds: 0.02,
+            attack_beats: 0.04,
             initial_lightness: 0.0,
             peak_lightness: SEGMENT_LIGHTNESS_BASELINE,
         };
-        app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit);
+        app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit.clone());
         app.world_mut().run_system_once(setup_background).unwrap();
         for size in [
             Vec2::new(1200.0, 600.0),
@@ -1129,7 +1228,7 @@ mod tests {
             }
         }
         hit.clock = 0.5;
-        app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit);
+        app.world_mut().resource_mut::<PitchFlashes>().hits[0] = Some(hit.clone());
         app.world_mut().run_system_once(draw_background).unwrap();
         let world = app.world_mut();
         let mut query = world.query::<(&BackgroundStrip, &Sprite)>();
@@ -1908,7 +2007,9 @@ mod tests {
                 song: Entity::PLACEHOLDER,
                 onset: 0.0,
                 clock: 0.02,
-                beat_seconds: f64::MAX,
+                beat_clock: VisualBeatClock::default(),
+                lifetime_beats: f64::MAX,
+                attack_beats: 0.04,
                 initial_lightness: 0.0,
                 peak_lightness: SEGMENT_LIGHTNESS_BASELINE,
             });
@@ -1952,6 +2053,7 @@ mod tests {
                     crate::visualizer::VisualizerPlugin,
                     crate::dancer::DancerPlugin,
                 ))
+                .init_asset::<bevy_seedling::prelude::AudioSample>()
                 .add_systems(PreUpdate, drive)
                 .add_systems(
                     bevy_egui::EguiPrimaryContextPass,

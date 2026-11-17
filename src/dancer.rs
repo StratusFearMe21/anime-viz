@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::{
     midi::NoteKind,
-    midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems},
+    midi_playback::{MidiNoteEvent, MidiPlayback, MidiPlaybackSystems, MidiSeekEvent},
     player::{MusicPlayer, SongAudio},
     scene_theme::{ScenePalette, SceneThemeSystems},
     settings::{DancerVisualSettings, VisualSettings},
@@ -38,6 +38,7 @@ impl Plugin for DancerPlugin {
                 Update,
                 (
                     apply_stroke_settings,
+                    reset_on_seek,
                     advance_dancer,
                     update_bass_flash,
                     draw_dancer,
@@ -236,6 +237,13 @@ struct OutlineDancer {
 }
 
 impl OutlineDancer {
+    fn seek_to(&mut self, song: Entity, seconds: f64, playback: Option<&MidiPlayback>) {
+        self.song = Some(song);
+        self.last_position = seconds;
+        self.beats = playback.map_or(seconds * 2.0, |clock| clock.beats_at_seconds(seconds));
+        self.clock_started = false;
+    }
+
     #[cfg(test)]
     fn advance(
         &mut self,
@@ -248,7 +256,7 @@ impl OutlineDancer {
         self.advance_with(
             song,
             position,
-            (bpm, None),
+            (bpm, None, 1.0),
             delta,
             playing,
             &DancerVisualSettings::default(),
@@ -258,7 +266,7 @@ impl OutlineDancer {
         &mut self,
         song: Option<Entity>,
         position: Option<f64>,
-        tempo: (f64, Option<&MidiPlayback>),
+        tempo: (f64, Option<&MidiPlayback>, f64),
         delta: f64,
         playing: bool,
         settings: &DancerVisualSettings,
@@ -284,12 +292,12 @@ impl OutlineDancer {
         // Audio playheads arrive at buffer boundaries. Smooth that clock at render
         // frequency while remaining anchored to audio; long frame stalls catch up directly.
         if self.clock_started && delta > 0.0 && delta < settings.smoothing_frame_limit {
-            let predicted = self.last_position + delta;
+            let predicted = self.last_position + delta * tempo.2;
             position = predicted
                 + (position - predicted)
                     * (1.0 - (-delta / settings.clock_correction_seconds).exp());
         }
-        let (bpm, playback) = tempo;
+        let (bpm, playback, _) = tempo;
         if bpm.is_finite() && bpm > 0.0 {
             self.beats += playback.map_or(
                 (position - self.last_position).max(0.0) * bpm / 60.0,
@@ -327,6 +335,24 @@ fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<Gizm
     }
 }
 
+fn reset_on_seek(
+    mut seeks: MessageReader<MidiSeekEvent>,
+    player: Res<MusicPlayer>,
+    clocks: Query<&MidiPlayback>,
+    mut dancers: Query<&mut OutlineDancer>,
+    mut flash: ResMut<BassFlash>,
+) {
+    for seek in seeks
+        .read()
+        .filter(|seek| Some(seek.song) == player.song_entity())
+    {
+        for mut dancer in &mut dancers {
+            dancer.seek_to(seek.song, seek.seconds, clocks.get(seek.song).ok());
+        }
+        flash.envelope = 0.0;
+    }
+}
+
 fn advance_dancer(
     player: Res<MusicPlayer>,
     clocks: Query<&MidiPlayback>,
@@ -348,7 +374,11 @@ fn advance_dancer(
         dancer.advance_with(
             song,
             position,
-            (bpm, song.and_then(|entity| clocks.get(entity).ok())),
+            (
+                bpm,
+                song.and_then(|entity| clocks.get(entity).ok()),
+                player.playback_speed(),
+            ),
             time.delta_secs_f64(),
             playing,
             &settings.dancer,
@@ -369,7 +399,7 @@ fn update_bass_flash(
         flash.envelope = 0.0;
     }
     if !player.is_paused() {
-        flash.decay(time.delta_secs());
+        flash.decay(time.delta_secs() * player.playback_speed() as f32);
     }
     for note in hits.read() {
         if Some(note.song) == song
@@ -431,6 +461,48 @@ fn draw_dancer(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn seeking_restores_absolute_dance_phase_across_tempos_in_both_directions() {
+        let song = Entity::from_bits(1);
+        let playback = MidiPlayback::new(crate::midi::MidiSequence::with_test_tempos(&[
+            (0.0, 120.0),
+            (1.0, 60.0),
+        ]));
+        let mut dancer = OutlineDancer::default();
+        dancer.seek_to(song, 3.0, Some(&playback));
+        assert_eq!(dancer.beats, 4.0);
+        dancer.advance_with(
+            Some(song),
+            Some(3.1),
+            (60.0, Some(&playback), 1.0),
+            0.1,
+            true,
+            &DancerVisualSettings::default(),
+        );
+        assert!((dancer.beats - 4.1).abs() < 1e-10);
+        dancer.seek_to(song, 0.25, Some(&playback));
+        dancer.advance_with(
+            Some(song),
+            Some(0.3),
+            (120.0, Some(&playback), 1.0),
+            0.05,
+            false,
+            &DancerVisualSettings::default(),
+        );
+        assert_eq!(dancer.beats, 0.5); // A paused seek displays its new pose immediately.
+        dancer.advance_with(
+            Some(song),
+            Some(0.3),
+            (120.0, Some(&playback), 1.0),
+            0.05,
+            true,
+            &DancerVisualSettings::default(),
+        );
+        assert!((dancer.beats - 0.6).abs() < 1e-10);
+        dancer.seek_to(song, 2.0, None);
+        assert_eq!(dancer.beats, 4.0); // Audio-only fallback.
+    }
 
     #[test]
     fn dancer_settings_update_the_outline_without_restarting_the_pose_or_flash() {
@@ -611,6 +683,42 @@ mod tests {
     }
 
     #[test]
+    fn dancer_smoothing_predicts_source_time_at_the_playback_speed() {
+        for speed in [0.25, 0.5, 1.0, 2.0] {
+            let mut dancer = OutlineDancer::default();
+            let settings = DancerVisualSettings::default();
+            let song = Some(Entity::PLACEHOLDER);
+            dancer.advance_with(song, Some(0.0), (120.0, None, speed), 0.0, true, &settings);
+            let mut previous = 0.0;
+            for frame in 1..=120 {
+                let wall_seconds = f64::from(frame) / 120.0;
+                let raw_position = (wall_seconds / 0.05).floor() * 0.05 * speed;
+                dancer.advance_with(
+                    song,
+                    Some(raw_position),
+                    (120.0, None, speed),
+                    1.0 / 120.0,
+                    true,
+                    &settings,
+                );
+                let rendered = dancer.source_seconds(120.0);
+                assert!(rendered > previous);
+                assert!((rendered - wall_seconds * speed).abs() < 0.05 * speed);
+                previous = rendered;
+            }
+            dancer.advance_with(
+                song,
+                Some(speed),
+                (120.0, None, speed),
+                1.0,
+                false,
+                &settings,
+            );
+            assert_eq!(dancer.source_seconds(120.0), previous);
+        }
+    }
+
+    #[test]
     fn audio_bpm_scales_dance_speed_without_jumping_when_bpm_changes() {
         for (bpm, expected) in [(60.0, 0.5), (120.0, 1.0), (180.0, 1.5), (240.0, 2.0)] {
             let mut dancer = OutlineDancer::default();
@@ -638,7 +746,7 @@ mod tests {
         dancer.advance_with(
             song,
             Some(0.4),
-            (120.0, Some(&playback)),
+            (120.0, Some(&playback), 1.0),
             0.4,
             true,
             &settings,
@@ -646,7 +754,7 @@ mod tests {
         dancer.advance_with(
             song,
             Some(1.05),
-            (120.0, Some(&playback)),
+            (120.0, Some(&playback), 1.0),
             0.65,
             true,
             &settings,
@@ -655,7 +763,7 @@ mod tests {
         dancer.advance_with(
             song,
             Some(1.05),
-            (120.0, Some(&playback)),
+            (120.0, Some(&playback), 1.0),
             1.0,
             false,
             &settings,
