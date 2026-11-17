@@ -67,13 +67,8 @@ impl Default for BassTiming {
 pub(crate) enum BassShape {
     #[default]
     Circle,
-    Square,
-    Triangle,
-    Trapezoid,
-    Hexagon,
-    Pentagon,
+    Polygon(u8),
     Heart,
-    Diamond,
 }
 
 impl BassShape {
@@ -82,13 +77,13 @@ impl BassShape {
             return Self::Circle;
         }
         match note.key {
-            35 => Self::Circle,
-            38 => Self::Square,
-            42 => Self::Triangle,
-            46 => Self::Trapezoid,
-            47 => Self::Hexagon,
-            49 => Self::Pentagon,
-            51 => Self::Diamond,
+            35 => Self::Polygon(3),
+            38 => Self::Polygon(4),
+            42 => Self::Polygon(5),
+            46 => Self::Polygon(6),
+            47 => Self::Polygon(7),
+            49 => Self::Polygon(8),
+            51 => Self::Polygon(9),
             _ => Self::Heart,
         }
     }
@@ -100,7 +95,7 @@ impl BassShape {
     /// Closed outlines share a unit outer radius so expansion and fading use
     /// the same scale for every shape, including the curved heart.
     pub(crate) fn vertices(self, resolution: usize) -> Vec<Vec2> {
-        use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
+        use std::f32::consts::{FRAC_PI_2, TAU};
 
         let regular = |sides| {
             (0..sides)
@@ -109,21 +104,7 @@ impl BassShape {
         };
         let mut vertices = match self {
             Self::Circle => regular(resolution.max(3)),
-            Self::Square => vec![
-                Vec2::new(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
-                Vec2::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
-                Vec2::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2),
-                Vec2::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2),
-            ],
-            Self::Triangle => regular(3),
-            Self::Trapezoid => vec![
-                Vec2::new(-0.8, -0.6),
-                Vec2::new(0.8, -0.6),
-                Vec2::new(0.4, 0.6),
-                Vec2::new(-0.4, 0.6),
-            ],
-            Self::Hexagon => regular(6),
-            Self::Pentagon => regular(5),
+            Self::Polygon(sides) => regular(usize::from(sides.clamp(3, 9))),
             Self::Heart => {
                 let segments = resolution.max(32);
                 let mut points: Vec<_> = (0..segments)
@@ -152,13 +133,6 @@ impl BassShape {
                 }
                 points
             }
-            // A taller rhombus remains distinct from a randomly rotated square.
-            Self::Diamond => vec![
-                Vec2::Y,
-                Vec2::new(-0.6, 0.0),
-                Vec2::NEG_Y,
-                Vec2::new(0.6, 0.0),
-            ],
         };
         let radius = vertices
             .iter()
@@ -194,7 +168,7 @@ struct VisualScene {
 #[derive(Component, Default)]
 struct TransientGeometry;
 
-/// Capture the onset region's pitch quantile, retaining it after the song ends.
+/// Capture the onset region's pitch position, retaining it after the song ends.
 #[derive(Component)]
 struct PitchBlend(f32);
 
@@ -212,30 +186,6 @@ impl PitchBlend {
             settings.shapes.fallback_pitch_blend
         }
     }
-}
-
-/// Capture the expansion rank so it survives natural song completion.
-#[derive(Component)]
-struct ExpansionBlend(f32);
-
-impl Default for ExpansionBlend {
-    fn default() -> Self {
-        Self(f32::NAN)
-    }
-}
-
-impl ExpansionBlend {
-    fn value(&self, velocity: u8) -> f32 {
-        if self.0.is_finite() {
-            self.0.clamp(0.0, 1.0)
-        } else {
-            linear_velocity_blend(velocity)
-        }
-    }
-}
-
-fn linear_velocity_blend(velocity: u8) -> f32 {
-    f32::from(velocity.clamp(1, 127) - 1) / 126.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +219,6 @@ struct NoteGeometry {
     NoteOutline,
     BassTiming,
     BassGeometry,
-    ExpansionBlend,
     VisualBeatClock
 )]
 struct BassPulse {
@@ -284,7 +233,6 @@ type BassAnimation = (
     &'static mut Transform,
     &'static BassTiming,
     &'static mut BassGeometry,
-    &'static ExpansionBlend,
     &'static VisualBeatClock,
 );
 
@@ -409,13 +357,6 @@ fn spawn_bass_rings(
             note: *note,
             clock: player.position_seconds().unwrap_or(note.seconds),
         };
-        let expansion = ExpansionBlend(if note.channel == DRUM_CHANNEL {
-            player
-                .drum_expansion_blend(note.key, note.velocity)
-                .unwrap_or_else(|| linear_velocity_blend(note.velocity))
-        } else {
-            linear_velocity_blend(note.velocity)
-        });
         let blend = PitchBlend(
             player
                 .pitch_blend_option_at(note.seconds, note.key)
@@ -442,7 +383,14 @@ fn spawn_bass_rings(
             NoteOutline {
                 shape: OutlineShape::Bass(shape),
                 resolution: settings.shapes.circle_resolution,
-                width: settings.circle_stroke_width,
+                width: settings
+                    .circle_max_stroke_width
+                    .max(settings.circle_stroke_width),
+                tessellation_width: Some(
+                    settings
+                        .circle_max_stroke_width
+                        .max(settings.circle_stroke_width),
+                ),
                 color: color.to_linear(),
             },
             Transform::from_rotation(rotation),
@@ -453,7 +401,6 @@ fn spawn_bass_rings(
             },
             ring,
             blend,
-            expansion,
             player.visual_beat_clock(),
         ));
     }
@@ -598,32 +545,14 @@ fn animate_bass(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    for (
-        entity,
-        mut pulse,
-        mut outline,
-        mut transform,
-        timing,
-        mut geometry,
-        expansion,
-        beat_clock,
-    ) in &mut pulses
+    for (entity, mut pulse, mut outline, mut transform, timing, mut geometry, beat_clock) in
+        &mut pulses
     {
         let song = pulse.note.song;
         advance_clock(&mut pulse.clock, song, &players, time.delta_seconds());
         let age = beat_clock.elapsed_beats(pulse.note.seconds, pulse.clock);
-        let radius = bass_radius_with(
-            age,
-            size,
-            timing.0,
-            expansion.value(pulse.note.velocity),
-            &settings.shapes,
-        );
-        let progress = settings
-            .shapes
-            .bass_expansion_curve
-            .sample((age / timing.0) as f32);
-        let opacity = bass_opacity(progress, &settings);
+        let radius = bass_radius_with(age, size, timing.0, &settings.shapes);
+        let opacity = bass_opacity(radius, size, &settings);
         if opacity <= 0.0 {
             commands.entity(entity).try_despawn();
             continue;
@@ -639,7 +568,12 @@ fn animate_bass(
         let next = NoteOutline {
             shape: OutlineShape::Bass(geometry.shape),
             resolution: geometry.resolution,
-            width: settings.circle_stroke_width,
+            width: bass_stroke_width(radius, size, &settings),
+            tessellation_width: Some(
+                settings
+                    .circle_max_stroke_width
+                    .max(settings.circle_stroke_width),
+            ),
             color: outline.color.with_alpha(opacity),
         };
         if *outline != next {
@@ -648,39 +582,43 @@ fn animate_bass(
     }
 }
 
-fn bass_target_radius(size: Vec2, strength: f32, settings: &ShapeSettings) -> f32 {
-    let minimum = settings
-        .bass_min_edge_offset
-        .min(settings.bass_max_edge_offset);
-    let maximum = settings
-        .bass_max_edge_offset
-        .max(settings.bass_min_edge_offset);
-    let offset = minimum.lerp(maximum, strength.clamp(0.0, 1.0));
-    (size.min_element() * 0.5 + offset).max(1.0)
-}
-
-fn bass_radius_with(
-    age: f64,
-    size: Vec2,
-    duration: f64,
-    strength: f32,
-    settings: &ShapeSettings,
-) -> f32 {
-    let end = bass_target_radius(size, strength, settings);
-    let start = (size.min_element() * settings.bass_start_fraction).min(end);
+fn bass_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSettings) -> f32 {
+    let start = size.min_element() * settings.bass_start_fraction;
+    let end = (size.length() * settings.bass_end_factor)
+        .max(settings.min_despawn_radius)
+        .max(size.min_element() * 0.5)
+        .max(start);
     expansion_radius_with(age, duration, start, end, settings.bass_expansion_curve)
 }
 
 #[cfg(test)]
 fn bass_radius(age: f64, size: Vec2) -> f32 {
-    bass_radius_with(age, size, 6.3, 0.5, &ShapeSettings::default())
+    bass_radius_with(age, size, 6.3, &ShapeSettings::default())
 }
 
-fn bass_opacity(progress: f32, settings: &VisualSettings) -> f32 {
-    let span = (settings.circle_fade_end - settings.circle_fade_start).max(f32::EPSILON);
-    let t = ((progress - settings.circle_fade_start) / span).clamp(0.0, 1.0);
+fn bass_stroke_width(radius: f32, size: Vec2, settings: &VisualSettings) -> f32 {
+    let minimum = settings.circle_stroke_width;
+    let maximum = settings.circle_max_stroke_width.max(minimum);
+    let start = size.min_element() * settings.shapes.bass_start_fraction;
+    let edge = size.min_element() * 0.5;
+    let fraction = settings.circle_stroke_min_edge_fraction.clamp(0.01, 1.0);
+    let travel = ((edge - start).max(0.0) * fraction).max(f32::EPSILON);
+    let progress = ((radius - start) / travel).clamp(0.0, 1.0);
+    maximum.lerp(minimum, progress)
+}
+
+fn bass_opacity(radius: f32, size: Vec2, settings: &VisualSettings) -> f32 {
+    let edge = (size.min_element() * 0.5).max(1.0);
+    let stroke_margin =
+        bass_stroke_width(radius, size, settings) * 0.5 + settings.shapes.fade_margin;
+    let fade_start = edge * settings.circle_fade_start - stroke_margin;
+    let fade_end = (edge * settings.circle_fade_end - stroke_margin)
+        .max(settings.shapes.min_despawn_radius)
+        .max(edge);
+    let span = (fade_end - fade_start).max(f32::EPSILON);
+    let t = ((radius - fade_start) / span).clamp(0.0, 1.0);
     // Evaluate the remaining smoothstep directly to avoid rounding alpha to
-    // zero just before the end of expansion, including zero-travel targets.
+    // zero just before the spatial fade end.
     let remaining = 1.0 - t;
     remaining * remaining * (1.0 + 2.0 * t)
 }
@@ -701,6 +639,7 @@ fn update_note_outlines(
             shape: geometry,
             resolution: 0,
             width: settings.triangle_stroke_width,
+            tessellation_width: None,
             color: shape
                 .color
                 .to_linear()
@@ -749,8 +688,8 @@ mod tests {
             settings.shapes.bass_expansion_beats = 3.4;
             settings.shapes.diamond_expansion_curve = MotionCurve::Linear;
             settings.shapes.bass_expansion_curve = MotionCurve::Linear;
-            settings.shapes.bass_min_edge_offset = 0.0;
-            settings.shapes.bass_max_edge_offset = 0.0;
+            settings.shapes.min_despawn_radius = 0.0;
+            settings.shapes.bass_end_factor = 0.001;
         }
         let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
             (0.0, 120.0),
@@ -1147,10 +1086,11 @@ mod tests {
 
         let mut inputs = Vec::new();
         for (seconds, keys) in [(0.0, [24, 71, 72]), (5.0, [60, 61, 84])] {
-            for (index, key) in keys.into_iter().enumerate() {
+            for key in keys {
+                let blend = f32::from(key - keys[0]) / f32::from(keys[2] - keys[0]);
                 for velocity in [1, 64, 127] {
                     for channel in [0, DRUM_CHANNEL] {
-                        inputs.push((seconds, key, velocity, channel, index as f32 / 2.0));
+                        inputs.push((seconds, key, velocity, channel, blend));
                     }
                 }
             }
@@ -1339,7 +1279,7 @@ mod tests {
             Vec2::splat(200.0),
         ] {
             let bass_start = size.min_element() * 0.095;
-            let bass_end = bass_target_radius(size, 0.5, &ShapeSettings::default());
+            let bass_end = (size.length() * 0.5).max(300.0);
             let diamond_end = diamond_limit(size);
             assert_eq!(bass_radius(-1.0, size), bass_start);
             assert_eq!(diamond_radius(-1.0, size), 16.0);
@@ -1367,7 +1307,6 @@ mod tests {
                 BASS_EXPANSION_BEATS * 0.5,
                 size,
                 BASS_EXPANSION_BEATS,
-                0.5,
                 &settings,
             );
             let diamond_mid = diamond_radius_with(
@@ -1393,7 +1332,6 @@ mod tests {
                 BASS_EXPANSION_BEATS * 0.5,
                 size,
                 BASS_EXPANSION_BEATS,
-                0.5,
                 &settings,
             );
             assert!((bass_mid - bass_start.lerp(bass_end, 0.25)).abs() < 0.001);
@@ -1403,7 +1341,6 @@ mod tests {
                     BASS_EXPANSION_BEATS * 0.5,
                     size,
                     BASS_EXPANSION_BEATS,
-                    0.5,
                     &settings,
                 ),
                 bass_mid
@@ -1419,57 +1356,38 @@ mod tests {
     }
 
     #[test]
-    fn expansion_blend_selects_signed_edge_offsets_and_clamps_targets_at_the_center() {
-        let settings = ShapeSettings {
-            bass_min_edge_offset: -120.0,
-            bass_max_edge_offset: 240.0,
-            ..default()
-        };
-        for size in [
-            Vec2::new(1280.0, 720.0),
-            Vec2::new(720.0, 1280.0),
-            Vec2::new(3200.0, 240.0),
+    fn bass_targets_cover_the_nearest_edge_and_respect_minimum_radius_and_start() {
+        for (size, minimum, factor, start_fraction, expected) in [
+            (Vec2::new(800.0, 600.0), 300.0, 0.5, 0.095, 500.0),
+            (Vec2::splat(200.0), 300.0, 0.5, 0.095, 300.0),
+            (Vec2::new(800.0, 600.0), 0.0, 0.001, 0.095, 300.0),
+            (Vec2::new(800.0, 600.0), 600.0, 0.5, 0.095, 600.0),
+            (Vec2::new(800.0, 600.0), 0.0, 0.001, 0.9, 540.0),
         ] {
-            let edge = size.min_element() * 0.5;
-            for (strength, offset) in [(0.0, -120.0), (0.5, 60.0), (1.0, 240.0)] {
-                let target = (edge + offset).max(1.0);
-                assert_eq!(bass_target_radius(size, strength, &settings), target);
-                assert_eq!(
-                    bass_radius_with(
-                        BASS_EXPANSION_BEATS,
-                        size,
-                        BASS_EXPANSION_BEATS,
-                        strength,
-                        &settings
-                    ),
-                    target
-                );
-                assert_eq!(
-                    bass_radius_with(20.0, size, BASS_EXPANSION_BEATS, strength, &settings),
-                    target
-                );
-                let start = bass_radius_with(-1.0, size, BASS_EXPANSION_BEATS, strength, &settings);
-                assert!(start <= target);
-            }
-        }
-        let size = Vec2::splat(200.0);
-        assert_eq!(bass_target_radius(size, 0.0, &settings), 1.0);
-        assert_eq!(
-            bass_radius_with(0.0, size, BASS_EXPANSION_BEATS, 0.0, &settings),
-            1.0
-        );
-        let fixed = ShapeSettings {
-            bass_min_edge_offset: -40.0,
-            bass_max_edge_offset: -40.0,
-            ..default()
-        };
-        for strength in [0.0, 0.5, 1.0] {
-            assert_eq!(bass_target_radius(size, strength, &fixed), 60.0);
+            let settings = ShapeSettings {
+                min_despawn_radius: minimum,
+                bass_end_factor: factor,
+                bass_start_fraction: start_fraction,
+                ..default()
+            };
+            let start = size.min_element() * start_fraction;
+            assert_eq!(
+                bass_radius_with(-1.0, size, BASS_EXPANSION_BEATS, &settings),
+                start
+            );
+            assert_eq!(
+                bass_radius_with(BASS_EXPANSION_BEATS, size, BASS_EXPANSION_BEATS, &settings),
+                expected
+            );
+            assert_eq!(
+                bass_radius_with(20.0, size, BASS_EXPANSION_BEATS, &settings),
+                expected
+            );
         }
     }
 
     #[test]
-    fn velocity_expansion_offsets_and_resizing_update_active_bass_and_drums_without_restarting() {
+    fn all_velocities_share_expansion_and_live_sizing_and_resizing_preserve_notes() {
         use crate::midi::{MidiSequence, TimedNote};
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
@@ -1477,8 +1395,7 @@ mod tests {
             .insert_resource(VisualSettings {
                 shapes: ShapeSettings {
                     bass_expansion_beats: BASS_EXPANSION_BEATS,
-                    bass_min_edge_offset: -150.0,
-                    bass_max_edge_offset: 150.0,
+                    bass_expansion_curve: MotionCurve::Linear,
                     ..default()
                 },
                 ..default()
@@ -1524,7 +1441,7 @@ mod tests {
             }
         }
         app.update();
-        let clock = BASS_EXPANSION_BEATS * 0.5 * 0.5;
+        let clock = BASS_EXPANSION_BEATS * 0.5 * 0.25;
         {
             let world = app.world_mut();
             let mut query = world.query::<&mut BassPulse>();
@@ -1539,16 +1456,11 @@ mod tests {
             query
                 .iter(world)
                 .map(|(entity, pulse, outline, transform)| {
-                    let target = match pulse.note.velocity {
-                        1 | 110 => 250.0,
-                        64 | 111 => 400.0,
-                        127 => 550.0,
-                        _ => unreachable!(),
-                    };
-                    let expected_radius = 76.0 + (target - 76.0) * 0.8660254;
+                    let target = Vec2::new(1000.0, 800.0).length() * 0.5;
+                    let expected_radius = 76.0 + (target - 76.0) * 0.25;
                     assert!((transform.scale.x - expected_radius).abs() < 0.001);
                     let color = outline.color;
-                    assert!(color.alpha > 0.0 && color.alpha < 1.0);
+                    assert_eq!(color.alpha, 1.0);
                     (entity, pulse.note.velocity, transform.rotation, color)
                 })
                 .collect()
@@ -1556,8 +1468,8 @@ mod tests {
         assert_eq!(before.len(), 6);
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
-            settings.shapes.bass_min_edge_offset = -100.0;
-            settings.shapes.bass_max_edge_offset = 300.0;
+            settings.shapes.min_despawn_radius = 600.0;
+            settings.shapes.bass_end_factor = 0.4;
         }
         app.world_mut()
             .get_mut::<Window>(window)
@@ -1572,19 +1484,24 @@ mod tests {
             assert_eq!(pulse.note.velocity, velocity);
             let transform = world.get::<Transform>(entity).unwrap();
             assert_eq!(transform.rotation, rotation);
-            let target = match velocity {
-                1 | 110 => 100.0,
-                64 | 111 => 300.0,
-                127 => 500.0,
-                _ => unreachable!(),
-            };
-            let expected_radius = 38.0 + (target - 38.0) * 0.8660254;
+            let expected_radius = 38.0 + (600.0 - 38.0) * 0.25;
             assert!((transform.scale.x - expected_radius).abs() < 0.001);
             let outline = world.get::<NoteOutline>(entity).unwrap();
-            assert_eq!(outline.width, VisualSettings::default().circle_stroke_width);
-            assert_eq!(outline.color, color);
+            assert_eq!(
+                outline.width,
+                bass_stroke_width(
+                    expected_radius,
+                    Vec2::new(800.0, 400.0),
+                    world.resource::<VisualSettings>()
+                )
+            );
+            assert_eq!(
+                [outline.color.red, outline.color.green, outline.color.blue],
+                [color.red, color.green, color.blue]
+            );
+            assert!(outline.color.alpha > 0.0 && outline.color.alpha < 1.0);
         }
-        // Finishing audio removes the lookup's owner; existing rings retain their ranks.
+        // Finishing audio preserves each ring's phase, pitch color and velocity brightness.
         app.world_mut().despawn(song);
         app.world_mut()
             .resource_mut::<Time<Real>>()
@@ -1597,17 +1514,10 @@ mod tests {
             let pulse = world.get::<BassPulse>(entity).unwrap();
             assert!((pulse.clock - clock - 0.05).abs() < 0.00001);
             assert_eq!(pulse.note.velocity, velocity);
-            let target = match velocity {
-                1 | 110 => 100.0,
-                64 | 111 => 300.0,
-                127 => 500.0,
-                _ => unreachable!(),
-            };
-            let phase = ((clock + 0.05) / (BASS_EXPANSION_BEATS * 0.5)) as f32;
-            let progress = (1.0 - (1.0 - phase).powi(2)).sqrt();
+            let progress = ((clock + 0.05) / (BASS_EXPANSION_BEATS * 0.5)) as f32;
             let transform = world.get::<Transform>(entity).unwrap();
             assert_eq!(transform.rotation, rotation);
-            assert!((transform.scale.x - (38.0 + (target - 38.0) * progress)).abs() < 0.001);
+            assert!((transform.scale.x - (38.0 + (600.0 - 38.0) * progress)).abs() < 0.001);
             let pitch_blend = if pulse.note.channel == DRUM_CHANNEL {
                 1.0
             } else {
@@ -1626,36 +1536,97 @@ mod tests {
     }
 
     #[test]
-    fn bass_fade_follows_expansion_progress_instead_of_a_minimum_screen_radius() {
-        for settings in [
-            VisualSettings::default(),
-            VisualSettings {
-                circle_fade_start: 0.0,
-                circle_fade_end: 0.05,
-                circle_stroke_width: 20.0,
+    fn stroke_tapers_from_the_starting_radius_to_the_configured_edge_percentage() {
+        let mut settings = VisualSettings {
+            circle_stroke_width: 2.0,
+            circle_max_stroke_width: 14.0,
+            shapes: ShapeSettings {
+                bass_start_fraction: 0.095,
                 ..default()
             },
+            ..default()
+        };
+        // All these viewports have a 57px starting radius and a 300px nearest edge.
+        for size in [
+            Vec2::new(800.0, 600.0),
+            Vec2::new(600.0, 800.0),
+            Vec2::splat(600.0),
         ] {
-            assert!(bass_opacity(settings.circle_fade_end - 0.001, &settings) > 0.0);
-            assert_eq!(bass_opacity(settings.circle_fade_end, &settings), 0.0);
-            assert_eq!(bass_opacity(1.0, &settings), 0.0);
+            for (fraction, halfway, endpoint) in [
+                (0.25, 87.375, 117.75),
+                (0.5, 117.75, 178.5),
+                (1.0, 178.5, 300.0),
+            ] {
+                settings.circle_stroke_min_edge_fraction = fraction;
+                assert_eq!(bass_stroke_width(0.0, size, &settings), 14.0);
+                assert_eq!(bass_stroke_width(57.0, size, &settings), 14.0);
+                assert_eq!(bass_stroke_width(halfway, size, &settings), 8.0);
+                assert_eq!(bass_stroke_width(endpoint, size, &settings), 2.0);
+                assert_eq!(bass_stroke_width(1000.0, size, &settings), 2.0);
+                let mut previous = 14.0;
+                for step in 0..=100 {
+                    let width = bass_stroke_width(step as f32 * 5.0, size, &settings);
+                    assert!((2.0..=14.0).contains(&width));
+                    assert!(width <= previous);
+                    previous = width;
+                }
+            }
+        }
+        settings.circle_stroke_width = 8.0;
+        settings.circle_max_stroke_width = 8.0;
+        for radius in [0.0, 57.0, 178.5, 300.0, 1000.0] {
+            assert_eq!(
+                bass_stroke_width(radius, Vec2::splat(600.0), &settings),
+                8.0
+            );
+        }
+    }
+
+    #[test]
+    fn bass_fade_uses_the_nearest_window_edge_stroke_margin_and_retirement_floor() {
+        let settings = VisualSettings {
+            circle_fade_start: 0.75,
+            circle_fade_end: 0.95,
+            circle_stroke_width: 10.0,
+            circle_max_stroke_width: 10.0,
+            shapes: ShapeSettings {
+                fade_margin: 3.0,
+                ..default()
+            },
+            ..default()
+        };
+        for (size, start, end) in [
+            (Vec2::splat(200.0), 67.0, 300.0),
+            (Vec2::new(500.0, 900.0), 179.5, 300.0),
+            (Vec2::new(900.0, 500.0), 179.5, 300.0),
+            (Vec2::splat(1000.0), 367.0, 500.0),
+        ] {
+            assert_eq!(bass_opacity(start - 1.0, size, &settings), 1.0);
+            assert_eq!(bass_opacity(start, size, &settings), 1.0);
+            assert!((bass_opacity((start + end) * 0.5, size, &settings) - 0.5).abs() < 1e-6);
+            assert!(bass_opacity(end - 0.001, size, &settings) > 0.0);
+            assert_eq!(bass_opacity(end, size, &settings), 0.0);
             let mut previous_opacity = 1.0;
             for step in 0..=100 {
-                let progress = settings
-                    .shapes
-                    .bass_expansion_curve
-                    .sample(step as f32 / 100.0);
-                let opacity = bass_opacity(progress, &settings);
+                let radius = end * step as f32 / 100.0;
+                let opacity = bass_opacity(radius, size, &settings);
                 assert!((0.0..=1.0).contains(&opacity));
                 assert!(opacity <= previous_opacity);
                 previous_opacity = opacity;
             }
             assert_eq!(previous_opacity, 0.0);
         }
+        let size = Vec2::splat(1000.0);
+        let mut shifted = settings.clone();
+        shifted.shapes.fade_margin = 5.0;
+        assert!(bass_opacity(400.0, size, &shifted) < bass_opacity(400.0, size, &settings));
+        shifted.shapes.fade_margin = 3.0;
+        shifted.circle_stroke_width = 14.0;
+        assert!(bass_opacity(400.0, size, &shifted) < bass_opacity(400.0, size, &settings));
     }
 
     #[test]
-    fn all_velocities_finish_fading_after_audio_even_with_tiny_or_offscreen_targets() {
+    fn all_velocities_fade_after_edge_contact_and_minimum_radius_then_finish_after_audio() {
         for size in [
             Vec2::new(3200.0, 240.0),
             Vec2::new(240.0, 3200.0),
@@ -1683,27 +1654,31 @@ mod tests {
                         clock: 0.0,
                     },))
                     .id();
-                let target = bass_target_radius(
-                    size,
-                    linear_velocity_blend(velocity),
-                    &ShapeSettings::default(),
-                );
-                // Follow actual entities and uploaded alpha across the entire lifetime,
-                // including targets clamped to the center, inside the edge and beyond it.
+                let settings = app.world().resource::<VisualSettings>();
+                let target = (size.length() * 0.5).max(300.0);
+                let fade_end = (size.min_element() * 0.5).max(300.0);
+                assert_eq!(settings.shapes.min_despawn_radius, 300.0);
+                // Follow actual entities and material alpha through the entire lifetime.
                 let mut last_radius = 0.0;
+                let mut previous_width = settings.circle_max_stroke_width;
                 for _ in 0..=1000 {
                     app.world_mut().run_system_once(animate_bass).unwrap();
                     if app.world().get_entity(ring).is_err() {
                         assert!(
-                            last_radius >= target * 0.98,
+                            last_radius >= fade_end * 0.98,
                             "ring retired early at {size:?}"
                         );
                         break;
                     }
                     let radius = app.world().get::<Transform>(ring).unwrap().scale.x;
                     assert!(radius <= target);
+                    assert!(radius < fade_end);
                     last_radius = radius;
-                    assert!(app.world().get::<NoteOutline>(ring).unwrap().color.alpha > 0.0);
+                    let outline = app.world().get::<NoteOutline>(ring).unwrap();
+                    assert!(outline.color.alpha > 0.0);
+                    assert!(outline.width <= previous_width);
+                    assert!(outline.width >= VisualSettings::default().circle_stroke_width);
+                    previous_width = outline.width;
                     app.world_mut()
                         .resource_mut::<Time<Real>>()
                         .advance_by(Duration::from_secs_f64(BASS_EXPANSION_BEATS * 0.5 / 1000.0));
@@ -1717,7 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn drum_pitches_pick_basic_shapes_with_heart_fallback_and_fixed_rotations() {
+    fn drum_pitches_pick_three_to_nine_sided_polygons_with_heart_fallback() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .init_resource::<ScenePalette>()
@@ -1726,13 +1701,15 @@ mod tests {
             .add_systems(Update, spawn_bass_rings);
         let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
         let mappings = [
-            (35, BassShape::Circle),
-            (38, BassShape::Square),
-            (42, BassShape::Triangle),
-            (46, BassShape::Trapezoid),
-            (47, BassShape::Hexagon),
-            (49, BassShape::Pentagon),
-            (51, BassShape::Diamond),
+            (35, BassShape::Polygon(3)),
+            (38, BassShape::Polygon(4)),
+            (42, BassShape::Polygon(5)),
+            (46, BassShape::Polygon(6)),
+            (47, BassShape::Polygon(7)),
+            (49, BassShape::Polygon(8)),
+            (51, BassShape::Polygon(9)),
+            (0, BassShape::Heart),
+            (36, BassShape::Heart),
             (127, BassShape::Heart),
         ];
         for (key, _) in mappings {
@@ -1757,7 +1734,7 @@ mod tests {
         let mut query =
             world.query::<(Entity, &BassPulse, &BassGeometry, &NoteOutline, &Transform)>();
         let mut rotations = Vec::new();
-        assert_eq!(query.iter(world).count(), 17);
+        assert_eq!(query.iter(world).count(), mappings.len() * 2 + 1);
         for (entity, pulse, geometry, outline, transform) in query.iter(world) {
             let expected = if pulse.note.channel == DRUM_CHANNEL {
                 mappings
@@ -1770,7 +1747,10 @@ mod tests {
             };
             assert_eq!(geometry.shape, expected);
             assert_eq!(outline.shape, OutlineShape::Bass(expected));
-            assert_eq!(outline.width, VisualSettings::default().circle_stroke_width);
+            assert_eq!(
+                outline.width,
+                VisualSettings::default().circle_max_stroke_width
+            );
             assert_eq!(
                 outline.color,
                 ScenePalette::Neon
@@ -1778,6 +1758,23 @@ mod tests {
                     .to_linear()
             );
             let points = expected.vertices(256);
+            if let BassShape::Polygon(sides) = expected {
+                assert_eq!(points.len(), usize::from(sides) + 1);
+                assert!(
+                    points
+                        .iter()
+                        .all(|point| (point.length() - 1.0).abs() < 1e-6)
+                );
+                let edge_lengths: Vec<_> = points
+                    .windows(2)
+                    .map(|edge| edge[0].distance(edge[1]))
+                    .collect();
+                assert!(
+                    edge_lengths
+                        .iter()
+                        .all(|length| (*length - edge_lengths[0]).abs() < 1e-6)
+                );
+            }
             assert_eq!(points[0], *points.last().unwrap());
             assert!(points.iter().all(|p| p.length() <= 1.0 + 1e-6));
             assert!(
@@ -1813,7 +1810,7 @@ mod tests {
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         let color = LinearRgba::new(0.1, 0.5, 0.7, 0.8);
         let mut entities = Vec::new();
-        for shape in [BassShape::Circle, BassShape::Heart, BassShape::Square] {
+        for shape in [BassShape::Circle, BassShape::Heart, BassShape::Polygon(4)] {
             let entity = app
                 .world_mut()
                 .spawn((
@@ -1857,7 +1854,7 @@ mod tests {
     }
 
     #[test]
-    fn bass_and_drum_strokes_stay_fixed_through_chords_later_hits_and_fading() {
+    fn bass_and_drum_strokes_taper_without_retriggering_from_later_hits() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .init_resource::<VisualSettings>()
@@ -1868,6 +1865,9 @@ mod tests {
             .resource_mut::<VisualSettings>()
             .shapes
             .bass_expansion_beats = BASS_EXPANSION_BEATS;
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .circle_stroke_min_edge_fraction = 0.7;
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         let song = app.world_mut().spawn(MidiPlayback::new(default())).id();
         app.world_mut().write_message(MidiNoteEvent {
@@ -1895,7 +1895,8 @@ mod tests {
         app.update();
         assert_eq!(app.world().get::<Transform>(first).unwrap().scale.x, radius);
         assert_eq!(*app.world().get::<NoteOutline>(first).unwrap(), original);
-        for elapsed in [0.0, 0.5, 1.25] {
+        let mut previous_width = VisualSettings::default().circle_max_stroke_width;
+        for elapsed in [0.0, 0.1, 0.25] {
             let world = app.world_mut();
             let mut query = world.query::<&mut BassPulse>();
             for mut pulse in query.iter_mut(world) {
@@ -1903,12 +1904,24 @@ mod tests {
             }
             app.world_mut().run_system_once(animate_bass).unwrap();
             let world = app.world_mut();
-            let mut query = world.query::<&NoteOutline>();
+            let mut query = world.query::<(&NoteOutline, &BassPulse)>();
             assert_eq!(query.iter(world).count(), 3);
-            for outline in query.iter(world) {
-                assert_eq!(outline.width, 12.0);
+            for (outline, _) in query.iter(world) {
+                assert!(outline.width <= previous_width);
+                assert!(outline.width >= VisualSettings::default().circle_stroke_width);
             }
+            let width = world.get::<NoteOutline>(first).unwrap().width;
+            if elapsed == 0.0 {
+                assert_eq!(width, VisualSettings::default().circle_max_stroke_width);
+            } else {
+                assert!(width < previous_width);
+            }
+            previous_width = width;
         }
+        assert_eq!(
+            previous_width,
+            VisualSettings::default().circle_stroke_width
+        );
         assert!((0.0..1.0).contains(&app.world().get::<NoteOutline>(first).unwrap().color.alpha));
     }
 
@@ -1938,7 +1951,7 @@ mod tests {
     }
 
     #[test]
-    fn rings_keep_appearance_during_opaque_expansion_and_paused_fades() {
+    fn rings_taper_during_opaque_expansion_and_hold_their_width_when_paused() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>();
@@ -1959,10 +1972,13 @@ mod tests {
             .id();
         app.world_mut().run_system_once(animate_bass).unwrap();
         let initial = app.world().get::<NoteOutline>(ring).unwrap().clone();
-        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = 0.1;
+        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = 0.01;
         app.world_mut().run_system_once(animate_bass).unwrap();
-        assert_eq!(*app.world().get::<NoteOutline>(ring).unwrap(), initial);
-        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = 0.4;
+        let tapered = app.world().get::<NoteOutline>(ring).unwrap();
+        assert_eq!(tapered.color, initial.color);
+        assert!(tapered.width < initial.width);
+        assert!(tapered.width > VisualSettings::default().circle_stroke_width);
+        app.world_mut().get_mut::<BassPulse>(ring).unwrap().clock = 0.04;
         app.world_mut().run_system_once(animate_bass).unwrap();
         let faded = app.world().get::<NoteOutline>(ring).unwrap().clone();
         assert!((0.0..1.0).contains(&faded.color.alpha));
@@ -1986,7 +2002,7 @@ mod tests {
                         song,
                         ..note(36, 0)
                     },
-                    clock: 0.4,
+                    clock: 0.04,
                 },
                 NoteOutline {
                     color: original,
@@ -2001,13 +2017,16 @@ mod tests {
         {
             let mut settings = app.world_mut().resource_mut::<VisualSettings>();
             settings.circle_stroke_width = 4.0;
+            settings.circle_max_stroke_width = 20.0;
+            settings.circle_stroke_min_edge_fraction = 0.5;
             settings.circle_fade_start = 0.98;
+            settings.circle_fade_end = 1.0;
         }
         app.world_mut().run_system_once(animate_bass).unwrap();
         let outline = app.world().get::<NoteOutline>(ring).unwrap();
         assert_eq!(outline.width, 4.0);
         assert_eq!(outline.color, original);
-        assert_eq!(app.world().get::<BassPulse>(ring).unwrap().clock, 0.4);
+        assert_eq!(app.world().get::<BassPulse>(ring).unwrap().clock, 0.04);
         *app.world_mut().resource_mut::<VisualSettings>() = VisualSettings::default();
         app.world_mut().run_system_once(animate_bass).unwrap();
         assert_eq!(app.world().get::<NoteOutline>(ring).unwrap().color, faded);

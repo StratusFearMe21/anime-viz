@@ -81,10 +81,10 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/background.rs` | Twelve C–B regions, dominant-note flashes, independent horizontal lasers and resizing |
 | `src/background_laser.wgsl` | Embedded antialiased laser bolt shader with a fading tail |
 | `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
-| `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, regional pitch quantiles, per-drum velocity ranks and approach/preroll calculation |
+| `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, regional pitch ranges and approach/preroll calculation |
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
-| `src/visualizer.rs` | Pitch colors, bass/drum classification, triangles/diamonds and expanding bass/drum outlines with fixed stroke widths |
+| `src/visualizer.rs` | Pitch colors, bass/drum classification, triangles/diamonds and expanding bass/drum outlines with distance-based stroke tapering |
 | `src/note_outline.rs` | Closed Lyon stroke meshes, shared shape tessellation cache and per-note material uniforms |
 | `src/note_outline.wgsl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
 | `src/dancer.rs` | Embedded clip validation, interpolated animation, musical clock and bass lightness response |
@@ -482,42 +482,41 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   palettes are removed. Background regions use the first color's hue and
   saturation with the octave lightness envelope. The dancer uses the complete
   first color as its baseline. Every note triangle, diamond and expanding bass/drum
-  shape interpolates colors two and three in Oklab using a pitch quantile within
-  its SongFormer region, replacing linear lowest/highest-pitch normalization.
-  Reuse `quantile_lookup` for both pitch colors and drum-velocity expansion:
-  equal pitches share their average occurrence rank, with the lowest and highest
-  observed ranks normalized to 0 and 1. Count one vote per nonzero-velocity
-  NoteOn, independently of its velocity, across all tracks including drums.
-  Higher keys map toward color three without octave folding. Precompute the
-  quantile tables in `MidiSequence::pitch_ranges` during parsing on the loading task.
+  shape interpolates colors two and three in Oklab using its linear pitch position
+  within the SongFormer region's lowest/highest note-on bounds. Use
+  `(key - lowest) / (highest - lowest)`, clamping to 0–1; the lowest pitch maps
+  to color two and the highest to color three, without octave folding.
+  Repeated notes and velocity do not change this scaling. Include only finite-time,
+  nonzero-velocity NoteOn events across all tracks including drums. Precompute
+  bounds in `MidiSequence::pitch_ranges` during parsing on the loading task.
   Every SongFormer marker starts a half-open region through the next marker,
   regardless of label repetition/silence or whether it triggers a wipe. Include
   the leading interval before the first marker and the tail after the last.
-  With no markers, use the whole song's distribution. Empty or single-pitch regions
+  With no markers, use the whole song's range. Empty or single-pitch regions
   use the configurable fallback blend (default 0.5); clamp out-of-range keys. `MidiPlayback` initializes the cache
-  for sequences constructed directly in memory. Choose the distribution using the
+  for sequences constructed directly in memory. Choose the range using the
   note's original onset, including boundaries, never the approach/current frame
   time. Store the resulting `PitchBlend` on every shape so palette changes and
-  post-playback fading retain its region's quantile. Convert
+  post-playback fading retain its region's pitch position. Convert
   the blend to linear sRGB, then multiply RGB by `velocity / 127.0` to control
   relative luminance while retaining chromaticity and opaque stroke alpha.
   Fade alpha separately. Recolor active shapes on palette changes using each
-  captured pitch quantile and original velocity without resetting expansion, stroke
+  captured pitch blend and original velocity without resetting expansion, stroke
   width, rotation or alpha. A new song resets
   to its shuffled order's first palette.
 - Bass means `key < 48` **or** percussion on zero-based channel 9 (MIDI channel
   10). `DRUM_CHANNEL` is centralized in `midi.rs`. Drums count as bass for
   dancer lightness.
-- Low melodic notes spawn centered expanding circles. Drum notes choose a named
-  `BassShape` directly from the MIDI key: 35 kick → Circle, 38 snare → Square,
-  42 closed hi-hat → Triangle, 46 open hi-hat → Trapezoid, 47 tom → Hexagon,
-  49 crash → Pentagon, and 51 ride → Diamond. Every other drum pitch uses Heart.
-  The mapping is independent of the song's other notes; no lowest-pitch baseline
-  or pitch-to-side-count formula is used. Each drum shape samples a random
-  center rotation at spawn and keeps that rotation while expanding. Use closed
-  unit outlines normalized to a common outer radius, including a regular
-  pentagon and a curved heart. The diamond is a tall rhombus, distinct
-  from a rotated square. `shapes.circle_resolution` controls both circles and
+- Low melodic notes spawn centered expanding circles. Drum notes choose
+  `BassShape::Polygon(sides)` directly from their MIDI key: 35 kick → 3,
+  38 snare → 4, 42 closed hi-hat → 5, 46 open hi-hat → 6, 47 tom → 7,
+  49 crash → 8, and 51 ride → 9 sides. Every other drum pitch uses Heart.
+  The fixed mapping is independent of which notes occur in a song and of gaps
+  between MIDI pitches. Generate regular polygons with side counts clamped to
+  3–9; no lowest-drum-pitch baseline or custom trapezoid/rhombus outlines remain.
+  Each drum shape samples a random center rotation at spawn and keeps it while
+  expanding. Use closed unit outlines normalized to a common outer radius,
+  including the curved heart. `shapes.circle_resolution` controls circles and
   hearts; clamp heart detail to at least 32 segments for a recognizable outline.
 - Other notes launch velocity-scaled outline triangles from random points along
   the screen perimeter. They travel for one MIDI-derived visual beat and reach the
@@ -536,7 +535,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   live through separate Settings → Note shapes controls.
   Normalize age by each shape's
   nominal duration (`shapes.diamond_expansion_beats` = 3.4 and
-  `shapes.bass_expansion_beats` = 1.0 visual beats). Clamp sampling
+  `shapes.bass_expansion_beats` = 6.3 visual beats). Clamp sampling
   to the unit interval, and interpolate between the start radius and
   the shape's target. Diamonds must despawn at the duration deadline;
   the clamped curve no longer overshoots the radius limit. Triangle approach
@@ -562,47 +561,47 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   widths during expansion. The existing default cameras map one world unit to
   one logical pixel. Tessellate at reference radius 4096 to avoid tiny-segment
   degeneracy on densely sampled curves. `OutlineCache` retains one current mesh
-  per `OutlineShape`, shared across all notes. Rebuild once when that shape's
-  width changes, or its circle/heart resolution changes; simple polygons ignore
+  per `OutlineShape`, shared across all notes. `NoteOutline::tessellation_width`
+  pins bass/drum tessellation to the configured maximum width (at least the minimum)
+  while their rendered widths taper independently. None uses the rendered width,
+  as for melodic outlines. Rebuild once when that tessellation width changes,
+  or its circle/heart resolution changes; simple polygons ignore
   circle resolution. Replace stale entries instead of caching every width edit.
-  Expansion, motion, rotation, colors and fading never rebuild/upload geometry.
+  Expansion, stroke tapering, motion, rotation, colors and fading never rebuild/upload geometry.
   Per-note `OutlineMaterial` uniforms carry color, absolute alpha and stroke width;
   update only changed uniforms. Bevy's `AsBindGroup` already uses encase for uniform
   layout, as it does for the laser material. Keep notes on render layer 0, above
-  the dancer/background and below the separate star camera. Use the single
-  `VisualSettings.circle_stroke_width` (12 logical pixels by default) throughout
-  expansion and fading; explicit settings edits apply live. Later bass/drum hits
-  never change existing shapes' stroke width, restart their expansion, recolor
-  them, or rerandomize their rotation. Chords create one shape per note.
+  the dancer/background and below the separate star camera. Bass/drum rings start
+  at `VisualSettings.circle_max_stroke_width` (18 logical pixels, at least the
+  minimum) and taper linearly in radius to `circle_stroke_width` (minimum 4 logical
+  pixels by default). `circle_stroke_min_edge_fraction` (1.0, UI 1%–100%) sets
+  how far from the starting radius toward half the shorter logical window
+  dimension the ring reaches its minimum. Use
+  `progress = clamp((radius - start) / ((edge - start) * fraction), 0, 1)`
+  with a positive denominator guard, then interpolate maximum to minimum.
+  Keep the minimum afterward. If the initial radius already reaches the edge,
+  begin at maximum and finish the taper as soon as radius increases.
+  Widths and taper percentage apply live without restarting clocks, and resizing
+  recomputes the start/edge distances. Tempo changes, pauses and completion follow
+  the existing expansion clock. No stroke-hit history, velocity impulses or
+  retriggers are used. Later bass/drum hits never change existing shapes' taper,
+  restart their expansion, recolor them, or rerandomize their rotation.
+  Chords create one shape per note.
   Nominal bass/drum expansion lasts `shapes.bass_expansion_beats` beats.
-- Velocity also selects bass/drum expansion distance. Drum expansion uses a
-  whole-song empirical rank lookup independently per MIDI pitch, pooling that
-  pitch's hits across tracks. `MidiSequence::drum_velocity_ranks` is computed
-  during parsing on the loading task; `MidiPlayback::new` initializes it for
-  sequences constructed directly in memory. Count only finite-time, nonzero
-  NoteOn events on channel 9; ignore releases and melodic channels. Equal
-  velocities share their average occurrence rank. Normalize the lowest and
-  highest observed ranks to 0 and 1, interpolating intermediate lookup entries.
-  Constant-velocity pitches use 0.5. No randomness or variation-amount setting
-  is added. Melodic bass, and synthetic drum messages with no matching profile,
-  retain the linear velocity 1–127 mapping. Do not modify source velocities or
-  use the expansion rank for brightness, dancer flashes or other effects.
-  Capture the resolved value on each shape's `ExpansionBlend` so completion,
-  palette changes, pauses and tempo changes cannot alter its rank. Interpolate
-  `shapes.bass_min_edge_offset` through `shapes.bass_max_edge_offset`
-  (defaults −150 and −10 logical pixels) with that value. Add the signed offset to half the
-  shorter logical window dimension to get the target outer centerline radius.
-  Negative offsets stop inside the nearest edge; positive offsets expand beyond
-  it. Clamp targets to at least 1 logical pixel and starting radii to at most
-  the target so extreme inside offsets never cause contraction. Retain each
-  note's original velocity; offset edits and resizing apply live at its current
-  expansion phase. The former minimum retirement radius, diagonal end factor
-  and stroke fade margin are removed.
-- Fade uses smoothstep between fractions of each shape's eased expansion,
-  defaulting to 75%–100%. At 100%, reach the velocity-selected target before
-  despawning; a lower fade end deliberately retires earlier along the path.
-  Fade independently of absolute radius, so inside-edge and zero-travel shapes
-  finish even when they never touch an edge. Despawn once opacity is zero.
+- Bass/drum expansion is independent of velocity. Start at the shorter logical
+  window dimension times `shapes.bass_start_fraction` (0.095). The target radius
+  is the maximum of the window diagonal times `shapes.bass_end_factor` (0.5),
+  `shapes.min_despawn_radius` (300 logical pixels), half the shorter window
+  dimension, and the starting radius. Sizing settings and resizing apply live
+  at the current musical phase without restarting clocks. Velocity still controls
+  brightness; do not add a velocity expansion lookup or modify MIDI velocities.
+- Fade uses smoothstep between fractions of the distance from the center to the
+  nearest window edge, defaulting to 75%–95%. Shift both thresholds inward by
+  `current_tapered_stroke_width / 2 + shapes.fade_margin`;
+  the additional margin defaults to 2 logical pixels and is editable in Note shapes.
+  Extend the fade end to at least `shapes.min_despawn_radius` and the nearest edge's distance, so rings
+  reach both before disappearing. Recompute radius and fade thresholds on live
+  settings edits and resizing. Despawn once opacity is zero.
   Update material alpha **absolutely** each frame, retaining RGB;
   cumulative alpha multiplication breaks live fade adjustments.
 - On a new song, clear `TransientGeometry`. After natural completion, active
@@ -666,9 +665,9 @@ multisampled color attachment is shared and stored across passes, and nothing
 post-processes it before the final camera. This avoids two redundant fullscreen
 resolve/copy passes and preserves the original samples. Reassess writeback if
 post-processing is ever inserted between cameras. Default all three to Sample4 and keep their selected sample counts equal.
-Note mesh assets change only when stroke width or curved-path resolution changes.
-Color and absolute opacity changes update material uniforms, avoiding vertex/index
-buffer recreation during expansion, palette changes, fading and pauses.
+Note mesh assets change only when tessellation width or curved-path resolution changes.
+Tapering stroke widths, colors and absolute opacity changes update material uniforms,
+avoiding vertex/index buffer recreation during expansion, palette changes, fading and pauses.
 UI settings use an edit copy and `set_if_neq`, so merely drawing egui controls
 does not dirty `VisualSettings` or rerun stroke/bloom updates.
 
@@ -716,9 +715,10 @@ background attack seconds/lifetime beats, laser travel, bass/diamond expansion
 beats, dancer flash seconds and wipe beats. Setting edits affect future phases;
 active musical phases keep following the tempo map, preserving
 onset deadlines and the tempo-map behavior. Bass classification
-changes apply to new notes. Velocity expansion offsets apply live without
-restarting shape clocks. Rebuild retained circle/heart geometry only when its
-resolution setting changes; preserve shape identity, rotation, color and alpha.
+changes apply to new notes. Bass/drum sizing controls apply live independently
+of velocity, without restarting shape clocks. Rebuild retained geometry on
+stroke-width or circle/heart resolution edits; preserve shape identity,
+rotation, color and alpha.
 
 `background.enabled`, `dancer.enabled` and `shapes.bass_rings_enabled` default to
 true, with Settings checkboxes in Background, Dancer and Note shapes respectively.
@@ -757,10 +757,14 @@ twelve pitch classes and ten palette identities remain fixed.
 | Playback speed | 1.00× | 0.25×–2.00×; live, changes pitch too |
 | Bloom amount | 0.5 / 50% | 0–100% |
 | Triangle/diamond stroke | 2 px | 0.5–20 px |
-| Bass/drum stroke | 12 px | 0.5–20 px |
+| Bass/drum minimum stroke | 4 px | 0.5–20 px |
+| Bass/drum maximum stroke | 18 px | Minimum stroke–40 px |
+| Minimum stroke reached by | 100% of initial-radius-to-nearest-edge travel | 1–100% |
 | Girl stroke | 3 px | 0.5–20 px |
-| Bass/drum minimum/maximum edge offset | −150 / −10 logical px | −8192–8192 px; minimum ≤ maximum |
-| Bass/drum fade start/end | 75% / 100% of eased expansion | 0–100%, at least 5 percentage points apart |
+| Minimum bass retirement radius | 300 logical px | 0–8192 px |
+| Bass end fraction of diagonal | 0.5 | 0.001–4 |
+| Bass/drum fade start/end | 75% / 95% of nearest window-edge distance | 0–100%, at least 5 percentage points apart; edge contact and minimum radius extend fade end |
+| Additional fade stroke margin | 2 logical px | 0–1024 px |
 
 ## Song segment markers
 
@@ -859,10 +863,10 @@ lockfile remain independent. Do not reintroduce runtime tempo analysis.
 ## Validation and workspace care
 
 Tests are inline in the Rust modules. Coverage includes MIDI tempo persistence,
-independent source timing and marker preservation, regional pitch quantiles/ties/boundaries,
+independent source timing and marker preservation, linear regional pitch ranges/boundaries,
 loaded-MIDI BPM/fallbacks,
-held voices, triangle deadlines, named drum shapes/fallbacks/chords, per-pitch
-velocity ranks/ties, expansion offsets/resizing/completion, fixed ring strokes and alpha updates,
+held voices, triangle deadlines, 3–9-sided drum polygons/fallbacks/chords,
+velocity-independent expansion, minimum radii, resizing/completion, distance-based stroke tapering and alpha updates,
 and dancer interpolation/clocks. Native loudness tests cover pair changes, rank
 swaps, configurable intervals, the ITU K-weighting reference response, frequency-based
 selection, continuous/per-channel filter state, stereo energy, sample rates, padding, partial
@@ -907,9 +911,10 @@ display and GPU. Screenshots go to a temporary `oscili-bloom-smoke-*` directory
 unless `OSCILI_RENDER_SMOKE_DIR` is set.
 Unit tests alone do not submit GPU passes or validate audible synchronization.
 The ignored `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
-test draws all ten note outline meshes through the actual HDR/toolbar pipeline,
+test draws all eleven note outline meshes through the actual HDR/toolbar pipeline,
 measures translucent corners (including path closure) against straight strokes,
-checks fixed 12px width through expansion and live 4px width edits, exercises
+checks fixed logical-pixel widths during expansion and live 12px-to-4px edits,
+reuses bass/drum tessellations while widths change, exercises
 bloom 0%/50%/100% and portrait resizing, and verifies cache rebuild counts.
 Screenshots go to a temporary `oscili-note-meshes-*` directory. CPU tests also
 check mesh triangle coverage/hollow centers, finite circle/heart extrusion,

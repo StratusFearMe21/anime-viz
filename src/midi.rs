@@ -1,7 +1,6 @@
 //! Load companion MIDI files and convert their tick-based events to song time.
 
 use std::{
-    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -42,7 +41,6 @@ pub struct MidiSequence {
     pub loudest: Vec<LoudestTracks>,
     pub stages: Vec<SongStage>,
     pub pitch_ranges: RegionPitchRanges,
-    pub drum_velocity_ranks: DrumVelocityRanks,
     /// First explicit MIDI tempo, in BPM; absent when the file has no tempo event.
     pub bpm: Option<f64>,
     pub tempos: BeatTimeline,
@@ -226,76 +224,14 @@ pub struct SongStage {
     pub label: String,
 }
 
-/// Cached pitch quantiles for each SongFormer interval on the original audio clock.
+/// Cached note-on bounds for each SongFormer interval on the original audio clock.
 #[derive(Debug, Default, Clone)]
 pub struct RegionPitchRanges(Vec<PitchRegion>);
-
-/// Whole-song expansion ranks per drum pitch, initialized on the loading task.
-#[derive(Debug, Default, Clone)]
-pub struct DrumVelocityRanks(Option<BTreeMap<u8, [f32; 128]>>);
-
-/// Map average occurrence ranks onto 0–1, sharing one result for tied values.
-/// Empty and constant distributions let callers choose their own fallback.
-fn quantile_lookup(counts: &[usize; 128]) -> Option<[f32; 128]> {
-    let mut below = 0;
-    let mut ranks = Vec::new();
-    for (value, &count) in counts.iter().enumerate() {
-        if count > 0 {
-            ranks.push((value, below as f64 + count as f64 * 0.5));
-            below += count;
-        }
-    }
-    let &(low, first) = ranks.first()?;
-    let &(high, last) = ranks.last()?;
-    if low == high {
-        return None;
-    }
-    let mut table = [0.0; 128];
-    table[high..].fill(1.0);
-    // Interpolate missing values while preserving monotonicity and endpoint clamps.
-    for pair in ranks.windows(2) {
-        let (start, start_rank) = pair[0];
-        let (end, end_rank) = pair[1];
-        for (value, result) in table.iter_mut().enumerate().take(end + 1).skip(start) {
-            let blend = (value - start) as f64 / (end - start) as f64;
-            let rank = start_rank + (end_rank - start_rank) * blend;
-            *result = ((rank - first) / (last - first)) as f32;
-        }
-    }
-    Some(table)
-}
-
-impl DrumVelocityRanks {
-    fn new(notes: &[TimedNote]) -> Self {
-        let mut histograms = BTreeMap::<u8, [usize; 128]>::new();
-        for note in notes.iter().filter(|note| {
-            note.channel == DRUM_CHANNEL
-                && note.kind == NoteKind::On
-                && note.velocity > 0
-                && note.seconds.is_finite()
-        }) {
-            histograms.entry(note.key).or_insert([0; 128])[usize::from(note.velocity.min(127))] +=
-                1;
-        }
-        let profiles = histograms
-            .into_iter()
-            .map(|(key, counts)| (key, quantile_lookup(&counts).unwrap_or([0.5; 128])))
-            .collect();
-        Self(Some(profiles))
-    }
-
-    fn blend(&self, key: u8, velocity: u8) -> Option<f32> {
-        self.0
-            .as_ref()?
-            .get(&key)
-            .map(|table| table[usize::from(velocity.min(127))])
-    }
-}
 
 #[derive(Debug, Clone)]
 struct PitchRegion {
     seconds: f64,
-    quantiles: Option<[f32; 128]>,
+    bounds: Option<(u8, u8)>,
 }
 
 impl RegionPitchRanges {
@@ -309,26 +245,25 @@ impl RegionPitchRanges {
         );
         starts.sort_by(f64::total_cmp);
         starts.dedup();
-        let mut histograms = vec![[0usize; 128]; starts.len()];
+        let mut regions: Vec<_> = starts
+            .into_iter()
+            .map(|seconds| PitchRegion {
+                seconds,
+                bounds: None,
+            })
+            .collect();
         for note in notes.iter().filter(|note| {
             note.kind == NoteKind::On && note.velocity > 0 && note.seconds.is_finite()
         }) {
             // Resolve by onset, independently of track order or visual preroll.
-            let index = starts
-                .partition_point(|&seconds| seconds <= note.seconds)
+            let index = regions
+                .partition_point(|region| region.seconds <= note.seconds)
                 .saturating_sub(1);
-            histograms[index][usize::from(note.key.min(127))] += 1;
+            let key = note.key.min(127);
+            let bounds = &mut regions[index].bounds;
+            *bounds = Some(bounds.map_or((key, key), |(low, high)| (low.min(key), high.max(key))));
         }
-        Self(
-            starts
-                .into_iter()
-                .zip(histograms)
-                .map(|(seconds, counts)| PitchRegion {
-                    seconds,
-                    quantiles: quantile_lookup(&counts),
-                })
-                .collect(),
-        )
+        Self(regions)
     }
 
     fn blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
@@ -336,8 +271,11 @@ impl RegionPitchRanges {
             .0
             .partition_point(|region| region.seconds <= seconds)
             .saturating_sub(1);
-        let table = self.0.get(index)?.quantiles.as_ref()?;
-        Some(table[usize::from(key.min(127))])
+        let (low, high) = self.0.get(index).and_then(|region| region.bounds)?;
+        if low == high {
+            return None;
+        }
+        Some(f32::from(key.clamp(low, high) - low) / f32::from(high - low))
     }
 }
 
@@ -837,7 +775,6 @@ impl MidiSequence {
                 sequence.seconds_at_beat(sequence.beats_at_seconds(seconds) - 1.0);
         }
         sequence.ensure_pitch_ranges();
-        sequence.ensure_drum_velocity_ranks();
         Ok(sequence)
     }
 
@@ -847,16 +784,6 @@ impl MidiSequence {
         if self.pitch_ranges.0.is_empty() {
             self.pitch_ranges = RegionPitchRanges::new(&self.notes, &self.stages);
         }
-    }
-
-    pub(crate) fn ensure_drum_velocity_ranks(&mut self) {
-        if self.drum_velocity_ranks.0.is_none() {
-            self.drum_velocity_ranks = DrumVelocityRanks::new(&self.notes);
-        }
-    }
-
-    pub fn drum_expansion_blend(&self, key: u8, velocity: u8) -> Option<f32> {
-        self.drum_velocity_ranks.blend(key, velocity)
     }
 
     #[cfg(test)]
@@ -1307,120 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn parsed_drum_ranks_use_the_whole_song_per_pitch_and_ignore_releases_and_melody() {
-        let drum = |delta, key: u8, velocity: u8| {
-            event(
-                delta,
-                TrackEventKind::Midi {
-                    channel: DRUM_CHANNEL.into(),
-                    message: MidiMessage::NoteOn {
-                        key: key.into(),
-                        vel: velocity.into(),
-                    },
-                },
-            )
-        };
-        let tracks = vec![
-            vec![
-                drum(0, 35, 110),
-                drum(480, 35, 110),
-                drum(480, 35, 111),
-                end(0),
-            ],
-            vec![
-                note(0, 35, 1), // The same melodic pitch must not change kick ranks.
-                drum(0, 35, 0), // Zero-velocity onsets are releases.
-                event(
-                    0,
-                    TrackEventKind::Midi {
-                        channel: DRUM_CHANNEL.into(),
-                        message: MidiMessage::NoteOff {
-                            key: 35.into(),
-                            vel: 1.into(),
-                        },
-                    },
-                ),
-                drum(0, 38, 50),
-                drum(480, 38, 60),
-                end(0),
-            ],
-            vec![drum(9600, 35, 127), end(0)],
-        ];
-        for (format, timing) in [
-            (Format::Parallel, Timing::Metrical(480.into())),
-            (Format::Sequential, Timing::Metrical(480.into())),
-            (Format::Parallel, Timing::Timecode(midly::Fps::Fps25, 40)),
-        ] {
-            let mut sequence = parse(format, timing, tracks.clone()).unwrap();
-            assert!(sequence.drum_velocity_ranks.0.is_some());
-            for (key, velocity, expected) in [
-                (35, 110, 0.0),
-                (35, 111, 0.6),
-                (35, 127, 1.0),
-                (38, 50, 0.0),
-                (38, 60, 1.0),
-            ] {
-                let actual = sequence.drum_expansion_blend(key, velocity).unwrap();
-                assert!((actual - expected).abs() < 0.00001);
-            }
-            assert_eq!(sequence.drum_expansion_blend(42, 100), None);
-            let velocities: Vec<_> = sequence
-                .notes
-                .iter()
-                .filter(|note| {
-                    note.channel == DRUM_CHANNEL && note.key == 35 && note.kind == NoteKind::On
-                })
-                .map(|note| note.velocity)
-                .collect();
-            assert_eq!(velocities, [110, 110, 111, 127]);
-            sequence.set_visual_bpm(240.0);
-            assert_eq!(sequence.drum_expansion_blend(35, 111), Some(0.6));
-        }
-    }
-
-    #[test]
-    fn tied_drum_velocities_share_weighted_ranks_and_constant_pitches_use_the_midpoint() {
-        let mut notes = Vec::new();
-        for (key, velocities) in [
-            (35, vec![100, 100, 100, 100, 102, 104, 106, 106, 106, 106]),
-            (38, vec![120, 120]),
-            (42, vec![90]),
-        ] {
-            for velocity in velocities {
-                notes.push(TimedNote {
-                    seconds: 0.0,
-                    approach_seconds: -0.5,
-                    track: 0,
-                    channel: DRUM_CHANNEL,
-                    key,
-                    velocity,
-                    kind: NoteKind::On,
-                });
-            }
-        }
-        let mut sequence = MidiSequence {
-            notes,
-            ..Default::default()
-        };
-        sequence.ensure_drum_velocity_ranks();
-        assert_eq!(sequence.drum_expansion_blend(35, 100), Some(0.0));
-        assert!((sequence.drum_expansion_blend(35, 102).unwrap() - 5.0 / 12.0).abs() < 0.00001);
-        assert_eq!(sequence.drum_expansion_blend(35, 103), Some(0.5));
-        assert!((sequence.drum_expansion_blend(35, 104).unwrap() - 7.0 / 12.0).abs() < 0.00001);
-        assert_eq!(sequence.drum_expansion_blend(35, 106), Some(1.0));
-        assert_eq!(sequence.drum_expansion_blend(38, 120), Some(0.5));
-        assert_eq!(sequence.drum_expansion_blend(42, 90), Some(0.5));
-        let mut previous = 0.0;
-        for velocity in 0..=127 {
-            let blend = sequence.drum_expansion_blend(35, velocity).unwrap();
-            assert!((0.0..=1.0).contains(&blend) && blend >= previous);
-            previous = blend;
-        }
-        assert_eq!(DrumVelocityRanks::new(&[]).blend(35, 100), None);
-    }
-
-    #[test]
-    fn songformer_pitch_quantiles_use_note_ons_and_exact_region_boundaries() {
+    fn songformer_pitch_ranges_use_note_ons_and_exact_region_boundaries() {
         let mut sequence = parse(
             Format::Parallel,
             Timing::Metrical(480.into()),
@@ -1479,9 +1293,9 @@ mod tests {
         for (seconds, key, expected) in [
             (0.0, 36, 0.0),
             (0.25, 72, 1.0),
-            (0.0, 48, 0.5),
-            (0.0, 54, 0.625),
-            (0.499, 60, 0.75),
+            (0.0, 48, 1.0 / 3.0),
+            (0.0, 54, 0.5),
+            (0.499, 60, 2.0 / 3.0),
             (0.5, 60, 0.0),
             (0.75, 84, 1.0),
             (0.5, 72, 0.5),
@@ -1497,6 +1311,8 @@ mod tests {
                 "at {seconds}, key {key}"
             );
         }
+        assert_eq!(sequence.pitch_blend_option_at(1.0, 60), None);
+        assert_eq!(sequence.pitch_blend_option_at(1.5, 65), None);
         // Manual tempo edits move lead-ins, preserving each note's original region.
         sequence.set_visual_bpm(400.0);
         assert_eq!(sequence.pitch_blend_at(0.5, 60), 0.0);
@@ -1504,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn regional_pitch_quantiles_count_ties_and_spread_clustered_notes_across_the_palette() {
+    fn regional_pitch_colors_scale_linearly_regardless_of_repetition_or_velocity() {
         let mut first = Vec::new();
         for key in [60, 60, 60, 60, 61, 84, 96, 96, 96, 96] {
             first.push(note(0, key, 100));
@@ -1528,10 +1344,10 @@ mod tests {
         .unwrap();
         for (seconds, key, expected) in [
             (0.0, 60, 0.0),
-            (0.0, 61, 5.0 / 12.0),
-            (0.0, 84, 7.0 / 12.0),
+            (0.0, 61, 1.0 / 36.0),
+            (0.0, 84, 2.0 / 3.0),
             (0.0, 96, 1.0),
-            (1.0, 61, 0.5), // A fresh distribution starts exactly at the section marker.
+            (1.0, 61, 1.0 / 36.0), // Changed frequency/velocity does not change pitch scaling.
         ] {
             assert!((sequence.pitch_blend_at(seconds, key) - expected).abs() < 1e-6);
         }
@@ -1546,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn unmarked_midi_and_notes_before_the_first_region_use_their_own_pitch_quantiles() {
+    fn unmarked_midi_and_notes_before_the_first_region_use_their_own_pitch_ranges() {
         let notes = vec![
             note(0, 20, 100),
             note(240, 40, 100),
@@ -1562,8 +1378,8 @@ mod tests {
         .unwrap();
         assert_eq!(unmarked.pitch_blend_at(0.0, 20), 0.0);
         assert_eq!(unmarked.pitch_blend_at(0.75, 90), 1.0);
-        assert!((unmarked.pitch_blend_at(0.0, 40) - 1.0 / 3.0).abs() < 1e-6);
-        assert!((unmarked.pitch_blend_at(0.0, 70) - 2.0 / 3.0).abs() < 1e-6);
+        assert!((unmarked.pitch_blend_at(0.0, 40) - 2.0 / 7.0).abs() < 1e-6);
+        assert!((unmarked.pitch_blend_at(0.0, 70) - 5.0 / 7.0).abs() < 1e-6);
         assert_eq!(unmarked.pitch_blend_at(0.0, 55), 0.5);
 
         let marked = parse(

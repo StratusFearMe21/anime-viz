@@ -32,9 +32,13 @@ pub struct VisualSettings {
     pub shapes: ShapeSettings,
     pub background: BackgroundSettings,
     pub triangle_stroke_width: f32,
+    /// Minimum logical-pixel width of expanding bass/drum outlines.
     pub circle_stroke_width: f32,
+    pub circle_max_stroke_width: f32,
+    /// Fraction of travel from the initial ring radius to the nearest screen edge.
+    pub circle_stroke_min_edge_fraction: f32,
     pub dancer_stroke_width: f32,
-    /// Fractions of each bass/drum shape's eased expansion toward its target.
+    /// Fractions of the nearest window-edge distance, with a stroke margin.
     pub circle_fade_start: f32,
     pub circle_fade_end: f32,
 }
@@ -53,10 +57,12 @@ impl Default for VisualSettings {
             shapes: ShapeSettings::default(),
             background: BackgroundSettings::default(),
             triangle_stroke_width: 2.0,
-            circle_stroke_width: 12.0,
+            circle_stroke_width: 4.0,
+            circle_max_stroke_width: 18.0,
+            circle_stroke_min_edge_fraction: 1.0,
             dancer_stroke_width: 3.0,
             circle_fade_start: 0.75,
-            circle_fade_end: 1.0,
+            circle_fade_end: 0.95,
         }
     }
 }
@@ -220,8 +226,7 @@ pub struct ShapeSettings {
     pub bass_cutoff: u8,
     pub bass_expansion_beats: f64,
     pub bass_expansion_curve: MotionCurve,
-    pub bass_min_edge_offset: f32,
-    pub bass_max_edge_offset: f32,
+    pub min_despawn_radius: f32,
     pub diamond_expansion_beats: f64,
     pub diamond_expansion_curve: MotionCurve,
     pub triangle_base_size: f32,
@@ -230,7 +235,9 @@ pub struct ShapeSettings {
     pub diamond_end_factor: f32,
     pub diamond_margin: f32,
     pub bass_start_fraction: f32,
+    pub bass_end_factor: f32,
     pub circle_resolution: usize,
+    pub fade_margin: f32,
     pub fallback_pitch_blend: f32,
 }
 impl Default for ShapeSettings {
@@ -240,10 +247,9 @@ impl Default for ShapeSettings {
             diamonds_enabled: true,
             bass_rings_enabled: true,
             bass_cutoff: 48,
-            bass_expansion_beats: 1.0,
+            bass_expansion_beats: 6.3,
             bass_expansion_curve: MotionCurve::CircularOut,
-            bass_min_edge_offset: -150.0,
-            bass_max_edge_offset: -10.0,
+            min_despawn_radius: 300.0,
             diamond_expansion_beats: 3.4,
             diamond_expansion_curve: MotionCurve::CircularOut,
             triangle_base_size: 18.0,
@@ -252,7 +258,9 @@ impl Default for ShapeSettings {
             diamond_end_factor: 0.5,
             diamond_margin: 24.0,
             bass_start_fraction: 0.095,
+            bass_end_factor: 0.5,
             circle_resolution: 256,
+            fade_margin: 2.0,
             fallback_pitch_blend: 0.5,
         }
     }
@@ -630,19 +638,11 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     );
     number(
         ui,
-        "Bass / drum minimum edge offset",
-        &mut s.bass_min_edge_offset,
-        -8192.0..=s.bass_max_edge_offset,
+        "Minimum bass retirement radius",
+        &mut s.min_despawn_radius,
+        0.0..=8192.0,
         " px",
     );
-    number(
-        ui,
-        "Bass / drum maximum edge offset",
-        &mut s.bass_max_edge_offset,
-        s.bass_min_edge_offset..=8192.0,
-        " px",
-    );
-    ui.small("Drum hits span these offsets by their velocity rank within each pitch for the whole song. A pitch with one velocity uses the midpoint. Melodic bass uses velocity 1–127. Negative is inside the nearest edge; positive is beyond it, in logical pixels.");
     number(
         ui,
         "Diamond expansion duration",
@@ -699,10 +699,24 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     );
     number(
         ui,
+        "Bass end fraction of diagonal",
+        &mut s.bass_end_factor,
+        0.001..=4.0,
+        "",
+    );
+    number(
+        ui,
         "Circle / heart segments",
         &mut s.circle_resolution,
         3..=2048,
         "",
+    );
+    number(
+        ui,
+        "Additional fade stroke margin",
+        &mut s.fade_margin,
+        0.0..=1024.0,
+        " px",
     );
     number(
         ui,
@@ -1161,12 +1175,28 @@ fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
     );
     number(
         ui,
-        "Bass / drum stroke",
+        "Bass / drum minimum stroke",
         &mut s.circle_stroke_width,
         0.5..=20.0,
         " px",
     );
-    ui.small("Bass and drum shapes keep this width throughout expansion and fading.");
+    s.circle_max_stroke_width = s.circle_max_stroke_width.max(s.circle_stroke_width);
+    number(
+        ui,
+        "Bass / drum maximum stroke",
+        &mut s.circle_max_stroke_width,
+        s.circle_stroke_width..=40.0,
+        " px",
+    );
+    ui.add(
+        egui::Slider::new(&mut s.circle_stroke_min_edge_fraction, 0.01..=1.0)
+            .text("Minimum stroke reached by")
+            .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+    )
+    .on_hover_text(
+        "Percentage of travel from the ring's starting size to the nearest screen edge.",
+    );
+    ui.small("Rings start at the maximum width and thin linearly as they expand. Later notes do not change their width.");
     ui.add(
         egui::Slider::new(&mut s.circle_fade_start, 0.0..=s.circle_fade_end - 0.05)
             .text("Fade begins")
@@ -1177,7 +1207,7 @@ fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
             .text("Fade gone by")
             .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
     );
-    ui.small("Fade fractions follow each shape's expansion toward its velocity-selected target. At 100%, the shape reaches that target before disappearing.");
+    ui.small("Fade fractions follow the nearest window edge, accounting for stroke width. Minimum radius and edge contact can extend the fade.");
 }
 
 impl VisualSettings {
@@ -1202,6 +1232,8 @@ impl VisualSettings {
                 self.shapes = defaults.shapes;
                 self.triangle_stroke_width = defaults.triangle_stroke_width;
                 self.circle_stroke_width = defaults.circle_stroke_width;
+                self.circle_max_stroke_width = defaults.circle_max_stroke_width;
+                self.circle_stroke_min_edge_fraction = defaults.circle_stroke_min_edge_fraction;
                 self.circle_fade_start = defaults.circle_fade_start;
                 self.circle_fade_end = defaults.circle_fade_end;
             }
@@ -1377,12 +1409,16 @@ mod tests {
         };
         let mut settings = VisualSettings {
             triangle_stroke_width: 7.0,
+            circle_stroke_width: 5.0,
+            circle_max_stroke_width: 25.0,
+            circle_stroke_min_edge_fraction: 0.6,
             ..default()
         };
         settings.lasers.length = 120.0;
         settings.shapes.bass_expansion_curve = MotionCurve::Linear;
-        settings.shapes.bass_min_edge_offset = -320.0;
-        settings.shapes.bass_max_edge_offset = 440.0;
+        settings.shapes.min_despawn_radius = 440.0;
+        settings.shapes.bass_end_factor = 0.8;
+        settings.shapes.fade_margin = 20.0;
         settings.shapes.diamond_expansion_curve = MotionCurve::QuadraticIn;
         for _ in 0..3 {
             frame(&ctx, &mut panel, &mut settings, vec![]);
@@ -1425,7 +1461,16 @@ mod tests {
             VisualSettings::default().triangle_stroke_width
         );
         assert_eq!(settings.shapes, ShapeSettings::default());
-        assert_eq!(settings.circle_fade_end, 1.0);
+        assert_eq!(
+            settings.circle_stroke_width,
+            VisualSettings::default().circle_stroke_width
+        );
+        assert_eq!(
+            settings.circle_max_stroke_width,
+            VisualSettings::default().circle_max_stroke_width
+        );
+        assert_eq!(settings.circle_stroke_min_edge_fraction, 1.0);
+        assert_eq!(settings.circle_fade_end, 0.95);
         assert_eq!(settings.lasers.length, 120.0);
     }
 

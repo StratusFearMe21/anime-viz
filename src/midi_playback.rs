@@ -113,7 +113,6 @@ pub struct MidiPlayback {
 impl MidiPlayback {
     pub fn new(mut sequence: MidiSequence) -> Self {
         sequence.ensure_pitch_ranges();
-        sequence.ensure_drum_velocity_ranks();
         Self::from_shared(Arc::new(sequence))
     }
 
@@ -283,10 +282,6 @@ impl MidiPlayback {
 
     pub fn pitch_blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
         self.sequence.pitch_blend_option_at(seconds, key)
-    }
-
-    pub fn drum_expansion_blend(&self, key: u8, velocity: u8) -> Option<f32> {
-        self.sequence.drum_expansion_blend(key, velocity)
     }
 
     fn update_clock(&mut self, audio_now: Option<f64>, sampler_position: Option<f64>) {

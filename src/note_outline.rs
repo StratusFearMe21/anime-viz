@@ -67,6 +67,9 @@ pub(crate) struct NoteOutline {
     pub shape: OutlineShape,
     pub resolution: usize,
     pub width: f32,
+    /// A fixed reference width lets animated strokes share one tessellation.
+    /// None follows rendered width edits, as for melodic triangles and diamonds.
+    pub tessellation_width: Option<f32>,
     pub color: LinearRgba,
 }
 
@@ -76,6 +79,7 @@ impl Default for NoteOutline {
             shape: OutlineShape::Bass(BassShape::Circle),
             resolution: 256,
             width: 12.0,
+            tessellation_width: None,
             color: LinearRgba::WHITE,
         }
     }
@@ -108,7 +112,7 @@ struct CachedOutline {
     mesh: Handle<Mesh>,
 }
 
-/// One current tessellation per shape. Width/resolution edits replace entries,
+/// One current tessellation per shape. Reference width/resolution edits replace entries,
 /// so dragging a setting never retains a history of obsolete meshes.
 #[derive(Resource, Default)]
 pub(crate) struct OutlineCache {
@@ -120,18 +124,19 @@ pub(crate) struct OutlineCache {
 impl OutlineCache {
     fn mesh(&mut self, outline: &NoteOutline, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
         let resolution = outline.shape.resolution(outline.resolution);
+        let width = outline.tessellation_width.unwrap_or(outline.width);
         if let Some(entry) = self.meshes.get(&outline.shape)
             && entry.resolution == resolution
-            && entry.width == outline.width
+            && entry.width == width
         {
             return entry.mesh.clone();
         }
-        let mesh = meshes.add(tessellate(outline.shape, resolution, outline.width));
+        let mesh = meshes.add(tessellate(outline.shape, resolution, width));
         self.meshes.insert(
             outline.shape,
             CachedOutline {
                 resolution,
-                width: outline.width,
+                width,
                 mesh: mesh.clone(),
             },
         );
@@ -246,12 +251,13 @@ mod tests {
         for shape in [
             OutlineShape::ApproachTriangle,
             OutlineShape::NoteDiamond,
-            OutlineShape::Bass(BassShape::Square),
-            OutlineShape::Bass(BassShape::Triangle),
-            OutlineShape::Bass(BassShape::Trapezoid),
-            OutlineShape::Bass(BassShape::Hexagon),
-            OutlineShape::Bass(BassShape::Pentagon),
-            OutlineShape::Bass(BassShape::Diamond),
+            OutlineShape::Bass(BassShape::Polygon(4)),
+            OutlineShape::Bass(BassShape::Polygon(3)),
+            OutlineShape::Bass(BassShape::Polygon(5)),
+            OutlineShape::Bass(BassShape::Polygon(6)),
+            OutlineShape::Bass(BassShape::Polygon(7)),
+            OutlineShape::Bass(BassShape::Polygon(8)),
+            OutlineShape::Bass(BassShape::Polygon(9)),
         ] {
             let width = 12.0;
             let radius = 128.0;
@@ -314,7 +320,7 @@ mod tests {
         for shape in [
             OutlineShape::Bass(BassShape::Circle),
             OutlineShape::Bass(BassShape::Heart),
-            OutlineShape::Bass(BassShape::Square),
+            OutlineShape::Bass(BassShape::Polygon(4)),
         ] {
             for resolution in [3, 32, 256, 1024] {
                 for width in [0.5, 12.0, 20.0] {
@@ -354,7 +360,7 @@ mod tests {
             bass.push(
                 app.world_mut()
                     .spawn(NoteOutline {
-                        shape: OutlineShape::Bass(BassShape::Square),
+                        shape: OutlineShape::Bass(BassShape::Polygon(4)),
                         ..default()
                     })
                     .id(),
@@ -410,6 +416,71 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<OutlineCache>().tessellations, 8);
         assert_eq!(app.world().resource::<OutlineCache>().meshes.len(), 3);
+    }
+
+    #[test]
+    fn tapering_strokes_share_tessellation_without_rebuilding_per_frame() {
+        use bevy::asset::AssetEvent;
+        let mut app = app();
+        let notes: Vec<_> = (0..3)
+            .map(|_| {
+                app.world_mut()
+                    .spawn(NoteOutline {
+                        shape: OutlineShape::Bass(BassShape::Polygon(4)),
+                        width: 14.0,
+                        tessellation_width: Some(14.0),
+                        ..default()
+                    })
+                    .id()
+            })
+            .collect();
+        app.update();
+        let shared = app.world().get::<Mesh2d>(notes[0]).unwrap().0.clone();
+        app.world_mut()
+            .resource_mut::<Messages<AssetEvent<Mesh>>>()
+            .clear();
+        for frame in 0..20 {
+            for (index, &entity) in notes.iter().enumerate() {
+                app.world_mut()
+                    .get_mut::<NoteOutline>(entity)
+                    .unwrap()
+                    .width = 14.0 - ((frame + index) as f32).min(11.5);
+            }
+            app.update();
+            for &entity in &notes {
+                assert_eq!(app.world().get::<Mesh2d>(entity).unwrap().0, shared);
+                let handle = app
+                    .world()
+                    .get::<MeshMaterial2d<OutlineMaterial>>(entity)
+                    .unwrap();
+                let material = app
+                    .world()
+                    .resource::<Assets<OutlineMaterial>>()
+                    .get(&handle.0)
+                    .unwrap();
+                assert_eq!(
+                    material.stroke.x,
+                    app.world().get::<NoteOutline>(entity).unwrap().width
+                );
+            }
+            assert_eq!(app.world().resource::<OutlineCache>().tessellations, 1);
+            assert!(
+                !app.world_mut()
+                    .resource_mut::<Messages<AssetEvent<Mesh>>>()
+                    .drain()
+                    .any(|event| event.is_modified(shared.id()))
+            );
+        }
+        // Editing the configured maximum refreshes the shared mesh exactly once.
+        for &entity in &notes {
+            app.world_mut()
+                .get_mut::<NoteOutline>(entity)
+                .unwrap()
+                .tessellation_width = Some(20.0);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<OutlineCache>().tessellations, 2);
+        assert_eq!(app.world().resource::<OutlineCache>().meshes.len(), 1);
     }
 
     #[test]
@@ -494,13 +565,13 @@ mod tests {
         fn center(index: usize, portrait: bool) -> Vec2 {
             if portrait {
                 Vec2::new(
-                    -150.0 + (index % 2) as f32 * 300.0,
-                    400.0 - (index / 2) as f32 * 200.0,
+                    -240.0 + (index % 3) as f32 * 240.0,
+                    360.0 - (index / 3) as f32 * 240.0,
                 )
             } else {
                 Vec2::new(
-                    -400.0 + (index % 5) as f32 * 200.0,
-                    160.0 - (index / 5) as f32 * 240.0,
+                    -360.0 + (index % 4) as f32 * 240.0,
+                    190.0 - (index / 4) as f32 * 190.0,
                 )
             }
         }
@@ -553,17 +624,22 @@ mod tests {
                 OutlineShape::ApproachTriangle,
                 OutlineShape::NoteDiamond,
                 OutlineShape::Bass(BassShape::Circle),
-                OutlineShape::Bass(BassShape::Square),
-                OutlineShape::Bass(BassShape::Triangle),
-                OutlineShape::Bass(BassShape::Trapezoid),
-                OutlineShape::Bass(BassShape::Hexagon),
-                OutlineShape::Bass(BassShape::Pentagon),
+                OutlineShape::Bass(BassShape::Polygon(4)),
+                OutlineShape::Bass(BassShape::Polygon(3)),
+                OutlineShape::Bass(BassShape::Polygon(5)),
+                OutlineShape::Bass(BassShape::Polygon(6)),
+                OutlineShape::Bass(BassShape::Polygon(7)),
+                OutlineShape::Bass(BassShape::Polygon(8)),
+                OutlineShape::Bass(BassShape::Polygon(9)),
                 OutlineShape::Bass(BassShape::Heart),
-                OutlineShape::Bass(BassShape::Diamond),
             ];
             for shape in shapes {
                 commands.spawn(NoteOutline {
                     shape,
+                    tessellation_width: match shape {
+                        OutlineShape::Bass(_) => Some(14.0),
+                        _ => None,
+                    },
                     color: LinearRgba::new(0.2, 0.8, 0.5, 0.5),
                     ..default()
                 });
@@ -597,6 +673,12 @@ mod tests {
             for (i, (mut outline, mut transform)) in notes.iter_mut().enumerate() {
                 outline.width = if smoke.phase < 2 { 12.0 } else { 4.0 };
                 transform.translation = center(i, smoke.phase == 5).extend(0.0);
+                // Align the quadrilateral and its closing corner with the pixel probes.
+                transform.rotation = if outline.shape == OutlineShape::Bass(BassShape::Polygon(4)) {
+                    Quat::from_rotation_z(3.0 * std::f32::consts::FRAC_PI_4)
+                } else {
+                    Quat::IDENTITY
+                };
                 transform.scale = Vec3::splat(radius(smoke.phase));
             }
             smoke.frames += 1;
@@ -681,10 +763,11 @@ mod tests {
         }
         assert!((3..=5).contains(&samples[2].0));
         assert!((3..=5).contains(&samples[5].0));
-        assert_eq!(samples[0].4, 10);
-        assert_eq!(samples[1].4, 10);
-        assert_eq!(samples[2].4, 20);
-        assert_eq!(samples[5].4, 20);
+        assert_eq!(samples[0].4, 11);
+        assert_eq!(samples[1].4, 11);
+        // Bass/drum width changes reuse geometry; only two melodic meshes rebuild.
+        assert_eq!(samples[2].4, 13);
+        assert_eq!(samples[5].4, 13);
         println!(
             "Closed note meshes verified through expansion, width edits, bloom and portrait resize; screenshots: {}",
             directory.display()

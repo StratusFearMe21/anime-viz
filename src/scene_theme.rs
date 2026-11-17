@@ -138,7 +138,7 @@ impl ScenePalette {
         LinearRgba::rgb(rgb.red, rgb.green, rgb.blue)
     }
 
-    /// Region-relative pitch quantiles span the Oklab gradient; velocity scales luminance
+    /// Region-relative pitch positions span the Oklab gradient; velocity scales luminance
     /// in linear RGB, preserving the blended chromaticity and opaque stroke.
     #[cfg(test)]
     pub fn note_color(self, pitch_blend: f32, velocity: u8) -> Color {
