@@ -39,7 +39,7 @@ xpu = [
     "torch>=2.15.0",
     "torchaudio>=2.11.1",
     "torchvision>=0.29.2",
-    "triton-xpu>=3.9.0",
+    "triton-xpu>=3.9.0; sys_platform != 'darwin'",
 ]
 
 [[tool.uv.index]]
@@ -51,11 +51,12 @@ explicit = true
 requires = ["uv_build>=0.13.7,<0.14.0"]
 build-backend = "uv_build"
 
+# XPU wheels exist only for Linux/Windows. macOS uses PyPI's MPS-capable Torch.
 [tool.uv.sources]
-torch = { index = "pytorch-xpu", extra = "xpu" }
-torchaudio = { index = "pytorch-xpu", extra = "xpu" }
-torchvision = { index = "pytorch-xpu", extra = "xpu" }
-triton-xpu = { index = "pytorch-xpu", extra = "xpu" }
+torch = { index = "pytorch-xpu", marker = "sys_platform != 'darwin'" }
+torchaudio = { index = "pytorch-xpu", marker = "sys_platform != 'darwin'" }
+torchvision = { index = "pytorch-xpu", marker = "sys_platform != 'darwin'" }
+triton-xpu = { index = "pytorch-xpu", marker = "sys_platform != 'darwin'" }
 
 # The released madmom predates Python 3.11 and NumPy 2 support.
 madmom = { git = "https://github.com/CPJKU/madmom", rev = "27f032e8947204902c675e5e341a3faf5dc86dae" }

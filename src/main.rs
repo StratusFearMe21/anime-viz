@@ -159,9 +159,17 @@ fn configure_frame_schedules(app: &mut App) {
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app.add_systems(ExtractSchedule, apply_render_executor);
         render_app.edit_schedule(Render, |schedule| {
-            schedule.set_executor(SingleThreadedExecutor::new());
+            set_frame_executor(schedule, render_schedule_parallel(false));
         });
     }
+}
+
+/// With pipelined rendering, `Render` runs on the render thread. Only Bevy's
+/// multi-threaded executor forwards `NonSendMarker` systems such as macOS
+/// `create_surfaces` back to the main thread; a single-threaded executor would
+/// touch the `NSView` from the render thread and panic.
+fn render_schedule_parallel(parallel: bool) -> bool {
+    parallel || cfg!(any(target_os = "macos", target_os = "ios"))
 }
 
 fn set_frame_executor(schedule: &mut Schedule, parallel: bool) {
@@ -192,7 +200,7 @@ fn apply_render_executor(
     settings: Extract<Res<VisualSettings>>,
     mut previous: Local<bool>,
 ) {
-    let parallel = settings.rendering.parallel_schedules;
+    let parallel = render_schedule_parallel(settings.rendering.parallel_schedules);
     if *previous == parallel {
         return;
     }

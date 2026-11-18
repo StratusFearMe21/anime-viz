@@ -52,6 +52,10 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   in this scene benefit from avoiding worker dispatch overhead. This does not
   disable the separate pipelined render thread, audio thread, async task pools,
   native offline parallel analysis, or the required parallel compiler frontend.
+  On macOS/iOS, `Render` always keeps the multi-threaded executor: with
+  pipelined rendering only it forwards `NonSendMarker` systems (Bevy's
+  `create_surfaces`) to the main thread, and a single-threaded executor panics
+  with "can only access NSView on the main thread".
   Retain system ordering and deferred-command visibility. Rebenchmark this
   choice if the scene grows substantially; the playback benchmark can restore
   the former executors with `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1`.
