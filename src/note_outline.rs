@@ -221,11 +221,14 @@ pub(crate) fn sync_meshes(
     mut cache: ResMut<OutlineCache>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<OutlineMaterial>>,
-    mut outlines: Query<(
-        &NoteOutline,
-        &mut Mesh2d,
-        &mut MeshMaterial2d<OutlineMaterial>,
-    )>,
+    mut outlines: Query<
+        (
+            &NoteOutline,
+            &mut Mesh2d,
+            &mut MeshMaterial2d<OutlineMaterial>,
+        ),
+        Changed<NoteOutline>,
+    >,
 ) {
     for (outline, mut mesh, mut material) in &mut outlines {
         let cached = cache.mesh(outline, &mut meshes);

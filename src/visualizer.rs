@@ -224,6 +224,7 @@ struct NoteGeometry {
 #[require(Transform, TransientGeometry, TrackBlend, NoteOutline, VisualBeatClock)]
 struct DiamondPulse {
     note: MidiNoteEvent,
+    color: LinearRgba,
     clock: f64,
     duration_beats: f64,
 }
@@ -234,7 +235,7 @@ type DiamondAnimation = (
     &'static mut Transform,
     &'static mut NoteOutline,
     &'static VisualBeatClock,
-    &'static TrackBlend,
+    Ref<'static, TrackBlend>,
 );
 
 #[derive(Component)]
@@ -443,6 +444,7 @@ fn spawn_diamonds(
     mut hits: MessageReader<MidiNoteEvent>,
     players: Query<&MidiPlayback>,
     settings: Res<VisualSettings>,
+    palette: Res<ScenePalette>,
 ) {
     for note in hits.read() {
         if note.kind != NoteKind::On || is_bass_with(note, settings.shapes.bass_cutoff) {
@@ -453,6 +455,7 @@ fn spawn_diamonds(
         };
         // Hidden diamonds retain their musical phase so enabling them mid-note
         // reveals the current expansion, just like the triangle visibility controls.
+        let blend = TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN));
         commands.spawn((
             Name::new(format!(
                 "Expanding diamond: MIDI {} at {:.3}s",
@@ -460,10 +463,13 @@ fn spawn_diamonds(
             )),
             DiamondPulse {
                 note: *note,
+                color: palette
+                    .note_color_with(blend.value(&settings), note.velocity, &settings.palettes)
+                    .to_linear(),
                 clock: player.position_seconds().unwrap_or(note.seconds),
                 duration_beats: settings.shapes.diamond_expansion_beats,
             },
-            TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN)),
+            blend,
             player.visual_beat_clock(),
         ));
     }
@@ -600,11 +606,25 @@ fn animate_diamonds(
     palette: Res<ScenePalette>,
     mut diamonds: Query<DiamondAnimation>,
 ) {
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let size = Vec2::new(window.width(), window.height());
+    let size = windows
+        .single()
+        .ok()
+        .map(|window| Vec2::new(window.width(), window.height()));
     for (entity, mut pulse, mut transform, mut outline, beat_clock, blend) in &mut diamonds {
+        // Resource change ticks advance even without a primary window. Refresh
+        // cached RGB before the drawing guard so those edits cannot be lost.
+        if palette.is_changed() || settings.is_changed() || blend.is_changed() {
+            pulse.color = palette
+                .note_color_with(
+                    blend.value(&settings),
+                    pulse.note.velocity,
+                    &settings.palettes,
+                )
+                .to_linear();
+        }
+        let Some(size) = size else {
+            continue;
+        };
         let song = pulse.note.song;
         advance_clock(&mut pulse.clock, song, &players, time.delta_seconds());
         let age = beat_clock.elapsed_beats(pulse.note.seconds, pulse.clock);
@@ -613,26 +633,17 @@ fn animate_diamonds(
             continue;
         }
         let radius = diamond_radius_with(age, size, pulse.duration_beats, &settings.shapes);
-        transform.translation = Vec3::ZERO;
-        transform.rotation = Quat::IDENTITY;
-        transform.scale = Vec3::splat(radius);
+        transform.set_if_neq(Transform::from_scale(Vec3::splat(radius)));
         let next = NoteOutline {
             shape: OutlineShape::NoteDiamond,
             resolution: 0,
             width: settings.triangle_stroke_width,
             tessellation_width: None,
-            color: palette
-                .note_color_with(
-                    blend.value(&settings),
-                    pulse.note.velocity,
-                    &settings.palettes,
-                )
-                .to_linear()
-                .with_alpha(if settings.shapes.diamonds_enabled {
-                    1.0
-                } else {
-                    0.0
-                }),
+            color: pulse.color.with_alpha(if settings.shapes.diamonds_enabled {
+                1.0
+            } else {
+                0.0
+            }),
         };
         if *outline != next {
             *outline = next;
@@ -858,6 +869,132 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use std::time::Duration;
+
+    fn cached_diamond_app() -> (App, Entity, Entity, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>()
+            .add_message::<MidiNoteEvent>()
+            .add_systems(Update, (spawn_diamonds, animate_diamonds).chain());
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let mut playback = MidiPlayback::new(default());
+        playback.set_test_position(0.25);
+        let song = app.world_mut().spawn(playback).id();
+        app.world_mut().write_message(MidiNoteEvent {
+            song,
+            velocity: 73,
+            ..note(60, 0)
+        });
+        app.update();
+        let diamond = app
+            .world_mut()
+            .query_filtered::<Entity, With<DiamondPulse>>()
+            .single(app.world())
+            .unwrap();
+        (app, song, window, diamond)
+    }
+
+    fn assert_diamond_color(app: &App, diamond: Entity) {
+        let world = app.world();
+        let settings = world.resource::<VisualSettings>();
+        let pulse = world.get::<DiamondPulse>(diamond).unwrap();
+        let blend = world.get::<TrackBlend>(diamond).unwrap();
+        let expected = world
+            .resource::<ScenePalette>()
+            .note_color_with(
+                blend.value(settings),
+                pulse.note.velocity,
+                &settings.palettes,
+            )
+            .to_linear()
+            .with_alpha(if settings.shapes.diamonds_enabled {
+                1.0
+            } else {
+                0.0
+            });
+        assert_eq!(world.get::<NoteOutline>(diamond).unwrap().color, expected);
+    }
+
+    #[test]
+    fn diamond_color_edits_apply_while_hidden_paused_and_after_completion() {
+        let (mut app, song, _, diamond) = cached_diamond_app();
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_paused(true, None);
+        let original = *app.world().get::<Transform>(diamond).unwrap();
+        for completed in [false, true] {
+            if completed {
+                app.world_mut().despawn(song);
+            }
+            for hidden in [true, false] {
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .diamonds_enabled = !hidden;
+                *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Jewel;
+                app.update();
+                assert_diamond_color(&app, diamond);
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .palettes
+                    .colors[ScenePalette::Jewel as usize][1] = [23, 209, 87];
+                app.update();
+                assert_diamond_color(&app, diamond);
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .palettes
+                    .colors[ScenePalette::Jewel as usize][2] = [244, 53, 139];
+                app.update();
+                assert_diamond_color(&app, diamond);
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .fallback_track_blend = 0.17;
+                app.update();
+                assert_diamond_color(&app, diamond);
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .palettes
+                    .note_brightness_gain = 0.61;
+                app.update();
+                assert_diamond_color(&app, diamond);
+                app.world_mut().get_mut::<TrackBlend>(diamond).unwrap().0 = 0.83;
+                app.update();
+                assert_diamond_color(&app, diamond);
+                app.update(); // An ordinary frame must retain the current color and phase.
+                assert_diamond_color(&app, diamond);
+                assert_eq!(*app.world().get::<Transform>(diamond).unwrap(), original);
+                app.world_mut().get_mut::<TrackBlend>(diamond).unwrap().0 = f32::NAN;
+            }
+        }
+    }
+
+    #[test]
+    fn diamond_color_edits_are_retained_until_a_window_is_available_again() {
+        let (mut app, _, window, diamond) = cached_diamond_app();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = true;
+        app.update();
+        app.world_mut().despawn(window);
+        *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Sunset;
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .palettes
+            .note_brightness_gain = 0.42;
+        app.world_mut().get_mut::<TrackBlend>(diamond).unwrap().0 = 0.21;
+        app.update();
+        app.update(); // Change ticks expire while drawing has no primary window.
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.update();
+        assert_diamond_color(&app, diamond);
+    }
 
     #[test]
     fn diamonds_default_hidden_follow_the_note_clock_and_toggle_without_restarting() {

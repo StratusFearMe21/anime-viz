@@ -16,6 +16,10 @@ use crate::{
 
 pub struct PitchBackgroundPlugin;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "visual_regression.rs"]
+mod visual_regression;
+
 impl Plugin for PitchBackgroundPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VisualSettings>()
@@ -333,7 +337,7 @@ fn animate_moving_notes(
 
 /// A non-overlapping draw region containing the final overlap color.
 #[derive(Component)]
-struct BackgroundRegion(usize);
+struct BackgroundRegion;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CoverageSpan {
@@ -352,21 +356,30 @@ struct CrossBand {
 }
 
 /// Only the short ends brighten: top/bottom in landscape, left/right in portrait.
+#[cfg(test)]
 fn edge_bands(across: f32, coverage: f32) -> Vec<CrossBand> {
+    let mut bands = Vec::new();
+    edge_bands_into(across, coverage, &mut bands);
+    bands
+}
+
+fn edge_bands_into(across: f32, coverage: f32, bands: &mut Vec<CrossBand>) {
+    bands.clear();
     if !across.is_finite() || across <= 0.0 {
-        return Vec::new();
+        return;
     }
     let half = across * 0.5;
     if !coverage.is_finite() || coverage <= 0.0 {
-        return vec![CrossBand {
+        bands.push(CrossBand {
             start: -half,
             end: half,
             edge: 0.0,
-        }];
+        });
+        return;
     }
     let width = half * coverage.min(1.0);
     let steps = (width.ceil() as usize).clamp(1, EDGE_STEPS);
-    let mut bands = Vec::with_capacity(steps * 2 + 1);
+    bands.reserve(steps * 2 + 1);
     for step in 0..steps {
         bands.push(CrossBand {
             start: -half + width * step as f32 / steps as f32,
@@ -388,16 +401,29 @@ fn edge_bands(across: f32, coverage: f32) -> Vec<CrossBand> {
             edge: 1.0 - step as f32 / steps as f32,
         });
     }
-    bands
 }
 
 /// All notes share a color and fill the cross axis, so only overlap coverage
 /// along the pitch axis is needed. This avoids per-pixel scene sampling and
 /// preserves the existing HDR/MSAA cameras and foreground rendering.
+#[cfg(test)]
 fn coverage_spans(notes: impl Iterator<Item = (f32, f32)>, along: f32) -> Vec<CoverageSpan> {
     let mut edges = Vec::new();
+    let mut spans = Vec::new();
+    coverage_spans_into(notes, along, &mut edges, &mut spans);
+    spans
+}
+
+fn coverage_spans_into(
+    notes: impl Iterator<Item = (f32, f32)>,
+    along: f32,
+    edges: &mut Vec<(f32, f32, i32)>,
+    spans: &mut Vec<CoverageSpan>,
+) {
+    edges.clear();
+    spans.clear();
     if !along.is_finite() || along <= 0.0 {
-        return Vec::new();
+        return;
     }
     let half_strip = along / (2 * PITCH_CLASSES) as f32;
     let half_view = along * 0.5;
@@ -414,7 +440,6 @@ fn coverage_spans(notes: impl Iterator<Item = (f32, f32)>, along: f32) -> Vec<Co
         }
     }
     edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut spans: Vec<CoverageSpan> = Vec::new();
     let mut previous = 0.0;
     // Positive finite f32 alphas have the same ordering as their u32 bits.
     let mut alphas: BTreeMap<u32, u32> = BTreeMap::new();
@@ -477,32 +502,46 @@ fn coverage_spans(notes: impl Iterator<Item = (f32, f32)>, along: f32) -> Vec<Co
         }
         previous = position;
     }
-    spans
 }
 
 /// A single note retains its source color. Each additional note adds a fixed
 /// Oklab L increment (percentage points), preserving a/b until RGB gamut clipping.
 #[cfg(test)]
 fn overlap_color(source: Color, layers: f32, boost: f32) -> Color {
-    boosted_color(source, (layers - 1.0).max(0.0) * boost)
+    BackgroundColor::new(source).boosted((layers - 1.0).max(0.0) * boost)
 }
 
-fn boosted_color(source: Color, boost: f32) -> Color {
-    if !boost.is_finite() || boost <= 0.0 {
-        return source.with_alpha(1.0);
+/// Convert the shared source once, then change only Oklab lightness per band.
+struct BackgroundColor {
+    source: Color,
+    lab: Oklab<f32>,
+}
+
+impl BackgroundColor {
+    fn new(source: Color) -> Self {
+        let rgb = source.to_linear();
+        Self {
+            source,
+            lab: Oklab::from_color(LinSrgb::new(rgb.red, rgb.green, rgb.blue)),
+        }
     }
-    let rgb = source.to_linear();
-    let mut lab: Oklab<f32> = Oklab::from_color(LinSrgb::new(rgb.red, rgb.green, rgb.blue));
-    lab.l = (lab.l + boost / 100.0).min(1.0);
-    if lab.l >= 1.0 {
-        return Color::WHITE;
+
+    fn boosted(&self, boost: f32) -> Color {
+        if !boost.is_finite() || boost <= 0.0 {
+            return self.source.with_alpha(1.0);
+        }
+        let mut lab = self.lab;
+        lab.l = (lab.l + boost / 100.0).min(1.0);
+        if lab.l >= 1.0 {
+            return Color::WHITE;
+        }
+        let rgb: LinSrgb<f32> = LinSrgb::from_color(lab);
+        Color::linear_rgb(rgb.red, rgb.green, rgb.blue)
     }
-    let rgb: LinSrgb<f32> = LinSrgb::from_color(lab);
-    Color::linear_rgb(rgb.red, rgb.green, rgb.blue)
 }
 
 fn region_color(
-    source: Color,
+    source: &BackgroundColor,
     span: &CoverageSpan,
     edge: f32,
     settings: &BackgroundSettings,
@@ -516,18 +555,34 @@ fn region_color(
     };
     let boost = (span.layers - 1.0) * amount(settings.overlap_lightness)
         + edge * amount(settings.edge_lightness);
-    boosted_color(source, boost).with_alpha(span.opacity)
+    source.boosted(boost).with_alpha(span.opacity)
 }
+
+#[derive(Default)]
+struct CompositorBuffers {
+    edges: Vec<(f32, f32, i32)>,
+    spans: Vec<CoverageSpan>,
+    bands: Vec<CrossBand>,
+    band_style: Option<(f32, f32)>,
+    colors: Vec<Color>,
+    tiles: Vec<(Color, Vec2, Vec3)>,
+    region_entities: Vec<Entity>,
+    active_regions: usize,
+}
+
+type RegionSprites = (
+    &'static mut Sprite,
+    &'static mut Transform,
+    &'static mut Visibility,
+);
 
 fn composite_moving_notes(
     mut commands: Commands,
     windows: Query<&Window, With<PrimaryWindow>>,
     notes: Query<(&Transform, &Visibility, &Sprite), With<MovingPitchNote>>,
-    mut regions: Query<
-        (Entity, &BackgroundRegion, &mut Sprite, &mut Transform),
-        Without<MovingPitchNote>,
-    >,
+    mut regions: Query<RegionSprites, (With<BackgroundRegion>, Without<MovingPitchNote>)>,
     scene: (Res<ScenePalette>, Option<Res<VisualSettings>>),
+    mut buffers: Local<CompositorBuffers>,
 ) {
     let (palette, settings) = scene;
     let settings = settings.as_deref().cloned().unwrap_or_default();
@@ -536,27 +591,38 @@ fn composite_moving_notes(
         .ok()
         .map(|w| Vec2::new(w.width(), w.height()));
     let layout = size.map(|size| PitchLayout::with_settings(size, &settings.background));
-    let spans = layout
-        .filter(|_| settings.background.enabled)
-        .map_or_else(Vec::new, |layout| {
-            coverage_spans(
-                notes
-                    .iter()
-                    .filter(|(_, visibility, _)| **visibility != Visibility::Hidden)
-                    .map(|(transform, _, sprite)| {
-                        let center = if layout.portrait {
-                            transform.translation.y
-                        } else {
-                            transform.translation.x
-                        };
-                        (center, sprite.color.alpha())
-                    }),
-                layout.along,
-            )
-        });
-    let source = note_color(*palette, &settings);
-    let bands = layout.map_or_else(Vec::new, |layout| {
-        edge_bands(
+    let CompositorBuffers {
+        edges,
+        spans,
+        bands,
+        band_style,
+        colors,
+        tiles,
+        region_entities,
+        active_regions,
+    } = &mut *buffers;
+    spans.clear();
+    if let Some(layout) = layout.filter(|_| settings.background.enabled) {
+        coverage_spans_into(
+            notes
+                .iter()
+                .filter(|(_, visibility, _)| **visibility != Visibility::Hidden)
+                .map(|(transform, _, sprite)| {
+                    let center = if layout.portrait {
+                        transform.translation.y
+                    } else {
+                        transform.translation.x
+                    };
+                    (center, sprite.color.alpha())
+                }),
+            layout.along,
+            edges,
+            spans,
+        );
+    }
+    let source = BackgroundColor::new(note_color(*palette, &settings));
+    let next_band_style = layout.map(|layout| {
+        (
             layout.across,
             if settings.background.edge_lightness > 0.0 {
                 settings.background.edge_coverage / 100.0
@@ -565,13 +631,24 @@ fn composite_moving_notes(
             },
         )
     });
-    let mut tiles = Vec::with_capacity(spans.len() * bands.len());
-    for span in &spans {
+    if *band_style != next_band_style {
+        if let Some((across, coverage)) = next_band_style {
+            edge_bands_into(across, coverage, bands);
+        } else {
+            bands.clear();
+        }
+        *band_style = next_band_style;
+    }
+    tiles.clear();
+    tiles.reserve(spans.len() * bands.len());
+    for span in spans.iter() {
         let layout = layout.expect("a span requires a viewport");
-        let colors: Vec<_> = bands[..bands.len().div_ceil(2)]
-            .iter()
-            .map(|band| region_color(source, span, band.edge, &settings.background))
-            .collect();
+        colors.clear();
+        colors.extend(
+            bands[..bands.len().div_ceil(2)]
+                .iter()
+                .map(|band| region_color(&source, span, band.edge, &settings.background)),
+        );
         for (index, band) in bands.iter().enumerate() {
             let size = layout.point(span.end - span.start, band.end - band.start);
             let center = layout.point((span.start + span.end) * 0.5, (band.start + band.end) * 0.5);
@@ -579,34 +656,45 @@ fn composite_moving_notes(
             tiles.push((color, size, center.extend(1.0)));
         }
     }
-    let mut occupied = vec![false; tiles.len()];
-    for (entity, region, mut sprite, mut transform) in &mut regions {
-        let Some(&(color, size, translation)) = tiles.get(region.0) else {
-            commands.entity(entity).try_despawn();
-            continue;
-        };
-        if sprite.color != color || sprite.custom_size != Some(size) {
-            sprite.color = color;
-            sprite.custom_size = Some(size);
-        }
-        if transform.translation != translation {
-            transform.translation = translation;
-        }
-        occupied[region.0] = true;
-    }
-    for (index, &(color, size, translation)) in tiles
+    // Visit only active tiles and the ones just retired. Hidden capacity should
+    // not make every later frame pay for the session's busiest scene.
+    for &entity in region_entities
         .iter()
-        .enumerate()
-        .filter(|(index, _)| !occupied[*index])
+        .take(*active_regions)
+        .skip(tiles.len())
     {
-        commands.spawn((
-            Name::new("Background overlap region"),
-            BackgroundRegion(index),
-            Sprite::from_color(color, size),
-            Transform::from_translation(translation),
-            RenderLayers::layer(2),
-        ));
+        if let Ok((_, _, mut visibility)) = regions.get_mut(entity) {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
     }
+    if region_entities.len() < tiles.len() {
+        region_entities.resize(tiles.len(), Entity::PLACEHOLDER);
+    }
+    for (index, &(color, size, translation)) in tiles.iter().enumerate() {
+        if let Ok((mut sprite, mut transform, mut visibility)) =
+            regions.get_mut(region_entities[index])
+        {
+            visibility.set_if_neq(Visibility::Inherited);
+            if sprite.color != color || sprite.custom_size != Some(size) {
+                sprite.color = color;
+                sprite.custom_size = Some(size);
+            }
+            if transform.translation != translation {
+                transform.translation = translation;
+            }
+        } else {
+            region_entities[index] = commands
+                .spawn((
+                    Name::new("Background overlap region"),
+                    BackgroundRegion,
+                    Sprite::from_color(color, size),
+                    Transform::from_translation(translation),
+                    RenderLayers::layer(2),
+                ))
+                .id();
+        }
+    }
+    *active_regions = tiles.len();
 }
 
 #[cfg(test)]
@@ -811,7 +899,8 @@ mod tests {
             ..default()
         };
         for (edge, expected) in [(0.0, 0.35), (0.5, 0.4), (1.0, 0.45)] {
-            let color = region_color(source, &span, edge, &settings).to_linear();
+            let color =
+                region_color(&BackgroundColor::new(source), &span, edge, &settings).to_linear();
             let actual: Oklab<f32> =
                 Oklab::from_color(LinSrgb::new(color.red, color.green, color.blue));
             assert!((actual.l - expected).abs() < 1e-6);
@@ -898,14 +987,7 @@ mod tests {
             .edge_coverage = 0.0;
         app.update();
         let world = app.world_mut();
-        assert_eq!(
-            world
-                .query_filtered::<&Sprite, With<BackgroundRegion>>()
-                .single(world)
-                .unwrap()
-                .color,
-            source
-        );
+        assert_eq!(visible_region_sprites(world)[0].color, source);
     }
 
     #[test]
@@ -1044,13 +1126,7 @@ mod tests {
             .background
             .enabled = false;
         app.update();
-        assert_eq!(
-            app.world_mut()
-                .query::<&BackgroundRegion>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 0);
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .background
@@ -1075,12 +1151,9 @@ mod tests {
             .advance_by(Duration::from_secs_f64(0.5));
         app.update();
         assert!(app.world().get_entity(original).is_err());
-        let remaining = app
-            .world_mut()
-            .query_filtered::<&Sprite, With<BackgroundRegion>>()
-            .single(app.world())
-            .unwrap();
-        assert_eq!(remaining.color.alpha(), 0.625);
+        let remaining = visible_region_sprites(app.world_mut());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].color.alpha(), 0.625);
         app.world_mut()
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_secs_f64(2.5));
@@ -1092,13 +1165,7 @@ mod tests {
                 .count(),
             0
         );
-        assert_eq!(
-            app.world_mut()
-                .query::<&BackgroundRegion>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 0);
     }
 
     #[test]
@@ -1144,40 +1211,21 @@ mod tests {
             .background
             .enabled = false;
         app.update();
-        assert_eq!(
-            app.world_mut()
-                .query::<&BackgroundRegion>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 0);
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .background
             .enabled = true;
         app.update();
         let world = app.world_mut();
-        assert_eq!(
-            world
-                .query_filtered::<&Sprite, With<BackgroundRegion>>()
-                .single(world)
-                .unwrap()
-                .color
-                .to_linear(),
-            color
-        );
+        assert_eq!(visible_region_sprites(world)[0].color.to_linear(), color);
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .background
             .overlap_lightness = 20.0;
         app.update();
         let world = app.world_mut();
-        let boosted_color = world
-            .query_filtered::<&Sprite, With<BackgroundRegion>>()
-            .single(world)
-            .unwrap()
-            .color
-            .to_linear();
+        let boosted_color = visible_region_sprites(world)[0].color.to_linear();
         let boosted: Oklab<f32> = Oklab::from_color(LinSrgb::new(
             boosted_color.red,
             boosted_color.green,
@@ -1197,12 +1245,7 @@ mod tests {
         app.update();
         let world = app.world_mut();
         assert_eq!(
-            world
-                .query_filtered::<&Sprite, With<BackgroundRegion>>()
-                .single(world)
-                .unwrap()
-                .color
-                .to_linear(),
+            visible_region_sprites(world)[0].color.to_linear(),
             boosted_color
         );
         app.world_mut()
@@ -1210,13 +1253,298 @@ mod tests {
             .unwrap()
             .set_test_position(2.0);
         app.update();
-        assert_eq!(
-            app.world_mut()
-                .query::<&BackgroundRegion>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 0);
+    }
+
+    fn visible_region_sprites(world: &mut World) -> Vec<Sprite> {
+        world
+            .query_filtered::<(&Sprite, &Visibility), With<BackgroundRegion>>()
+            .iter(world)
+            .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+            .map(|(sprite, _)| sprite.clone())
+            .collect()
+    }
+
+    fn compositor_draws(world: &mut World) -> Vec<[f32; 9]> {
+        let mut draws: Vec<_> = world
+            .query_filtered::<(&Sprite, &Transform, &Visibility), With<BackgroundRegion>>()
+            .iter(world)
+            .filter(|(_, _, visibility)| **visibility != Visibility::Hidden)
+            .map(|(sprite, transform, _)| {
+                let p = transform.translation;
+                let size = sprite.custom_size.unwrap();
+                let color = sprite.color.to_linear();
+                [
+                    p.x,
+                    p.y,
+                    p.z,
+                    size.x,
+                    size.y,
+                    color.red,
+                    color.green,
+                    color.blue,
+                    color.alpha,
+                ]
+            })
+            .collect();
+        draws.sort_by(|a, b| {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| a.total_cmp(b))
+                .find(|order| !order.is_eq())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        draws
+    }
+
+    fn assert_compositor_matches_fresh(app: &mut App, phase: usize) {
+        let world = app.world_mut();
+        let settings = world.resource::<VisualSettings>().clone();
+        let palette = *world.resource::<ScenePalette>();
+        let window = world
+            .query_filtered::<&Window, With<PrimaryWindow>>()
+            .single(world)
+            .unwrap()
+            .clone();
+        let sources: Vec<_> = world
+            .query_filtered::<(&Sprite, &Transform, &Visibility), With<MovingPitchNote>>()
+            .iter(world)
+            .map(|(sprite, transform, visibility)| (sprite.clone(), *transform, *visibility))
+            .collect();
+        let actual = compositor_draws(world);
+        // A new compositor has no cached bands, previous tiles or pooled entities.
+        // Give it the same visible source state to detect history-dependent output.
+        let mut fresh = App::new();
+        fresh
+            .insert_resource(settings)
+            .insert_resource(palette)
+            .add_systems(Update, composite_moving_notes);
+        fresh.world_mut().spawn((window, PrimaryWindow));
+        for (sprite, transform, visibility) in sources {
+            fresh.world_mut().spawn((
+                MovingPitchNote {
+                    pitch: 0,
+                    song: Entity::PLACEHOLDER,
+                    onset: 0.0,
+                    clock: 0.0,
+                    duration_seconds: 1.0,
+                    fade_beats: 0.0,
+                    beat_clock: default(),
+                },
+                sprite,
+                transform,
+                visibility,
+                RenderLayers::none(),
+            ));
+        }
+        fresh.update();
+        assert_eq!(actual, compositor_draws(fresh.world_mut()), "phase {phase}");
+    }
+
+    #[test]
+    fn pooled_compositor_matches_a_fresh_scene_through_live_edits_and_note_lifecycles() {
+        let (mut app, song, window) = moving_app();
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(0.25);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .background
+            .edge_lightness = 10.0;
+        for phase in 0..18 {
+            match phase {
+                0 => {
+                    for key in 60..72 {
+                        app.world_mut().write_message(MidiNoteEvent {
+                            song,
+                            ..note(0.0, key, 2)
+                        });
+                    }
+                }
+                1 | 10 => {
+                    let sources: Vec<_> = app
+                        .world_mut()
+                        .query_filtered::<Entity, With<MovingPitchNote>>()
+                        .iter(app.world())
+                        .collect();
+                    for source in sources {
+                        app.world_mut().despawn(source);
+                    }
+                    if phase == 1 {
+                        app.world_mut().write_message(MidiNoteEvent {
+                            song,
+                            ..note(0.0, 60, 2)
+                        });
+                    }
+                }
+                2 => *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Sunset,
+                3 => app
+                    .world_mut()
+                    .get_mut::<Window>(window)
+                    .unwrap()
+                    .resolution
+                    .set(600.0, 1200.0),
+                4 => {
+                    app.world_mut()
+                        .resource_mut::<VisualSettings>()
+                        .background
+                        .edge_coverage = 0.0
+                }
+                5 => {
+                    app.world_mut()
+                        .resource_mut::<VisualSettings>()
+                        .background
+                        .edge_coverage = 100.0
+                }
+                6 => {
+                    app.world_mut()
+                        .resource_mut::<VisualSettings>()
+                        .background
+                        .edge_lightness = 0.0
+                }
+                7 => {
+                    app.world_mut()
+                        .resource_mut::<VisualSettings>()
+                        .background
+                        .enabled = false
+                }
+                8 => {
+                    app.world_mut()
+                        .get_mut::<Window>(window)
+                        .unwrap()
+                        .resolution
+                        .set(1400.0, 700.0);
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.background.edge_lightness = 25.0;
+                    settings.background.edge_coverage = 35.0;
+                    settings.background.lightness = 0.31;
+                    settings.palettes.colors[ScenePalette::Sunset as usize][0] = [25, 220, 130];
+                }
+                9 => {
+                    app.world_mut()
+                        .resource_mut::<VisualSettings>()
+                        .background
+                        .enabled = true
+                }
+                11 | 14 => {
+                    app.world_mut()
+                        .get_mut::<MidiPlayback>(song)
+                        .unwrap()
+                        .set_test_position(0.25);
+                    for key in [60, 60, 62] {
+                        app.world_mut().write_message(MidiNoteEvent {
+                            song,
+                            ..note(0.0, key, 4)
+                        });
+                    }
+                }
+                12 => {
+                    app.world_mut()
+                        .resource_mut::<VisualSettings>()
+                        .background
+                        .overlap_lightness = 30.0
+                }
+                13 => app
+                    .world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(10.0),
+                15 => *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Aurora,
+                16 => {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.background.lightness = 0.13;
+                    settings.palettes.colors[ScenePalette::Aurora as usize][0] = [240, 60, 120];
+                }
+                17 => {
+                    app.world_mut().despawn(song);
+                    app.world_mut()
+                        .resource_mut::<Time<Real>>()
+                        .advance_by(std::time::Duration::from_secs_f64(0.0625));
+                }
+                _ => unreachable!(),
+            }
+            app.update();
+            assert_compositor_matches_fresh(&mut app, phase);
+        }
+    }
+
+    #[test]
+    fn pooled_regions_hide_surplus_and_reuse_entities_after_edits_resizing_and_clearing() {
+        let (mut app, song, window) = moving_app();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .background
+            .edge_lightness = 10.0;
+        let hit = MidiNoteEvent {
+            song,
+            end_seconds: Some(2.0),
+            ..note(0.0, 60, 2)
+        };
+        app.world_mut().write_message(hit);
+        app.update();
+        let moving_note = app
+            .world_mut()
+            .query_filtered::<Entity, With<MovingPitchNote>>()
+            .single(app.world())
+            .unwrap();
+        let entities = |world: &mut World| {
+            let mut entities: Vec<_> = world
+                .query_filtered::<Entity, With<BackgroundRegion>>()
+                .iter(world)
+                .collect();
+            entities.sort_unstable();
+            entities
+        };
+        let original = entities(app.world_mut());
+        assert_eq!(original.len(), 129);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .background
+            .edge_coverage = 0.0;
+        app.update();
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 1);
+        assert_eq!(entities(app.world_mut()), original);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .background
+            .enabled = false;
+        app.update();
+        assert!(visible_region_sprites(app.world_mut()).is_empty());
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.background.enabled = true;
+            settings.background.edge_coverage = 50.0;
+        }
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .resolution
+            .set(600.0, 1200.0);
+        app.update();
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 129);
+        assert_eq!(entities(app.world_mut()), original);
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(1.0);
+        // Removing the source note must hide its old tiles before reuse.
+        app.world_mut().despawn(moving_note);
+        app.update();
+        assert!(visible_region_sprites(app.world_mut()).is_empty());
+        app.world_mut().write_message(MidiNoteEvent {
+            seconds: 1.0,
+            track: 4,
+            ..hit
+        });
+        app.update();
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 129);
+        assert_eq!(entities(app.world_mut()), original);
+        app.world_mut().despawn(original[0]);
+        app.update();
+        assert_eq!(visible_region_sprites(app.world_mut()).len(), 129);
+        assert_eq!(entities(app.world_mut()).len(), original.len());
+        assert!(app.world().get_entity(original[0]).is_err());
     }
 
     fn moving_app() -> (App, Entity, Entity) {

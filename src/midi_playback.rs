@@ -91,13 +91,46 @@ impl MidiNoteEvent {
     }
 }
 
-#[derive(Component)]
-#[require(ActiveMidiNotes, Transform, Visibility)]
-pub struct MidiPlayback {
-    sequence: Arc<MidiSequence>,
+/// Immutable dispatch tables prepared on the loading task and retained for restarts.
+#[derive(Clone)]
+pub struct MidiPlaybackData {
+    pub sequence: Arc<MidiSequence>,
+    pub note_count: usize,
     approaches: Vec<TimedNote>,
     note_ends: Vec<Option<f64>>,
     approach_ends: Vec<Option<f64>>,
+    preroll_seconds: f64,
+}
+
+impl MidiPlaybackData {
+    pub fn new(mut sequence: MidiSequence) -> Self {
+        sequence.ensure_visual_mappings();
+        let note_ends = note_end_times(&sequence.notes);
+        let mut approaches: Vec<_> = sequence
+            .notes
+            .iter()
+            .copied()
+            .zip(note_ends.iter().copied())
+            .filter(|(note, _)| note.kind == NoteKind::On)
+            .collect();
+        // Keep each voice's release attached while sorting simultaneous approaches.
+        approaches.sort_by(|(a, _), (b, _)| a.approach_seconds.total_cmp(&b.approach_seconds));
+        let (approaches, approach_ends): (Vec<_>, Vec<_>) = approaches.into_iter().unzip();
+        Self {
+            note_count: approaches.len(),
+            preroll_seconds: sequence.preroll_seconds(),
+            sequence: Arc::new(sequence),
+            approaches,
+            note_ends,
+            approach_ends,
+        }
+    }
+}
+
+#[derive(Component)]
+#[require(ActiveMidiNotes, Transform, Visibility)]
+pub struct MidiPlayback {
+    data: Arc<MidiPlaybackData>,
     next: usize,
     next_approach: usize,
     next_stage: usize,
@@ -111,28 +144,14 @@ pub struct MidiPlayback {
 }
 
 impl MidiPlayback {
-    pub fn new(mut sequence: MidiSequence) -> Self {
-        sequence.ensure_visual_mappings();
-        Self::from_shared(Arc::new(sequence))
+    #[cfg(test)]
+    pub fn new(sequence: MidiSequence) -> Self {
+        Self::from_shared(Arc::new(MidiPlaybackData::new(sequence)))
     }
 
-    pub fn from_shared(sequence: Arc<MidiSequence>) -> Self {
-        let note_ends = note_end_times(&sequence.notes);
-        let mut approaches: Vec<_> = sequence
-            .notes
-            .iter()
-            .copied()
-            .zip(note_ends.iter().copied())
-            .filter(|(note, _)| note.kind == NoteKind::On)
-            .collect();
-        // Keep each voice's release attached while sorting simultaneous approaches.
-        approaches.sort_by(|(a, _), (b, _)| a.approach_seconds.total_cmp(&b.approach_seconds));
-        let (approaches, approach_ends): (Vec<_>, Vec<_>) = approaches.into_iter().unzip();
+    pub fn from_shared(data: Arc<MidiPlaybackData>) -> Self {
         Self {
-            sequence,
-            approaches,
-            note_ends,
-            approach_ends,
+            data,
             next: 0,
             next_approach: 0,
             next_stage: 0,
@@ -151,10 +170,6 @@ impl MidiPlayback {
         self.position = Some(-self.preroll_seconds());
     }
 
-    pub fn shared_sequence(&self) -> Arc<MidiSequence> {
-        self.sequence.clone()
-    }
-
     /// Reposition cursors without replaying the interval crossed by a seek.
     pub fn seek_to(&mut self, seconds: f64) {
         self.position = Some(seconds);
@@ -163,13 +178,16 @@ impl MidiPlayback {
         self.started = true;
         self.awaiting_seek = true;
         self.next = self
+            .data
             .sequence
             .notes
             .partition_point(|note| note.seconds < seconds);
         self.next_approach = self
+            .data
             .approaches
             .partition_point(|note| note.seconds < seconds);
         self.next_stage = self
+            .data
             .sequence
             .stages
             .partition_point(|stage| stage.seconds <= seconds);
@@ -177,14 +195,15 @@ impl MidiPlayback {
 
     pub fn stages_through(&self, seconds: f64) -> &[SongStage] {
         let end = self
+            .data
             .sequence
             .stages
             .partition_point(|stage| stage.seconds <= seconds);
-        &self.sequence.stages[..end]
+        &self.data.sequence.stages[..end]
     }
 
     pub fn preroll_seconds(&self) -> f64 {
-        self.sequence.preroll_seconds()
+        self.data.preroll_seconds
     }
 
     /// Preserve the remaining source-song lead-in when its wall-clock rate changes.
@@ -243,11 +262,13 @@ impl MidiPlayback {
     /// Existing triangles retain their arrival deadline; future ones use the new beat length.
     #[cfg(test)]
     pub fn set_visual_bpm(&mut self, bpm: f64) {
-        Arc::make_mut(&mut self.sequence).set_visual_bpm(bpm);
+        let data = Arc::make_mut(&mut self.data);
+        Arc::make_mut(&mut data.sequence).set_visual_bpm(bpm);
         if bpm.is_finite() && bpm > 0.0 {
-            for note in &mut self.approaches {
+            for note in &mut data.approaches {
                 note.approach_seconds = note.seconds - 60.0 / bpm;
             }
+            data.preroll_seconds = data.sequence.preroll_seconds();
         }
     }
 
@@ -256,7 +277,7 @@ impl MidiPlayback {
     }
 
     pub fn visual_beat_clock(&self) -> VisualBeatClock {
-        VisualBeatClock(self.sequence.tempos.clone())
+        VisualBeatClock(self.data.sequence.tempos.clone())
     }
 
     #[cfg(test)]
@@ -265,27 +286,27 @@ impl MidiPlayback {
     }
 
     pub fn bpm_at_seconds(&self, seconds: f64) -> f64 {
-        self.sequence.bpm_at_seconds(seconds)
+        self.data.sequence.bpm_at_seconds(seconds)
     }
 
     pub fn beats_at_seconds(&self, seconds: f64) -> f64 {
-        self.sequence.beats_at_seconds(seconds)
+        self.data.sequence.beats_at_seconds(seconds)
     }
 
     pub fn seconds_at_beat(&self, beat: f64) -> f64 {
-        self.sequence.seconds_at_beat(beat)
+        self.data.sequence.seconds_at_beat(beat)
     }
 
     pub fn is_loudest_at(&self, track: usize, seconds: f64) -> bool {
-        self.sequence.is_loudest_at(track, seconds)
+        self.data.sequence.is_loudest_at(track, seconds)
     }
 
     pub fn track_blend_option(&self, track: usize) -> Option<f32> {
-        self.sequence.track_blend_option(track)
+        self.data.sequence.track_blend_option(track)
     }
 
     pub fn pitch_percentile_at(&self, seconds: f64, key: u8) -> f32 {
-        self.sequence.pitch_percentile_at(seconds, key)
+        self.data.sequence.pitch_percentile_at(seconds, key)
     }
 
     fn update_clock(&mut self, audio_now: Option<f64>, sampler_position: Option<f64>) {
@@ -306,32 +327,32 @@ impl MidiPlayback {
 
     fn approaching_notes(&mut self, seconds: f64) -> &[TimedNote] {
         let start = self.next_approach;
-        while let Some(note) = self.approaches.get(self.next_approach)
+        while let Some(note) = self.data.approaches.get(self.next_approach)
             && note.approach_seconds <= seconds
         {
             self.next_approach += 1;
         }
-        &self.approaches[start..self.next_approach]
+        &self.data.approaches[start..self.next_approach]
     }
 
     fn due_notes(&mut self, seconds: f64) -> &[TimedNote] {
         let start = self.next;
-        while let Some(note) = self.sequence.notes.get(self.next)
+        while let Some(note) = self.data.sequence.notes.get(self.next)
             && note.seconds <= seconds
         {
             self.next += 1;
         }
-        &self.sequence.notes[start..self.next]
+        &self.data.sequence.notes[start..self.next]
     }
 
     fn due_stages(&mut self, seconds: f64) -> &[SongStage] {
         let start = self.next_stage;
-        while let Some(stage) = self.sequence.stages.get(self.next_stage)
+        while let Some(stage) = self.data.sequence.stages.get(self.next_stage)
             && stage.seconds <= seconds
         {
             self.next_stage += 1;
         }
-        &self.sequence.stages[start..self.next_stage]
+        &self.data.sequence.stages[start..self.next_stage]
     }
 }
 
@@ -373,13 +394,14 @@ fn reset_held_notes_on_seek(
         }
         active.0.clear();
         for (index, note) in playback
+            .data
             .sequence
             .notes
             .iter()
             .enumerate()
             .take(playback.next)
         {
-            let end = playback.note_ends[index];
+            let end = playback.data.note_ends[index];
             if note.kind == NoteKind::On && end.is_none_or(|end| end >= seek.seconds) {
                 let event = MidiNoteEvent::from_timed(seek.song, note, end);
                 let entity = commands
@@ -437,8 +459,8 @@ fn dispatch_notes(
         for index in first_approach..playback.next_approach {
             approaches.write(MidiNoteApproachEvent(MidiNoteEvent::from_timed(
                 song,
-                &playback.approaches[index],
-                playback.approach_ends[index],
+                &playback.data.approaches[index],
+                playback.data.approach_ends[index],
             )));
         }
         // Catch up every due event after a slow frame, without dispatching any twice.
@@ -447,8 +469,8 @@ fn dispatch_notes(
         for index in first_note..playback.next {
             events.write(MidiNoteEvent::from_timed(
                 song,
-                &playback.sequence.notes[index],
-                playback.note_ends[index],
+                &playback.data.sequence.notes[index],
+                playback.data.note_ends[index],
             ));
         }
     }
@@ -503,6 +525,37 @@ mod tests {
             velocity: 90,
             kind,
         }
+    }
+
+    #[test]
+    fn restarts_share_dispatch_tables_and_reset_cursors_without_changing_fifo_releases() {
+        let data = Arc::new(MidiPlaybackData::new(MidiSequence {
+            notes: vec![
+                note(0.0, NoteKind::On),
+                note(0.0, NoteKind::On),
+                note(0.5, NoteKind::Off),
+                note(1.0, NoteKind::Off),
+            ],
+            ..default()
+        }));
+        let mut first = MidiPlayback::from_shared(data.clone());
+        first.schedule_start(10.0);
+        assert_eq!(first.approaching_notes(-0.5).len(), 2);
+        assert_eq!(first.due_notes(0.0).len(), 2);
+        assert!(first.approaching_notes(0.0).is_empty());
+        assert!(first.due_notes(0.0).is_empty());
+        let mut restarted = MidiPlayback::from_shared(data.clone());
+        assert!(Arc::ptr_eq(&first.data, &restarted.data));
+        assert!(Arc::ptr_eq(&restarted.data, &data));
+        assert_eq!(restarted.data.note_count, 2);
+        assert_eq!(restarted.preroll_seconds(), 0.5);
+        assert_eq!(restarted.approaching_notes(-0.5).len(), 2);
+        assert_eq!(restarted.data.approach_ends, [Some(0.5), Some(1.0)]);
+        assert_eq!(restarted.due_notes(0.0).len(), 2);
+        restarted.seek_to(0.75);
+        assert_eq!(restarted.next, 3);
+        assert_eq!(first.next, 2);
+        assert_eq!(restarted.data.note_ends, [Some(0.5), Some(1.0), None, None]);
     }
 
     #[test]

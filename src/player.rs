@@ -18,8 +18,8 @@ use bevy_seedling::{
 };
 
 use crate::{
-    midi::{self, MidiLoadResult, NoteKind},
-    midi_playback::{MidiPlayback, MidiSeekEvent},
+    midi,
+    midi_playback::{MidiPlayback, MidiPlaybackData, MidiSeekEvent},
     settings::VisualSettings,
 };
 
@@ -60,8 +60,15 @@ pub struct MusicPlayer {
 struct PendingSong {
     path: PathBuf,
     sample: Handle<AudioSample>,
-    midi_task: Task<MidiLoadResult>,
-    midi: Option<MidiLoadResult>,
+    midi_task: Task<PreparedMidiResult>,
+    midi: Option<PreparedMidiResult>,
+}
+
+type PreparedMidiResult = Result<Option<PreparedCompanion>, String>;
+
+struct PreparedCompanion {
+    path: PathBuf,
+    data: Arc<MidiPlaybackData>,
 }
 
 struct CurrentSong {
@@ -73,7 +80,7 @@ struct CurrentSong {
     paused: bool,
     playback_speed: f64,
     sample: Handle<AudioSample>,
-    sequence: Option<Arc<midi::MidiSequence>>,
+    playback_data: Option<Arc<MidiPlaybackData>>,
     duration_seconds: f64,
     position_seconds: f64,
     requested_seek: Option<f64>,
@@ -284,7 +291,14 @@ fn poll_song_dialog(mut player: ResMut<MusicPlayer>, server: Res<AssetServer>) {
             .override_unapproved()
             .load(path.clone());
         let midi_path = path.clone();
-        let midi_task = IoTaskPool::get().spawn(async move { midi::load_companion(&midi_path) });
+        let midi_task = IoTaskPool::get().spawn(async move {
+            midi::load_companion(&midi_path).map(|companion| {
+                companion.map(|companion| PreparedCompanion {
+                    path: companion.path,
+                    data: Arc::new(MidiPlaybackData::new(companion.sequence)),
+                })
+            })
+        });
         player.pending = Some(PendingSong {
             path,
             sample,
@@ -313,7 +327,7 @@ fn play_loaded_song(
     match server.load_state(pending.sample.id()) {
         LoadState::Loaded if pending.midi.is_some() => {
             let midi_bpm = match &pending.midi {
-                Some(Ok(Some(companion))) => companion.sequence.bpm,
+                Some(Ok(Some(companion))) => companion.data.sequence.bpm,
                 _ => None,
             };
             if let Some(entity) = player.current.as_ref().and_then(|song| song.entity) {
@@ -348,23 +362,18 @@ fn play_loaded_song(
                 "Visual tempo: {visual_bpm:.1} BPM ({tempo_source}); one beat = {:.3}s",
                 60.0 / visual_bpm
             );
-            let mut sequence = None;
+            let mut playback_data = None;
             let midi_status = match pending.midi.take().expect("MIDI load task completed") {
                 Ok(Some(companion)) => {
-                    let count = companion
-                        .sequence
-                        .notes
-                        .iter()
-                        .filter(|note| note.kind == NoteKind::On)
-                        .count();
+                    let count = companion.data.note_count;
                     let noun = if count == 1 { "note" } else { "notes" };
                     let status = format!("MIDI: {} ({count} {noun})", song_name(&companion.path));
                     info!(
                         "Loaded {} with {count} MIDI notes",
                         companion.path.display()
                     );
-                    let mut playback = MidiPlayback::new(companion.sequence);
-                    sequence = Some(playback.shared_sequence());
+                    playback_data = Some(companion.data.clone());
+                    let mut playback = MidiPlayback::from_shared(companion.data);
                     playback.set_playback_speed(playback_speed, None);
                     if let Some(time) = &audio_time {
                         let start = time
@@ -391,7 +400,7 @@ fn play_loaded_song(
                 paused: settings.start_songs_paused,
                 playback_speed,
                 sample: pending.sample,
-                sequence,
+                playback_data,
                 duration_seconds,
                 position_seconds: 0.0,
                 requested_seek: None,
@@ -434,8 +443,8 @@ fn update_song_playback(
                 .with_speed(configuration.playback_speed())
                 .with_playback(false),
         ));
-        if let Some(sequence) = &current.sequence {
-            let mut playback = MidiPlayback::from_shared(sequence.clone());
+        if let Some(data) = &current.playback_data {
+            let mut playback = MidiPlayback::from_shared(data.clone());
             playback.seek_to(target);
             playback.set_playback_speed(configuration.playback_speed(), None);
             playback.set_paused(current.paused, None);
@@ -547,6 +556,7 @@ fn track_completion(mut player: ResMut<MusicPlayer>, songs: Query<(), With<Song>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::midi::NoteKind;
     use bevy::asset::UnapprovedPathMode;
     use bevy_seedling::{
         context::SampleRate,

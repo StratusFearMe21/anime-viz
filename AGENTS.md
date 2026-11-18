@@ -247,6 +247,11 @@ game's `text::tests` filter and Q/T controls do not apply here.
 - Loading and analysis complete before replacing the old song. Canceling the
   picker or failing to load audio leaves the old song playing. Missing or bad
   MIDI reports a status but still allows audio-only playback and dancing.
+  The MIDI loading task also builds immutable `MidiPlaybackData`: shared
+  `Arc<MidiSequence>`, FIFO release pairings, sorted approaches, note count and
+  preroll seconds. Keep this preparation off the main thread and retain the
+  shared dispatch tables in `CurrentSong` for finished-song restarts; each
+  playback owns only its mutable cursors and clocks.
 - Space toggles pause/resume for the current song in `MusicPlayerSystems`, even
   in fullscreen; ignore it while egui wants keyboard input. A held key toggles
   only once. Keep the song entity and held MIDI notes while paused. The status
@@ -455,6 +460,14 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   composite color and opacity, subdivide each span across the common short-end
   profile, and reuse non-overlapping `BackgroundRegion` sprites on
   layer 2. Preserve the existing HDR cameras, MSAA, foreground and bloom wiring.
+  Retain compositor vector capacity between updates and cache short-edge bands
+  by cross-viewport size and effective edge coverage. Convert the shared source
+  color to Oklab once per compositor update. Keep surplus region sprites hidden
+  in a pool at the session's peak count; reveal and overwrite them when reused.
+  Track pooled entity IDs so updates visit active and newly retired tiles rather
+  than scanning the entire hidden reserve. Replace stale IDs if needed.
+  Hide all unused regions on seek, completion or background disablement, without
+  leaving stale artwork. Source moving-note entities retain their own lifetimes.
   Each region spans the full cross-viewport dimension and one-twelfth of the
   pitch-axis dimension. It starts at its pitch region and reaches a fully
   offscreen position after its original MIDI duration multiplied by
@@ -600,6 +613,10 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   elapsed musical beats, including while hidden. Follow the sampler, freeze on
   pause, retain the tempo map and playback speed after completion, and clear as
   `TransientGeometry` on seek/replacement. Category/global reset disables diamonds.
+  Cache diamond linear RGB at spawn and refresh it on palette, settings or
+  captured track-blend changes, including while hidden and after completion.
+  Refresh RGB before guarding on the primary window: change ticks must not be
+  lost if the window is temporarily absent.
 - Incoming triangles, diamonds, bass circles and drum outlines use cached closed Lyon
   stroke meshes, with `MiterClip` joins and a 4.0 miter limit. Close paths once.
   Store centerline positions and extrusion vectors separately, at reference
@@ -714,6 +731,8 @@ post-processes it before the final camera. This avoids two redundant fullscreen
 resolve/copy passes and preserves the original samples. Reassess writeback if
 post-processing is ever inserted between cameras. Default all three to Sample4 and keep their selected sample counts equal.
 Note mesh assets change only when tessellation width or curved-path resolution changes.
+Run outline mesh/material synchronization only for changed `NoteOutline` components;
+new components count as changed. Writers must keep comparing before assigning.
 Tapering stroke widths, colors and absolute opacity changes update material uniforms,
 avoiding vertex/index buffer recreation during expansion, palette changes, fading and pauses.
 UI settings use an edit copy and `set_if_neq`, so merely drawing egui controls
@@ -987,6 +1006,16 @@ nightly flags/features and `-- --ignored --exact --nocapture`; it requires a
 display and GPU. Screenshots go to a temporary `oscili-bloom-smoke-*` directory
 unless `OSCILI_RENDER_SMOKE_DIR` is set.
 Unit tests alone do not submit GPU passes or validate audible synchronization.
+`background::visual_regression::native_pool_and_color_cache_reference_frames`
+captures 25 fixed-phase native frames with a frozen source clock and no toolbar.
+Set `OSCILI_VISUAL_CAPTURE_DIR` to retain them. It exercises dense-to-sparse pool
+reuse, clearing, palette/coverage edits, portrait resizing, hidden/revealed
+diamonds, gain/blend edits, completion, a temporary primary-window gap and bloom
+at 0%/50%/100%. Compare captures from the same harness against the original source
+on the same adapter, backend and scale. The test rejects stale artwork in empty
+phases. CPU tests also compare a warmed compositor against a fresh compositor
+through live edits and check diamond color invalidation while paused/hidden,
+after completion and across primary-window gaps.
 The ignored `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
 test draws all eleven note outline meshes through the actual HDR/toolbar pipeline,
 measures translucent corners (including path closure) against straight strokes,

@@ -257,7 +257,7 @@ the source checkout so both tools projects are available. Reprocess existing
 songs to regenerate their K-weighted `loudest` markers without drums or vocals;
 cached stems and transcriptions are reused.
 
-Put a MIDI file beside the song with the same basename, for example `music/song.flac` and `music/song.mid`. The player tries `.mid`, `.midi`, `.MID`, and `.MIDI`, in that order. It loads the companion in the background alongside the audio before starting playback. Missing or unreadable MIDI is reported in the window and the audio still plays.
+Put a MIDI file beside the song with the same basename, for example `music/song.flac` and `music/song.mid`. The player tries `.mid`, `.midi`, `.MID`, and `.MIDI`, in that order. It loads the companion in the background alongside the audio before starting playback. That task also prepares release pairings, sorted note approaches, note counts and preroll timing. Restarts reuse those immutable tables and the loaded audio without repeating preparation. Missing or unreadable MIDI is reported in the window and the audio still plays.
 
 `midly` converts note ticks to their original timestamps in seconds. Parallel
 tracks share the timing map; sequential tracks play consecutively; SMPTE timing
@@ -782,7 +782,15 @@ avoiding two full-screen MSAA writeback copies. This depends on having no
 post-processing between those cameras; bloom remains on the final camera.
 Note geometry only uploads again when its tessellation width or circle/heart
 resolution changes. Tapering bass/drum widths, colors and absolute fade opacity
-update material uniforms.
+update material uniforms. Outline synchronization skips unchanged notes, and
+diamonds retain their RGB until the palette, track blend or settings change.
+
+The background compositor reuses scratch buffers, caches its short-edge bands
+until the viewport or edge coverage changes, and converts the shared source color
+to Oklab once per update. Region sprites are pooled: surplus sprites stay hidden
+for reuse, retaining the session's peak region count instead of repeatedly
+spawning and despawning them. Seeking, hiding the background and finishing notes
+still remove their visible regions immediately.
 
 Before the camera passes, a shader-free window clear keeps Vulkan presentation
 valid while Bevy 0.19's output pipelines compile at startup or after resizing.
@@ -818,6 +826,16 @@ every note shape, measures translucent corner coverage and fixed stroke widths
 through expansion and width edits, verifies widening triangles, nose inversion and stroke widths,
 checks tessellation reuse, and captures bloom
 and portrait resizing under a temporary `oscili-note-meshes-*` directory.
+
+For deterministic background-pool and diamond-color captures, run
+`background::visual_regression::native_pool_and_color_cache_reference_frames`
+with the same nightly flags and `-- --ignored --exact --nocapture`.
+Set `OSCILI_VISUAL_CAPTURE_DIR` to choose the output directory. Its 25 frames
+freeze the source clock and omit the toolbar while exercising dense/sparse note
+reuse, clearing, live palette and edge edits, portrait resizing, hidden/revealed
+diamonds, completion, a temporary primary-window gap, and 0%/50%/100% bloom.
+The same harness can capture the original source for a full pixel comparison
+using the same GPU, display backend and scale.
 
 ## Outline dancer
 
