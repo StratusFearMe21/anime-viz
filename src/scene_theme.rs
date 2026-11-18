@@ -138,22 +138,22 @@ impl ScenePalette {
         LinearRgba::rgb(rgb.red, rgb.green, rgb.blue)
     }
 
-    /// Region-relative pitch positions span the Oklab gradient; velocity scales luminance
+    /// Song-wide track positions span the Oklab gradient; velocity scales luminance
     /// in linear RGB, preserving the blended chromaticity and opaque stroke.
     #[cfg(test)]
-    pub fn note_color(self, pitch_blend: f32, velocity: u8) -> Color {
-        self.note_color_with(pitch_blend, velocity, &PaletteSettings::default())
+    pub fn note_color(self, track_blend: f32, velocity: u8) -> Color {
+        self.note_color_with(track_blend, velocity, &PaletteSettings::default())
     }
     pub fn note_color_with(
         self,
-        pitch_blend: f32,
+        track_blend: f32,
         velocity: u8,
         settings: &PaletteSettings,
     ) -> Color {
         let [_, low, high] = self.colors_with(settings);
         let low: Oklab<f32> = Oklab::from_color(low);
         let high: Oklab<f32> = Oklab::from_color(high);
-        let mixed = low.mix(high, pitch_blend.clamp(0.0, 1.0));
+        let mixed = low.mix(high, track_blend.clamp(0.0, 1.0));
         let rgb: LinSrgb<f32> = LinSrgb::from_color(mixed);
         let gain = f32::from(velocity.min(127)) / 127.0 * settings.note_brightness_gain;
         Color::linear_rgb(rgb.red * gain, rgb.green * gain, rgb.blue * gain)
@@ -948,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn pitch_spans_each_palettes_second_and_third_colors_in_oklab() {
+    fn track_blend_spans_each_palettes_second_and_third_colors_in_oklab() {
         for palette in ScenePalette::ALL {
             let [_, low, high] = palette.colors();
             for (blend, endpoint) in [(0.0, low), (1.0, high)] {
@@ -962,7 +962,7 @@ mod tests {
             let mut previous = start;
             for key in 1..=127 {
                 let actual = lab(palette.note_color(key as f32 / 127.0, 127));
-                // Successive pitches take even steps in perceptual space.
+                // Successive blend positions take even steps in perceptual space.
                 // Allow the small boundary correction when mapping into sRGB.
                 let step = [
                     actual.l - previous.l,
@@ -986,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn velocity_scales_linear_luminance_without_changing_pitch_color_or_alpha() {
+    fn velocity_scales_linear_luminance_without_changing_track_color_or_alpha() {
         let luminance = |rgb: LinearRgba| 0.2126 * rgb.red + 0.7152 * rgb.green + 0.0722 * rgb.blue;
         for palette in ScenePalette::ALL {
             for key in 0..=127 {

@@ -28,7 +28,9 @@ impl Plugin for VisualizerPlugin {
                     apply_palette,
                     spawn_geometry,
                     spawn_bass_rings,
+                    spawn_diamonds,
                     animate_geometry,
+                    animate_diamonds,
                     animate_bass,
                     update_note_outlines,
                     sync_meshes,
@@ -174,22 +176,22 @@ struct VisualScene {
 #[derive(Component, Default)]
 struct TransientGeometry;
 
-/// Capture the onset region's linear pitch position for color after the song ends.
+/// Retain the source track's gradient position, including after the song ends.
 #[derive(Component)]
-struct PitchBlend(f32);
+struct TrackBlend(f32);
 
-impl Default for PitchBlend {
+impl Default for TrackBlend {
     fn default() -> Self {
         Self(f32::NAN)
     }
 }
 
-impl PitchBlend {
+impl TrackBlend {
     fn value(&self, settings: &VisualSettings) -> f32 {
         if self.0.is_finite() {
             self.0
         } else {
-            settings.shapes.fallback_pitch_blend
+            settings.shapes.fallback_track_blend
         }
     }
 }
@@ -204,7 +206,7 @@ enum GeometryPhase {
 #[require(
     Transform,
     TransientGeometry,
-    PitchBlend,
+    TrackBlend,
     OutgoingTiming,
     NoteOutline,
     VisualBeatClock
@@ -219,10 +221,27 @@ struct NoteGeometry {
 }
 
 #[derive(Component)]
+#[require(Transform, TransientGeometry, TrackBlend, NoteOutline, VisualBeatClock)]
+struct DiamondPulse {
+    note: MidiNoteEvent,
+    clock: f64,
+    duration_beats: f64,
+}
+
+type DiamondAnimation = (
+    Entity,
+    &'static mut DiamondPulse,
+    &'static mut Transform,
+    &'static mut NoteOutline,
+    &'static VisualBeatClock,
+    &'static TrackBlend,
+);
+
+#[derive(Component)]
 #[require(
     Transform,
     TransientGeometry,
-    PitchBlend,
+    TrackBlend,
     NoteOutline,
     BassTiming,
     BassGeometry,
@@ -246,8 +265,8 @@ type BassAnimation = (
 fn apply_palette(
     palette: Res<ScenePalette>,
     settings: Option<Res<VisualSettings>>,
-    mut shapes: Query<(&mut NoteGeometry, &PitchBlend)>,
-    mut rings: Query<(&BassPulse, &mut NoteOutline, &PitchBlend)>,
+    mut shapes: Query<(&mut NoteGeometry, &TrackBlend)>,
+    mut rings: Query<(&BassPulse, &mut NoteOutline, &TrackBlend)>,
 ) {
     if !palette.is_changed() && !settings.as_ref().is_some_and(|s| s.is_changed()) {
         return;
@@ -326,11 +345,7 @@ fn spawn_geometry(
         let Some(clock) = player.position_seconds() else {
             continue;
         };
-        let blend = PitchBlend(
-            player
-                .pitch_blend_option_at(note.seconds, note.key)
-                .unwrap_or(f32::NAN),
-        );
+        let blend = TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN));
         if launches.song != Some(note.song) {
             launches.song = Some(note.song);
             launches.from_right = false;
@@ -378,11 +393,7 @@ fn spawn_bass_rings(
             note: *note,
             clock: player.position_seconds().unwrap_or(note.seconds),
         };
-        let blend = PitchBlend(
-            player
-                .pitch_blend_option_at(note.seconds, note.key)
-                .unwrap_or(f32::NAN),
-        );
+        let blend = TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN));
         let color =
             palette.note_color_with(blend.value(&settings), note.velocity, &settings.palettes);
         let color = color.with_alpha(if settings.shapes.bass_rings_enabled {
@@ -422,6 +433,37 @@ fn spawn_bass_rings(
             },
             ring,
             blend,
+            player.visual_beat_clock(),
+        ));
+    }
+}
+
+fn spawn_diamonds(
+    mut commands: Commands,
+    mut hits: MessageReader<MidiNoteEvent>,
+    players: Query<&MidiPlayback>,
+    settings: Res<VisualSettings>,
+) {
+    for note in hits.read() {
+        if note.kind != NoteKind::On || is_bass_with(note, settings.shapes.bass_cutoff) {
+            continue;
+        }
+        let Ok(player) = players.get(note.song) else {
+            continue;
+        };
+        // Hidden diamonds retain their musical phase so enabling them mid-note
+        // reveals the current expansion, just like the triangle visibility controls.
+        commands.spawn((
+            Name::new(format!(
+                "Expanding diamond: MIDI {} at {:.3}s",
+                note.key, note.seconds
+            )),
+            DiamondPulse {
+                note: *note,
+                clock: player.position_seconds().unwrap_or(note.seconds),
+                duration_beats: settings.shapes.diamond_expansion_beats,
+            },
+            TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN)),
             player.visual_beat_clock(),
         ));
     }
@@ -535,6 +577,67 @@ fn outgoing_position_with(
 
 fn expansion_radius_with(age: f64, duration: f64, start: f32, end: f32, curve: MotionCurve) -> f32 {
     start.lerp(end, curve.sample((age / duration) as f32))
+}
+
+fn diamond_radius_with(age: f64, size: Vec2, duration: f64, settings: &ShapeSettings) -> f32 {
+    let end = ((size.x + size.y) * settings.diamond_end_factor + settings.diamond_margin)
+        .max(settings.diamond_start_radius);
+    expansion_radius_with(
+        age,
+        duration,
+        settings.diamond_start_radius,
+        end,
+        settings.diamond_expansion_curve,
+    )
+}
+
+fn animate_diamonds(
+    mut commands: Commands,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    players: Query<&MidiPlayback>,
+    time: PlaybackTime,
+    settings: Res<VisualSettings>,
+    palette: Res<ScenePalette>,
+    mut diamonds: Query<DiamondAnimation>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let size = Vec2::new(window.width(), window.height());
+    for (entity, mut pulse, mut transform, mut outline, beat_clock, blend) in &mut diamonds {
+        let song = pulse.note.song;
+        advance_clock(&mut pulse.clock, song, &players, time.delta_seconds());
+        let age = beat_clock.elapsed_beats(pulse.note.seconds, pulse.clock);
+        if age >= pulse.duration_beats {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        let radius = diamond_radius_with(age, size, pulse.duration_beats, &settings.shapes);
+        transform.translation = Vec3::ZERO;
+        transform.rotation = Quat::IDENTITY;
+        transform.scale = Vec3::splat(radius);
+        let next = NoteOutline {
+            shape: OutlineShape::NoteDiamond,
+            resolution: 0,
+            width: settings.triangle_stroke_width,
+            tessellation_width: None,
+            color: palette
+                .note_color_with(
+                    blend.value(&settings),
+                    pulse.note.velocity,
+                    &settings.palettes,
+                )
+                .to_linear()
+                .with_alpha(if settings.shapes.diamonds_enabled {
+                    1.0
+                } else {
+                    0.0
+                }),
+        };
+        if *outline != next {
+            *outline = next;
+        }
+    }
 }
 
 fn animate_geometry(
@@ -757,6 +860,163 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn diamonds_default_hidden_follow_the_note_clock_and_toggle_without_restarting() {
+        use crate::midi::MidiSequence;
+
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>()
+            .add_message::<MidiNoteEvent>()
+            .add_systems(Update, (spawn_diamonds, animate_diamonds).chain());
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: (1000, 800).into(),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
+            (0.0, 120.0),
+            (0.5, 240.0),
+            (1.0, 90.0),
+        ]));
+        playback.set_test_position(0.25);
+        let song = app.world_mut().spawn(playback).id();
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.shapes.triangles_enabled = false;
+            settings.shapes.outgoing_enabled = false;
+            settings.shapes.diamond_expansion_curve = MotionCurve::Linear;
+        }
+        let hit = MidiNoteEvent {
+            song,
+            seconds: 0.25,
+            velocity: 64,
+            ..note(60, 0)
+        };
+        for event in [
+            hit,
+            MidiNoteEvent { key: 36, ..hit },
+            MidiNoteEvent {
+                channel: DRUM_CHANNEL,
+                ..hit
+            },
+            MidiNoteEvent {
+                kind: NoteKind::Off,
+                ..hit
+            },
+            MidiNoteEvent {
+                song: Entity::PLACEHOLDER,
+                ..hit
+            },
+        ] {
+            app.world_mut().write_message(event);
+        }
+        app.update();
+        let diamond = app
+            .world_mut()
+            .query_filtered::<Entity, With<DiamondPulse>>()
+            .single(app.world())
+            .unwrap();
+        let transform = app.world().get::<Transform>(diamond).unwrap();
+        assert_eq!(transform.translation, Vec3::ZERO);
+        assert_eq!(transform.rotation, Quat::IDENTITY);
+        assert_eq!(transform.scale, Vec3::splat(16.0));
+        let outline = app.world().get::<NoteOutline>(diamond).unwrap();
+        assert_eq!(outline.shape, OutlineShape::NoteDiamond);
+        assert_eq!(outline.color.alpha, 0.0);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = true;
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(1.0);
+        app.update();
+        // Half a beat at 120 BPM, followed by two beats at 240 BPM.
+        let radius = 16.0 + (924.0 - 16.0) * (2.5 / 3.4) as f32;
+        let expanded = *app.world().get::<Transform>(diamond).unwrap();
+        assert!((expanded.scale.x - radius).abs() < 0.001);
+        assert_eq!(
+            app.world().get::<NoteOutline>(diamond).unwrap().color,
+            ScenePalette::Neon.note_color(0.5, hit.velocity).to_linear()
+        );
+
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_paused(true, None);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs(10));
+        app.update();
+        assert_eq!(*app.world().get::<Transform>(diamond).unwrap(), expanded);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<NoteOutline>(diamond).unwrap().color.alpha,
+            0.0
+        );
+        // Appearance edits apply live while the captured 3.4-beat lifetime stays fixed.
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.shapes.diamonds_enabled = true;
+            settings.shapes.diamond_expansion_beats = 30.0;
+            settings.shapes.diamond_start_radius = 40.0;
+            settings.triangle_stroke_width = 7.0;
+        }
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .resolution
+            .set(400.0, 900.0);
+        *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Aurora;
+        app.update();
+        let radius = 40.0 + (674.0 - 40.0) * (2.5 / 3.4) as f32;
+        assert!((app.world().get::<Transform>(diamond).unwrap().scale.x - radius).abs() < 0.001);
+        let outline = app.world().get::<NoteOutline>(diamond).unwrap();
+        assert_eq!(outline.width, 7.0);
+        assert_eq!(
+            outline.color,
+            ScenePalette::Aurora
+                .note_color(0.5, hit.velocity)
+                .to_linear()
+        );
+        assert_eq!(
+            app.world()
+                .get::<DiamondPulse>(diamond)
+                .unwrap()
+                .duration_beats,
+            3.4
+        );
+
+        // Hidden diamonds expire after completion through the retained 90 BPM tail.
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = false;
+        app.world_mut().despawn(song);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.5));
+        app.update();
+        assert!(app.world().get_entity(diamond).is_ok());
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs_f64(0.11));
+        app.update();
+        assert!(app.world().get_entity(diamond).is_err());
+    }
+
+    #[test]
     fn outgoing_triangles_bass_and_drums_follow_beats_through_changes_pause_and_completion() {
         use crate::midi::MidiSequence;
         let mut app = App::new();
@@ -945,6 +1205,10 @@ mod tests {
                 app.init_resource::<Time<Real>>()
                     .init_resource::<VisualSettings>()
                     .add_systems(Update, (animate_geometry, update_note_outlines).chain());
+                app.world_mut()
+                    .resource_mut::<VisualSettings>()
+                    .shapes
+                    .incoming_movement_curve = MotionCurve::Linear;
                 app.world_mut()
                     .resource_mut::<VisualSettings>()
                     .shapes
@@ -1244,7 +1508,7 @@ mod tests {
                     phase: GeometryPhase::Outgoing,
                     clock: 0.25,
                 },
-                PitchBlend(0.0),
+                TrackBlend(0.0),
             ))
             .id();
         app.update();
@@ -1433,6 +1697,10 @@ mod tests {
             .init_resource::<ScenePalette>()
             .add_message::<MidiNoteApproachEvent>()
             .add_systems(Update, (spawn_geometry, animate_geometry).chain());
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .incoming_movement_curve = MotionCurve::Linear;
         let window = app
             .world_mut()
             .spawn((Window::default(), PrimaryWindow))
@@ -1476,7 +1744,7 @@ mod tests {
                 app.world_mut()
                     .resource_mut::<VisualSettings>()
                     .shapes
-                    .fallback_pitch_blend = elapsed as f32;
+                    .fallback_track_blend = elapsed as f32;
                 app.update();
                 let world = app.world_mut();
                 let mut shapes = world.query::<(&NoteGeometry, &Transform)>();
@@ -1564,16 +1832,17 @@ mod tests {
     }
 
     #[test]
-    fn spawned_triangles_and_bass_drum_strokes_keep_each_notes_pitch_and_velocity() {
+    fn triangles_bass_and_drums_use_source_track_colors_across_pitches_and_sections() {
         use crate::midi::{MidiSequence, SongStage, TimedNote};
 
         let mut inputs = Vec::new();
-        for (seconds, keys) in [(0.0, [24, 71, 72]), (5.0, [60, 61, 84])] {
-            for key in keys {
-                let blend = f32::from(key - keys[0]) / f32::from(keys[2] - keys[0]);
-                for velocity in [1, 64, 127] {
-                    for channel in [0, DRUM_CHANNEL] {
-                        inputs.push((seconds, key, velocity, channel, blend));
+        for (seconds, keys) in [(0.0, [24, 60, 84]), (5.0, [36, 42, 72])] {
+            for track in [1, 4, 9] {
+                for key in keys {
+                    for velocity in [1, 64, 127] {
+                        for channel in [0, DRUM_CHANNEL] {
+                            inputs.push((seconds, track, key, velocity, channel));
+                        }
                     }
                 }
             }
@@ -1589,10 +1858,10 @@ mod tests {
             let sequence = MidiSequence {
                 notes: inputs
                     .iter()
-                    .map(|&(seconds, key, velocity, channel, _)| TimedNote {
+                    .map(|&(seconds, track, key, velocity, channel)| TimedNote {
                         seconds,
                         approach_seconds: seconds - 0.5,
-                        track: 0,
+                        track,
                         channel,
                         key,
                         velocity,
@@ -1614,9 +1883,10 @@ mod tests {
             let mut playback = MidiPlayback::new(sequence);
             playback.schedule_start(0.0);
             let song = app.world_mut().spawn(playback).id();
-            for &(seconds, key, velocity, channel, _) in &inputs {
+            for &(seconds, track, key, velocity, channel) in &inputs {
                 let note = MidiNoteEvent {
                     song,
+                    track,
                     seconds,
                     approach_seconds: seconds - 0.5,
                     velocity,
@@ -1627,36 +1897,28 @@ mod tests {
             }
             app.update();
             let world = app.world_mut();
-            let expected_blend = |note: MidiNoteEvent| {
-                inputs
-                    .iter()
-                    .find(|&&(seconds, key, velocity, channel, _)| {
-                        seconds == note.seconds
-                            && key == note.key
-                            && velocity == note.velocity
-                            && channel == note.channel
-                    })
-                    .unwrap()
-                    .4
+            let expected_blend = |track| match track {
+                1 => 0.0,
+                4 => 0.5,
+                9 => 1.0,
+                _ => panic!("unexpected source track"),
             };
-            let mut triangles = world.query::<(&NoteGeometry, &PitchBlend)>();
-            assert_eq!(triangles.iter(world).count(), 15);
+            let mut triangles = world.query::<(&NoteGeometry, &TrackBlend)>();
+            assert_eq!(triangles.iter(world).count(), 27);
             for (shape, blend) in triangles.iter(world) {
-                assert_eq!(blend.0, expected_blend(shape.note));
+                assert_eq!(blend.0, expected_blend(shape.note.track));
                 assert_eq!(
                     shape.color,
-                    palette.note_color(expected_blend(shape.note), shape.note.velocity)
+                    palette.note_color(blend.0, shape.note.velocity)
                 );
             }
-            let mut rings = world.query::<(&BassPulse, &NoteOutline, &PitchBlend)>();
-            assert_eq!(rings.iter(world).count(), 21);
+            let mut rings = world.query::<(&BassPulse, &NoteOutline, &TrackBlend)>();
+            assert_eq!(rings.iter(world).count(), 81);
             for (pulse, outline, blend) in rings.iter(world) {
-                assert_eq!(blend.0, expected_blend(pulse.note));
+                assert_eq!(blend.0, expected_blend(pulse.note.track));
                 assert_eq!(
                     outline.color,
-                    palette
-                        .note_color(expected_blend(pulse.note), pulse.note.velocity)
-                        .to_linear()
+                    palette.note_color(blend.0, pulse.note.velocity).to_linear()
                 );
             }
         }
@@ -1684,7 +1946,7 @@ mod tests {
                     ..default()
                 },
                 Transform::from_rotation(Quat::from_rotation_z(0.7)),
-                PitchBlend(0.25),
+                TrackBlend(0.25),
             ))
             .id();
         let shape = app
@@ -1701,7 +1963,7 @@ mod tests {
                     edge_percentile: 0.5,
                     color: ScenePalette::Neon.note_color(0.75, 110),
                 },
-                PitchBlend(0.75),
+                TrackBlend(0.75),
             ))
             .id();
         *app.world_mut().resource_mut::<ScenePalette>() = ScenePalette::Aurora;
@@ -1836,6 +2098,7 @@ mod tests {
         ] {
             let mut settings = VisualSettings::default();
             settings.shapes.outgoing_end_stroke_width = 40.0;
+            settings.shapes.outgoing_growth_curve = MotionCurve::CircularOut;
             let end = size.length();
             assert_eq!(
                 outgoing_length_with(0.0, start, size, &settings.shapes),
@@ -2087,7 +2350,7 @@ mod tests {
             );
             assert!(outline.color.alpha > 0.0 && outline.color.alpha < 1.0);
         }
-        // Finishing audio preserves each ring's phase, pitch color and velocity brightness.
+        // Finishing audio preserves each ring's phase, track color and velocity brightness.
         app.world_mut().despawn(song);
         app.world_mut()
             .resource_mut::<Time<Real>>()
@@ -2104,14 +2367,8 @@ mod tests {
             let transform = world.get::<Transform>(entity).unwrap();
             assert_eq!(transform.rotation, rotation);
             assert!((transform.scale.x - (38.0 + (600.0 - 38.0) * progress)).abs() < 0.001);
-            let pitch_blend = if pulse.note.channel == DRUM_CHANNEL {
-                1.0
-            } else {
-                0.0
-            };
-            let expected = ScenePalette::Aurora
-                .note_color(pitch_blend, velocity)
-                .to_linear();
+            // Both melodic and drum notes belong to the same single track.
+            let expected = ScenePalette::Aurora.note_color(0.5, velocity).to_linear();
             let outline = world.get::<NoteOutline>(entity).unwrap();
             let color = outline.color;
             assert_eq!(

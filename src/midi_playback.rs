@@ -112,7 +112,7 @@ pub struct MidiPlayback {
 
 impl MidiPlayback {
     pub fn new(mut sequence: MidiSequence) -> Self {
-        sequence.ensure_pitch_ranges();
+        sequence.ensure_visual_mappings();
         Self::from_shared(Arc::new(sequence))
     }
 
@@ -280,8 +280,8 @@ impl MidiPlayback {
         self.sequence.is_loudest_at(track, seconds)
     }
 
-    pub fn pitch_blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
-        self.sequence.pitch_blend_option_at(seconds, key)
+    pub fn track_blend_option(&self, track: usize) -> Option<f32> {
+        self.sequence.track_blend_option(track)
     }
 
     pub fn pitch_percentile_at(&self, seconds: f64, key: u8) -> f32 {

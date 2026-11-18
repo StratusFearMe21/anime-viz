@@ -41,6 +41,7 @@ pub struct MidiSequence {
     pub loudest: Vec<LoudestTracks>,
     pub stages: Vec<SongStage>,
     pub pitch_ranges: RegionPitchRanges,
+    pub track_colors: TrackColors,
     /// First explicit MIDI tempo, in BPM; absent when the file has no tempo event.
     pub bpm: Option<f64>,
     pub tempos: BeatTimeline,
@@ -81,6 +82,7 @@ impl BeatTimeline {
         self.beats_at_seconds(now) - self.beats_at_seconds(start)
     }
 
+    #[cfg(test)]
     pub fn seconds_for_beats(&self, start: f64, beats: f64) -> f64 {
         self.seconds_at_beat(self.beats_at_seconds(start) + beats) - start
     }
@@ -224,6 +226,35 @@ pub struct SongStage {
     pub label: String,
 }
 
+/// Note-bearing tracks in source order, excluding empty and metadata-only tracks.
+#[derive(Debug, Default, Clone)]
+pub struct TrackColors(Vec<usize>);
+
+impl TrackColors {
+    fn new(notes: &[TimedNote]) -> Self {
+        let mut tracks: Vec<_> = notes
+            .iter()
+            .filter(|note| {
+                note.kind == NoteKind::On && note.velocity > 0 && note.seconds.is_finite()
+            })
+            .map(|note| note.track)
+            .collect();
+        tracks.sort_unstable();
+        tracks.dedup();
+        Self(tracks)
+    }
+
+    fn blend_option(&self, track: usize) -> Option<f32> {
+        if self.0.len() < 2 {
+            return None;
+        }
+        self.0
+            .binary_search(&track)
+            .ok()
+            .map(|index| index as f32 / (self.0.len() - 1) as f32)
+    }
+}
+
 /// Cached note-on bounds and pitch percentiles for each SongFormer interval.
 #[derive(Debug, Default, Clone)]
 pub struct RegionPitchRanges(Vec<PitchRegion>);
@@ -294,18 +325,6 @@ impl RegionPitchRanges {
         self.0
             .get(index)
             .map_or(0.5, |region| region.percentiles[usize::from(key.min(127))])
-    }
-
-    fn blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
-        let index = self
-            .0
-            .partition_point(|region| region.seconds <= seconds)
-            .saturating_sub(1);
-        let (low, high) = self.0.get(index).and_then(|region| region.bounds)?;
-        if low == high {
-            return None;
-        }
-        Some(f32::from(key.clamp(low, high) - low) / f32::from(high - low))
     }
 }
 
@@ -804,25 +823,23 @@ impl MidiSequence {
             sequence.notes[index].approach_seconds =
                 sequence.seconds_at_beat(sequence.beats_at_seconds(seconds) - 1.0);
         }
-        sequence.ensure_pitch_ranges();
+        sequence.ensure_visual_mappings();
         Ok(sequence)
     }
 
     /// Parsing performs this scan on the loading task. Constructed sequences can
-    /// initialize the same cache before playback without changing source events.
-    pub(crate) fn ensure_pitch_ranges(&mut self) {
+    /// initialize the same mappings before playback without changing source events.
+    pub(crate) fn ensure_visual_mappings(&mut self) {
         if self.pitch_ranges.0.is_empty() {
             self.pitch_ranges = RegionPitchRanges::new(&self.notes, &self.stages);
         }
+        if self.track_colors.0.is_empty() {
+            self.track_colors = TrackColors::new(&self.notes);
+        }
     }
 
-    #[cfg(test)]
-    pub fn pitch_blend_at(&self, seconds: f64, key: u8) -> f32 {
-        self.pitch_blend_option_at(seconds, key).unwrap_or(0.5)
-    }
-
-    pub fn pitch_blend_option_at(&self, seconds: f64, key: u8) -> Option<f32> {
-        self.pitch_ranges.blend_option_at(seconds, key)
+    pub fn track_blend_option(&self, track: usize) -> Option<f32> {
+        self.track_colors.blend_option(track)
     }
 
     pub fn pitch_percentile_at(&self, seconds: f64, key: u8) -> f32 {
@@ -1327,9 +1344,9 @@ mod tests {
         for (seconds, key, expected) in [
             (0.0, 36, 0.0),
             (0.25, 72, 1.0),
-            (0.0, 48, 1.0 / 3.0),
-            (0.0, 54, 0.5),
-            (0.499, 60, 2.0 / 3.0),
+            (0.0, 48, 0.5),
+            (0.0, 54, 0.75),
+            (0.499, 60, 0.75),
             (0.5, 60, 0.0),
             (0.75, 84, 1.0),
             (0.5, 72, 0.5),
@@ -1341,22 +1358,20 @@ mod tests {
             (2.0, 96, 0.5),
         ] {
             assert!(
-                (sequence.pitch_blend_at(seconds, key) - expected).abs() < 1e-6,
+                (sequence.pitch_percentile_at(seconds, key) - expected).abs() < 1e-6,
                 "at {seconds}, key {key}"
             );
         }
-        assert_eq!(sequence.pitch_blend_option_at(1.0, 60), None);
-        assert_eq!(sequence.pitch_blend_option_at(1.5, 65), None);
         assert_eq!(sequence.pitch_percentile_at(1.0, 60), 0.5);
         assert_eq!(sequence.pitch_percentile_at(1.5, 65), 0.5);
         // Manual tempo edits move lead-ins, preserving each note's original region.
         sequence.set_visual_bpm(400.0);
-        assert_eq!(sequence.pitch_blend_at(0.5, 60), 0.0);
-        assert_eq!(sequence.pitch_blend_at(2.0, 90), 0.0);
+        assert_eq!(sequence.pitch_percentile_at(0.5, 60), 0.0);
+        assert_eq!(sequence.pitch_percentile_at(2.0, 90), 0.0);
     }
 
     #[test]
-    fn regional_pitch_colors_stay_linear_while_height_percentiles_follow_note_frequency() {
+    fn regional_pitch_percentiles_follow_note_frequency() {
         let mut first = Vec::new();
         for key in [60, 60, 60, 60, 61, 84, 96, 96, 96, 96] {
             first.push(note(0, key, 100));
@@ -1380,15 +1395,6 @@ mod tests {
         .unwrap();
         for (seconds, key, expected) in [
             (0.0, 60, 0.0),
-            (0.0, 61, 1.0 / 36.0),
-            (0.0, 84, 2.0 / 3.0),
-            (0.0, 96, 1.0),
-            (1.0, 61, 1.0 / 36.0), // Changed frequency/velocity does not change pitch scaling.
-        ] {
-            assert!((sequence.pitch_blend_at(seconds, key) - expected).abs() < 1e-6);
-        }
-        for (seconds, key, expected) in [
-            (0.0, 60, 0.0),
             (0.0, 61, 5.0 / 12.0),
             (0.0, 84, 7.0 / 12.0),
             (0.0, 96, 1.0),
@@ -1396,18 +1402,14 @@ mod tests {
         ] {
             assert!((sequence.pitch_percentile_at(seconds, key) - expected).abs() < 1e-6);
         }
-        let mut previous = 0.0;
         let mut previous_percentile = 0.0;
         for key in 0..=127 {
-            let blend = sequence.pitch_blend_at(0.0, key);
-            assert!((0.0..=1.0).contains(&blend) && blend >= previous);
-            previous = blend;
             let percentile = sequence.pitch_percentile_at(0.0, key);
             assert!((0.0..=1.0).contains(&percentile) && percentile >= previous_percentile);
             previous_percentile = percentile;
         }
-        assert_eq!(sequence.pitch_blend_at(0.0, 0), 0.0);
-        assert_eq!(sequence.pitch_blend_at(0.0, 127), 1.0);
+        assert_eq!(sequence.pitch_percentile_at(0.0, 0), 0.0);
+        assert_eq!(sequence.pitch_percentile_at(0.0, 127), 1.0);
     }
 
     #[test]
@@ -1425,11 +1427,11 @@ mod tests {
             vec![notes.clone()],
         )
         .unwrap();
-        assert_eq!(unmarked.pitch_blend_at(0.0, 20), 0.0);
-        assert_eq!(unmarked.pitch_blend_at(0.75, 90), 1.0);
-        assert!((unmarked.pitch_blend_at(0.0, 40) - 2.0 / 7.0).abs() < 1e-6);
-        assert!((unmarked.pitch_blend_at(0.0, 70) - 5.0 / 7.0).abs() < 1e-6);
-        assert_eq!(unmarked.pitch_blend_at(0.0, 55), 0.5);
+        assert_eq!(unmarked.pitch_percentile_at(0.0, 20), 0.0);
+        assert_eq!(unmarked.pitch_percentile_at(0.75, 90), 1.0);
+        assert!((unmarked.pitch_percentile_at(0.0, 40) - 1.0 / 3.0).abs() < 1e-6);
+        assert!((unmarked.pitch_percentile_at(0.0, 70) - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!(unmarked.pitch_percentile_at(0.0, 55), 0.5);
 
         let marked = parse(
             Format::Parallel,
@@ -1447,10 +1449,10 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(marked.pitch_blend_at(0.0, 20), 0.0);
-        assert_eq!(marked.pitch_blend_at(0.25, 40), 1.0);
-        assert_eq!(marked.pitch_blend_at(0.5, 70), 0.0);
-        assert_eq!(marked.pitch_blend_at(0.75, 90), 1.0);
+        assert_eq!(marked.pitch_percentile_at(0.0, 20), 0.0);
+        assert_eq!(marked.pitch_percentile_at(0.25, 40), 1.0);
+        assert_eq!(marked.pitch_percentile_at(0.5, 70), 0.0);
+        assert_eq!(marked.pitch_percentile_at(0.75, 90), 1.0);
 
         let empty = parse(
             Format::SingleTrack,
@@ -1458,7 +1460,51 @@ mod tests {
             vec![vec![end(480)]],
         )
         .unwrap();
-        assert_eq!(empty.pitch_blend_at(0.0, 60), 0.5);
+        assert_eq!(empty.pitch_percentile_at(0.0, 60), 0.5);
+    }
+
+    #[test]
+    fn track_colors_span_note_bearing_tracks_in_source_order() {
+        let sequence = parse(
+            Format::Parallel,
+            Timing::Metrical(480.into()),
+            vec![
+                vec![tempo(0, 500_000), end(480)],
+                vec![note(0, 84, 100), note(240, 24, 100), end(0)],
+                vec![end(480)],
+                vec![
+                    event(
+                        0,
+                        TrackEventKind::Midi {
+                            channel: DRUM_CHANNEL.into(),
+                            message: MidiMessage::NoteOn {
+                                key: 36.into(),
+                                vel: 127.into(),
+                            },
+                        },
+                    ),
+                    end(480),
+                ],
+                vec![note(0, 60, 0), end(480)],
+                vec![note(240, 84, 1), end(0)],
+            ],
+        )
+        .unwrap();
+        for (track, expected) in [(1, 0.0), (3, 0.5), (5, 1.0)] {
+            assert_eq!(sequence.track_blend_option(track), Some(expected));
+        }
+        for track in [0, 2, 4, usize::MAX] {
+            assert_eq!(sequence.track_blend_option(track), None);
+        }
+        for events in [vec![note(0, 60, 100), end(480)], vec![end(480)]] {
+            let single = parse(
+                Format::SingleTrack,
+                Timing::Metrical(480.into()),
+                vec![events],
+            )
+            .unwrap();
+            assert_eq!(single.track_blend_option(0), None);
+        }
     }
 
     fn merged_tick_seconds(smf: &Smf<'_>) -> f64 {

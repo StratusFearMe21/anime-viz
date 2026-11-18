@@ -24,7 +24,6 @@ pub struct VisualSettings {
     pub start_songs_paused: bool,
     pub playback_speed: f64,
     pub bloom_amount: f32,
-    pub lasers: LaserSettings,
     pub rendering: RenderingSettings,
     pub transitions: TransitionSettings,
     pub palettes: PaletteSettings,
@@ -49,7 +48,6 @@ impl Default for VisualSettings {
             start_songs_paused: false,
             playback_speed: 1.0,
             bloom_amount: 0.5,
-            lasers: LaserSettings::default(),
             rendering: RenderingSettings::default(),
             transitions: TransitionSettings::default(),
             palettes: PaletteSettings::default(),
@@ -195,25 +193,36 @@ pub enum LayoutMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackgroundSettings {
     pub enabled: bool,
-    pub attack_seconds: f64,
-    pub attack_fraction: f64,
-    pub lifetime_beats: f64,
-    pub lightness_baseline: f32,
-    pub reference_octave: f32,
+    pub lightness: f32,
+    /// Oklab lightness percentage points added per additional overlapping note.
+    pub overlap_lightness: f32,
+    /// Extra Oklab lightness percentage points at the moving note edges.
+    pub edge_lightness: f32,
+    /// Percentage of the note covered in total, split between the two short ends.
+    pub edge_coverage: f32,
     pub layout: LayoutMode,
     pub portrait_ratio: f32,
+    pub min_note_seconds: f64,
+    pub duration_scale: f64,
+    pub fade_beats: f64,
+    pub movement_curve: MotionCurve,
+    pub direction_split: u8,
 }
 impl Default for BackgroundSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            attack_seconds: 0.02,
-            attack_fraction: 0.1,
-            lifetime_beats: 1.0,
-            lightness_baseline: 0.4,
-            reference_octave: 6.0,
+            lightness: 0.15,
+            overlap_lightness: 10.0,
+            edge_lightness: 25.0,
+            edge_coverage: 50.0,
             layout: LayoutMode::Automatic,
             portrait_ratio: 1.0,
+            min_note_seconds: 0.2,
+            duration_scale: 4.0,
+            fade_beats: 2.0,
+            movement_curve: MotionCurve::QuadraticOut,
+            direction_split: 6,
         }
     }
 }
@@ -222,12 +231,18 @@ impl Default for BackgroundSettings {
 pub struct ShapeSettings {
     pub triangles_enabled: bool,
     pub outgoing_enabled: bool,
+    pub diamonds_enabled: bool,
     pub bass_rings_enabled: bool,
     pub bass_cutoff: u8,
     pub bass_expansion_beats: f64,
     pub bass_expansion_curve: MotionCurve,
     pub min_despawn_radius: f32,
     pub incoming_movement_curve: MotionCurve,
+    pub diamond_expansion_beats: f64,
+    pub diamond_expansion_curve: MotionCurve,
+    pub diamond_start_radius: f32,
+    pub diamond_end_factor: f32,
+    pub diamond_margin: f32,
     pub outgoing_duration_beats: f64,
     pub outgoing_growth_curve: MotionCurve,
     pub outgoing_movement_curve: MotionCurve,
@@ -243,19 +258,25 @@ pub struct ShapeSettings {
     pub bass_end_factor: f32,
     pub circle_resolution: usize,
     pub fade_margin: f32,
-    pub fallback_pitch_blend: f32,
+    pub fallback_track_blend: f32,
 }
 impl Default for ShapeSettings {
     fn default() -> Self {
         Self {
             triangles_enabled: true,
             outgoing_enabled: true,
+            diamonds_enabled: false,
             bass_rings_enabled: true,
             bass_cutoff: 48,
             bass_expansion_beats: 6.3,
             bass_expansion_curve: MotionCurve::CircularOut,
             min_despawn_radius: 300.0,
             incoming_movement_curve: MotionCurve::QuadraticIn,
+            diamond_expansion_beats: 3.4,
+            diamond_expansion_curve: MotionCurve::CircularOut,
+            diamond_start_radius: 16.0,
+            diamond_end_factor: 0.5,
+            diamond_margin: 24.0,
             outgoing_duration_beats: 3.4,
             outgoing_growth_curve: MotionCurve::CircularIn,
             outgoing_movement_curve: MotionCurve::CircularOut,
@@ -271,7 +292,7 @@ impl Default for ShapeSettings {
             bass_end_factor: 0.5,
             circle_resolution: 256,
             fade_margin: 2.0,
-            fallback_pitch_blend: 0.5,
+            fallback_track_blend: 0.5,
         }
     }
 }
@@ -434,35 +455,6 @@ impl Default for RenderingSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LaserSettings {
-    pub enabled: bool,
-    pub lightness_boost: f32,
-    pub min_note_seconds: f64,
-    pub duration_scale: f64,
-    pub length: f32,
-    pub width: f32,
-    pub direction_split: u8,
-    pub tail_fraction: f32,
-    pub edge_softness: f32,
-}
-
-impl Default for LaserSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            lightness_boost: 0.2,
-            min_note_seconds: 0.1,
-            duration_scale: 1.0,
-            length: 75.0,
-            width: 10.0,
-            direction_split: 6,
-            tail_fraction: 0.35,
-            edge_softness: 0.5,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
     #[default]
@@ -473,14 +465,12 @@ pub enum SettingsCategory {
     Dancer,
     Shapes,
     Background,
-    Lasers,
 }
 
 impl SettingsCategory {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Background,
-        Self::Lasers,
         Self::Shapes,
         Self::Dancer,
         Self::Palettes,
@@ -496,7 +486,6 @@ impl SettingsCategory {
             Self::Dancer => "Dancer",
             Self::Shapes => "Note shapes",
             Self::Background => "Background",
-            Self::Lasers => "Lasers",
         }
     }
 }
@@ -567,43 +556,69 @@ fn number<N: egui::emath::Numeric>(
 
 fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
     ui.checkbox(&mut s.enabled, "Enable background note segments")
-        .on_hover_text("Show pitch-class background flashes, independently of lasers.");
-    ui.small("Appearance updates live. Envelope timing applies to new flashes.");
+        .on_hover_text("Show moving pitch-class regions from the dominant melodic tracks.");
+    ui.small("Appearance updates live. Minimum, travel and fade durations apply to new notes.");
     number(
         ui,
-        "Peak lightness at reference octave",
-        &mut s.lightness_baseline,
-        0.0..=1.0,
-        "",
-    );
-    number(
-        ui,
-        "Reference octave (one-based)",
-        &mut s.reference_octave,
-        1.0..=11.0,
-        "",
-    );
-    number(
-        ui,
-        "Attack duration",
-        &mut s.attack_seconds,
+        "Minimum note duration",
+        &mut s.min_note_seconds,
         0.0..=60.0,
         " s",
     );
+    ui.small("Skip notes shorter than the minimum, before multiplying travel time.");
     number(
         ui,
-        "Maximum attack fraction of a beat",
-        &mut s.attack_fraction,
-        0.0..=0.99,
-        "",
-    );
-    number(
-        ui,
-        "Flash lifetime",
-        &mut s.lifetime_beats,
+        "Travel duration multiplier",
+        &mut s.duration_scale,
         0.001..=64.0,
+        " ×",
+    );
+    ui.small("Travel time = note duration × multiplier.");
+    number(
+        ui,
+        "Fade-out duration",
+        &mut s.fade_beats,
+        0.0..=64.0,
         " beats",
     );
+    ui.small("Fade from full opacity at onset. Zero disables fading.");
+    curve_control(ui, "Movement easing", &mut s.movement_curve);
+    number(
+        ui,
+        "Increasing-direction pitch classes",
+        &mut s.direction_split,
+        0..=12,
+        "",
+    );
+    ui.add(
+        egui::Slider::new(&mut s.lightness, 0.0..=1.0)
+            .text("Note lightness")
+            .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+    )
+    .on_hover_text("Base lightness before the overlap brightness boost. Updates active notes too.");
+    number(
+        ui,
+        "Overlap brightness boost",
+        &mut s.overlap_lightness,
+        0.0..=100.0,
+        "%",
+    );
+    ui.small("Each additional overlapping note adds this many Oklab lightness percentage points.");
+    number(
+        ui,
+        "Edge brightness boost",
+        &mut s.edge_lightness,
+        0.0..=100.0,
+        "%",
+    );
+    number(
+        ui,
+        "Edge brightness coverage",
+        &mut s.edge_coverage,
+        0.0..=100.0,
+        "%",
+    );
+    ui.small("Coverage splits evenly between both short ends. Both controls update live.");
     egui::ComboBox::from_label("Layout")
         .selected_text(format!("{:?}", s.layout))
         .show_ui(ui, |ui| {
@@ -633,6 +648,10 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         .on_hover_text(
             "Show triangles widening and retracting their nose as they travel past the center.",
         );
+    ui.checkbox(&mut s.diamonds_enabled, "Enable diamonds")
+        .on_hover_text(
+            "Show expanding diamonds at the center on note onset, independently of triangles.",
+        );
     ui.checkbox(&mut s.bass_rings_enabled, "Enable bass rings")
         .on_hover_text(
             "Show expanding bass circles and drum outlines. Dancer flashes continue independently.",
@@ -661,6 +680,39 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         ui,
         "Incoming movement easing",
         &mut s.incoming_movement_curve,
+    );
+    number(
+        ui,
+        "Diamond expansion duration",
+        &mut s.diamond_expansion_beats,
+        0.001..=64.0,
+        " beats",
+    );
+    curve_control(
+        ui,
+        "Diamond expansion easing",
+        &mut s.diamond_expansion_curve,
+    );
+    number(
+        ui,
+        "Diamond starting radius",
+        &mut s.diamond_start_radius,
+        0.0..=8192.0,
+        " px",
+    );
+    number(
+        ui,
+        "Diamond end fraction of width + height",
+        &mut s.diamond_end_factor,
+        0.001..=4.0,
+        "",
+    );
+    number(
+        ui,
+        "Diamond edge margin",
+        &mut s.diamond_margin,
+        0.0..=8192.0,
+        " px",
     );
     number(
         ui,
@@ -757,8 +809,8 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     );
     number(
         ui,
-        "Empty or single-pitch region color blend",
-        &mut s.fallback_pitch_blend,
+        "Single-track color blend",
+        &mut s.fallback_track_blend,
         0.0..=1.0,
         "",
     );
@@ -880,8 +932,8 @@ fn palettes_controls(ui: &mut egui::Ui, s: &mut PaletteSettings) {
     let previous = s.distance_weights;
     for (i, role) in [
         "Primary distance weight",
-        "Low-note distance weight",
-        "High-note distance weight",
+        "Color 2 distance weight",
+        "Color 3 distance weight",
     ]
     .iter()
     .enumerate()
@@ -901,9 +953,13 @@ fn palettes_controls(ui: &mut egui::Ui, s: &mut PaletteSettings) {
     for (i, palette) in ScenePalette::ALL.into_iter().enumerate() {
         ui.push_id(i, |ui| {
             ui.collapsing(palette.name(), |ui| {
-                for (role, color) in ["Background / dancer", "Low note", "High note"]
-                    .into_iter()
-                    .zip(&mut s.colors[i])
+                for (role, color) in [
+                    "Background / dancer",
+                    "Color 2 / first track",
+                    "Color 3 / last track",
+                ]
+                .into_iter()
+                .zip(&mut s.colors[i])
                 {
                     color_editor(ui, role, color);
                 }
@@ -1075,69 +1131,6 @@ fn rendering_controls(
     ui.checkbox(&mut s.parallel_schedules, "Parallel frame scheduling");
 }
 
-fn laser_controls(ui: &mut egui::Ui, settings: &mut LaserSettings) {
-    ui.checkbox(&mut settings.enabled, "Enable lasers");
-    ui.small(
-        "Appearance updates live. Travel duration and the note threshold apply to new lasers.",
-    );
-    number(
-        ui,
-        "Laser length",
-        &mut settings.length,
-        0.001..=8192.0,
-        " px",
-    );
-    number(
-        ui,
-        "Laser thickness",
-        &mut settings.width,
-        0.001..=256.0,
-        " px",
-    );
-    number(
-        ui,
-        "Lightness boost",
-        &mut settings.lightness_boost,
-        0.0..=1.0,
-        "",
-    );
-    number(
-        ui,
-        "Minimum note duration",
-        &mut settings.min_note_seconds,
-        0.0..=60.0,
-        " s",
-    );
-    number(
-        ui,
-        "Travel duration multiplier",
-        &mut settings.duration_scale,
-        0.001..=64.0,
-        " ×",
-    );
-    number(
-        ui,
-        "Increasing-direction pitch classes",
-        &mut settings.direction_split,
-        0..=12,
-        "",
-    );
-    number(
-        ui,
-        "Tail fade fraction",
-        &mut settings.tail_fraction,
-        0.0..=1.0,
-        "",
-    );
-    number(
-        ui,
-        "Edge softness",
-        &mut settings.edge_softness,
-        0.0..=8.0,
-        " px",
-    );
-}
-
 #[cfg(test)]
 pub fn show_settings(
     context: &egui::Context,
@@ -1205,7 +1198,7 @@ fn transport_controls(
 fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
     number(
         ui,
-        "Triangle stroke",
+        "Triangle / diamond stroke",
         &mut s.triangle_stroke_width,
         0.5..=20.0,
         " px",
@@ -1264,7 +1257,6 @@ impl VisualSettings {
                 self.playback_speed = defaults.playback_speed;
             }
             SettingsCategory::Background => self.background = defaults.background,
-            SettingsCategory::Lasers => self.lasers = defaults.lasers,
             SettingsCategory::Shapes => {
                 self.shapes = defaults.shapes;
                 self.triangle_stroke_width = defaults.triangle_stroke_width;
@@ -1331,7 +1323,6 @@ fn show_settings_with_capabilities(
                     SettingsCategory::Background => {
                         background_controls(ui, &mut settings.background)
                     }
-                    SettingsCategory::Lasers => laser_controls(ui, &mut settings.lasers),
                     SettingsCategory::Shapes => {
                         shape_stroke_controls(ui, settings);
                         ui.separator();
@@ -1451,7 +1442,7 @@ mod tests {
             circle_stroke_min_edge_fraction: 0.6,
             ..default()
         };
-        settings.lasers.length = 120.0;
+        settings.background.duration_scale = 3.0;
         settings.shapes.bass_expansion_curve = MotionCurve::Linear;
         settings.shapes.min_despawn_radius = 440.0;
         settings.shapes.bass_end_factor = 0.8;
@@ -1482,6 +1473,15 @@ mod tests {
             text_position(&output.shapes, "Enable outgoing triangles"),
         );
         assert!(!settings.shapes.outgoing_enabled);
+        assert!(!settings.shapes.diamonds_enabled);
+        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+        click(
+            &ctx,
+            &mut panel,
+            &mut settings,
+            text_position(&output.shapes, "Enable diamonds"),
+        );
+        assert!(settings.shapes.diamonds_enabled);
         let output = frame(&ctx, &mut panel, &mut settings, vec![]);
         click(
             &ctx,
@@ -1491,13 +1491,9 @@ mod tests {
         );
         assert!(settings.shapes.triangles_enabled);
         assert!(settings.shapes.outgoing_enabled);
-        assert_eq!(settings.shapes.incoming_movement_curve, MotionCurve::Linear);
+        assert!(!settings.shapes.diamonds_enabled);
         assert_eq!(
             settings.shapes.bass_expansion_curve,
-            MotionCurve::CircularOut
-        );
-        assert_eq!(
-            settings.shapes.outgoing_growth_curve,
             MotionCurve::CircularOut
         );
         assert_eq!(
@@ -1519,7 +1515,7 @@ mod tests {
         );
         assert_eq!(settings.circle_stroke_min_edge_fraction, 1.0);
         assert_eq!(settings.circle_fade_end, 0.95);
-        assert_eq!(settings.lasers.length, 120.0);
+        assert_eq!(settings.background.duration_scale, 3.0);
     }
 
     #[test]
@@ -1673,7 +1669,7 @@ mod tests {
             category: SettingsCategory::General,
         };
         let mut settings = VisualSettings::default();
-        settings.lasers.length = 120.0;
+        settings.background.duration_scale = 3.0;
         settings.start_songs_paused = true;
         for _ in 0..3 {
             frame(&ctx, &mut panel, &mut settings, vec![]);
@@ -1701,7 +1697,7 @@ mod tests {
         );
         assert_eq!(settings.playback_speed, 1.0);
         assert!(!settings.start_songs_paused);
-        assert_eq!(settings.lasers.length, 120.0);
+        assert_eq!(settings.background.duration_scale, 3.0);
     }
 
     #[test]
@@ -1804,13 +1800,13 @@ mod tests {
     }
 
     #[test]
-    fn laser_drag_changes_the_setting_and_global_reset_restores_all_groups() {
-        fn input_position(shape: &egui::Shape) -> Option<egui::Pos2> {
+    fn background_control_drags_change_settings_and_global_reset_restores_all_groups() {
+        fn input_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
-                egui::Shape::Text(text) if text.galley.text() == "Laser length" => {
+                egui::Shape::Text(text) if text.galley.text() == label => {
                     Some(text.pos + egui::vec2(-16.0, text.galley.size().y * 0.5))
                 }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(input_position),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| input_position(s, label)),
                 _ => None,
             }
         }
@@ -1818,54 +1814,78 @@ mod tests {
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let mut panel = SettingsPanel {
             open: true,
-            category: SettingsCategory::Lasers,
+            category: SettingsCategory::Background,
         };
         let mut settings = VisualSettings::default();
         for _ in 0..3 {
             frame(&ctx, &mut panel, &mut settings, vec![]);
         }
-        let output = frame(&ctx, &mut panel, &mut settings, vec![]);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|s| input_position(&s.shape))
-            .unwrap();
-        frame(
-            &ctx,
-            &mut panel,
-            &mut settings,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
+        for label in [
+            "Minimum note duration",
+            "Travel duration multiplier",
+            "Fade-out duration",
+            "Overlap brightness boost",
+            "Edge brightness boost",
+            "Edge brightness coverage",
+        ] {
+            let before = settings.background;
+            let output = frame(&ctx, &mut panel, &mut settings, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| input_position(&s.shape, label))
+                .unwrap();
+            frame(
+                &ctx,
+                &mut panel,
+                &mut settings,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let end = pos + egui::vec2(100.0, 0.0);
+            frame(
+                &ctx,
+                &mut panel,
+                &mut settings,
+                vec![egui::Event::PointerMoved(end)],
+            );
+            frame(
+                &ctx,
+                &mut panel,
+                &mut settings,
+                vec![egui::Event::PointerButton {
+                    pos: end,
                     button: egui::PointerButton::Primary,
-                    pressed: true,
+                    pressed: false,
                     modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        let end = pos + egui::vec2(100.0, 0.0);
-        frame(
-            &ctx,
-            &mut panel,
-            &mut settings,
-            vec![egui::Event::PointerMoved(end)],
-        );
-        frame(
-            &ctx,
-            &mut panel,
-            &mut settings,
-            vec![egui::Event::PointerButton {
-                pos: end,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        assert!(
-            settings.lasers.length > 75.0,
-            "drag did not change the laser setting"
-        );
+                }],
+            );
+            match label {
+                "Minimum note duration" => {
+                    assert!(settings.background.min_note_seconds > before.min_note_seconds)
+                }
+                "Travel duration multiplier" => {
+                    assert!(settings.background.duration_scale > before.duration_scale)
+                }
+                "Fade-out duration" => assert!(settings.background.fade_beats > before.fade_beats),
+                "Overlap brightness boost" => {
+                    assert!(settings.background.overlap_lightness > before.overlap_lightness)
+                }
+                "Edge brightness boost" => {
+                    assert!(settings.background.edge_lightness > before.edge_lightness)
+                }
+                _ => assert!(settings.background.edge_coverage > before.edge_coverage),
+            }
+        }
+        settings.background.movement_curve = MotionCurve::Linear;
+        settings.shapes.diamonds_enabled = true;
         settings.dancer.full_outline = true;
         settings.palettes.colors[0][0] = [255, 0, 0];
         settings.rendering.msaa = Msaa::Off;

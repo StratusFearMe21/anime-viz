@@ -78,13 +78,12 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
 | `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Beat This!/SongFormer analysis and merge orchestration |
 | `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
-| `src/background.rs` | Twelve C–B regions, dominant-note flashes, independent horizontal lasers and resizing |
-| `src/background_laser.wgsl` | Embedded antialiased laser bolt shader with a fading tail |
+| `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
 | `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
-| `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, regional pitch ranges and approach/preroll calculation |
+| `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
-| `src/visualizer.rs` | Pitch colors, bass/drum classification, incoming/outgoing triangles and expanding bass/drum outlines with distance-based stroke tapering |
+| `src/visualizer.rs` | Track colors, bass/drum classification, incoming/outgoing triangles, optional center-hit diamonds and expanding bass/drum outlines with distance-based stroke tapering |
 | `src/note_outline.rs` | Cached Lyon outlines/analytic outgoing triangles and per-note material uniforms |
 | `src/note_outline.wgsl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
 | `src/dancer.rs` | Embedded clip validation, interpolated animation, musical clock and bass lightness response |
@@ -174,7 +173,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   emitted; consumers use the most recent simultaneous pair. Loudness/decode
   failures preserve the previous merged companion. No Python loudness helper
   or playback-time audio analysis is used. Playback consumes `loudest` markers
-  for the background flashes and SongFormer section markers for scene transitions.
+  for the moving background notes and SongFormer section markers for scene transitions.
 - `tools/render_loudest_stems.py SONG [MIDI]` renders the cached audio selected by
   `loudest` markers, using generated instrument track names rather than channels
   or track positions. MIDI defaults to the same-basename companion beside SONG;
@@ -274,7 +273,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Broadcast `MidiSeekEvent` before MIDI dispatch. Reposition note/approach/stage
   cursors without replaying skipped notes, restore held voices with their FIFO
   releases, and allow exact-boundary notes to dispatch once. Clear transient
-  geometry, flashes, lasers and wipes; restore the dancer's absolute beat phase
+  geometry, moving regions and wipes; restore the dancer's absolute beat phase
   and destination stage/palette while preserving an active song's palette order.
 - Companion lookup tries `.mid`, `.midi`, `.MID`, then `.MIDI` in the song's
   directory with the same basename. File I/O and expensive analysis stay off the
@@ -333,8 +332,8 @@ playback. This processes live-performance recordings, not live microphone input.
 stores a shared `BeatTimeline` with integrated beat positions. `VisualBeatClock`
 clones share its immutable map, keeping effect clocks valid after song removal.
 Notes retain the original tempo-map/SMPTE/sequential timing in seconds. Approaches subtract one
-musical beat through that map, including tempo boundaries. Dancer, wipes,
-expanding shapes and background fades use beat differences across tempo changes
+musical beat through that map, including tempo boundaries. Dancer, wipes and
+expanding shapes use beat differences across tempo changes
 and frame hitches. In-flight triangles retain their captured onset deadlines. No manual BPM control or playback-time
 doubling remains. Missing tempo and audio-only songs use 120 BPM. Reprocess older
 merged files to replace their constant tempo map.
@@ -355,7 +354,7 @@ deadline, rather than queuing a future play event that could bypass a pause.
 Pausing freezes MIDI dispatch and its visual position; if the lead-in is still
 active, shift the audio-start deadline by the paused duration when resuming.
 After audio starts, resume from the sampler's existing playhead without seeking
-or resetting MIDI cursors. Geometry, pitch flashes and scene wipes keep using
+or resetting MIDI cursors. Geometry, moving background regions and scene wipes keep using
 the frozen MIDI position. Freeze both dancer motion and bass-flash decay too.
 
 Playback speed is a sampler rate, not a second multiplier on the observed
@@ -367,7 +366,7 @@ Do not relaunch approaches, replay notes or let rate edits bypass pause.
 After audio starts, consume the actual sampler playhead without scaling it.
 
 `MusicPlayer` retains the last played rate after completion. `PlaybackTime`
-converts real deltas to source-song deltas for finishing shapes, flashes, lasers
+converts real deltas to source-song deltas for finishing shapes and moving regions
 and wipes. These fallback clocks use that last rate even if the idle setting is
 subsequently edited. Dancer smoothing predicts `real_delta * speed`, retaining
 its wall-time correction coefficient; dancer bass-flash decay scales by speed
@@ -397,81 +396,85 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 ## Geometric visuals and colors
 
 - The background defaults to black and is editable in Settings. There is no persistent idle center circle;
-  expanding outlines appear only for bass/drum note bursts.
-- `PitchBackgroundPlugin` owns 12 persistent solid sprites on render layer 2,
-  with equal-width vertical regions from C to B in landscape/square windows.
-  By default, when height > width, use equal-height horizontal regions, C at the bottom and
-  B at the top. Settings can force either orientation or change the aspect threshold.
-  `PitchLayout` is shared by background strips and lasers, with
-  pitch order/travel along the longer viewport axis. Use strict > for portrait.
-  Do not draw divider lines or pitch labels. On a dominant melodic track's
-  NoteOn, flash that region in the current palette's first color.
-  Octave sets the starting/peak OKHSL lightness,
-  retaining the palette hue and saturation. Use `palette` for conversion;
-  do not scale the sRGB red channel. `background.lightness_baseline` in
-  `VisualSettings` sets the level at the configurable reference octave, currently
-  0.4 at middle C (MIDI 60) with reference octave 6.
-  Peak lightness is
-  `baseline * (key / 12 + 1) / reference_octave`, using integer key division and clamped to
-  0–1. Notes in one octave
-  share the same peak. Simultaneous notes with the same pitch class use the
-  highest peak regardless of event order. Dominance comes from the
-  parsed `loudest` timeline at the note's onset. Ignore NoteOffs, drum channel 9
-  and notes without matching markers; do not infer dominance from velocities.
-  Use a smooth attack of up to 20 ms (at most 10% of a beat), then smoothstep
-  decay to black after the captured `background.lifetime_beats` count from onset.
-  Retain the song's shared `VisualBeatClock` and calculate elapsed musical beats
-  from the original note onset on each frame. The decay follows tempo changes
-  without jumping; do not infer seconds per beat from `approach_seconds`.
-  Capture attack seconds, capped by the next `attack_fraction` of a musical beat
-  and less than the complete lifetime. Keep the short attack in seconds, then
-  normalize the beat-based decay after the attack's musical position.
-  Animate the attack and decay in OKHSL lightness. Retriggers ease from existing
-  lightness toward the new octave-dependent peak while restarting the envelope,
-  including lower-octave retriggers. Follow
-  the sampler position while the song exists (freeze during preroll/pauses),
-  finish active flashes with real-time deltas after completion, and clear on a
-  new song. Resize regions using the primary window's logical dimensions.
-  Run the background update/draw chain after `SceneThemeSystems`. Keep it in
-  the first HDR scene pass, behind the dancer/notes and included in scene bloom.
-  `VisualSettings.lasers.enabled` defaults to true and is controlled by
-  Settings → Lasers → Enable lasers. Disabling consumes pending note messages
-  without spawning and clears active lasers; re-enabling affects subsequent
-  notes only. Background pitch flashes continue independently.
-  Each qualifying NoteOn also creates an independent `PitchLaser` entity and
-  material, even for simultaneous/unison notes. Pitch classes 0–5 (C through F)
-  shoot right in landscape and up in portrait; 6–11 (F♯ through B) shoot left
-  in landscape and down in portrait, regardless of octave. Store the direction
-  relative to pitch order, remapping active lasers as orientation changes.
-  Sample a random position across the strip once per laser: Y in landscape,
-  X in portrait. Keep that relative position throughout travel, allowing half the
-  bolt thickness at each cross edge. Its head starts at the strip's center along
-  pitch order and moves linearly to the chosen screen edge by its matching MIDI note-off, scaled by
-  `lasers.duration_scale` (default 1.0), independently of visual BPM.
-  Grow a trailing bolt up to `lasers.length` (75 logical pixels) with
-  `lasers.width` (10 logical pixels) thickness. Keep these dimensions fixed
-  across resizing and orientation changes, including existing lasers. Reposition
-  and rotate with the layout, preserving relative spawn position, direction and
-  note-duration phase. The embedded `src/background_laser.wgsl` shader
-  antialiases elliptical caps and fades the tail; rotate each bolt to its current
-  world heading (right/left or up/down). Elliptical caps retain full thickness in
-  tall, narrow viewports.
-  Draw on layer 2 above the strips, behind the dancer and included in scene bloom.
-  `lasers.lightness_boost` adds OKHSL lightness (default 0.2, clamped to 1)
-  to that note's octave peak while retaining palette hue/saturation. Require an
-  original MIDI note duration strictly longer than `lasers.min_note_seconds`
-  (default 0.1 seconds), independently of the travel-duration scale. Skip lasers
-  for missing, nonfinite or nonpositive durations. Later notes must not reset,
-  replace, redirect or recolor older lasers to their octave. Follow sampler
-  position, pause, finish after completion, reset on replacement and recompute
-  the same normalized travel phase against the resized viewport.
+  expanding center outlines appear for bass/drum bursts and optional melodic-note diamonds.
+- `PitchBackgroundPlugin` draws only independent moving note regions on render
+  layer 2, behind the dancer and included in whole-scene bloom. No stationary
+  pitch sprites or flash/attack implementation remains. `PitchLayout` defines
+  twelve source regions ordered C–B: vertical strips left-to-right in landscape
+  and square windows; horizontal strips bottom-to-top in portrait. Automatic
+  layout uses strict height > width by default; Settings can force orientation
+  or change the aspect threshold. Do not draw dividers or labels.
+  Each selected melodic NoteOn with a finite, positive matching MIDI duration
+  at least `background.min_note_seconds` (default 0.2, UI 0–60 seconds)
+  creates a `MovingPitchNote`, including simultaneous/unison onsets. Compare the
+  original source-song duration before applying `duration_scale`; equality qualifies.
+  Zero disables the threshold for positive durations. Threshold edits apply to new
+  notes only. Skip shorter notes, missing/invalid releases, NoteOffs, drum channel 9 and unselected
+  tracks. Resolve `loudest` membership at the original note onset, including
+  exact marker boundaries and historical notes caught up after a hitch.
+  `BackgroundSong` retains the last song identity after completion so notes can
+  finish; a replacement clears older regions. Seeking clears active regions
+  before new note dispatch. Consume all seek messages, even after a match.
+  Every note uses the current palette's first hue and saturation and the shared
+  `background.lightness` (default 0.1, Note lightness in Settings → Background,
+  UI 0–100%; applies live before the overlap boost).
+  Start at 100% opacity. Capture `background.fade_beats` at onset (default 1,
+  UI 0–64 beats, Fade-out duration); zero disables fading. Fade alpha linearly
+  from 1 to 0 using a retained `VisualBeatClock` and elapsed beats since onset,
+  integrating the full tempo map. Freeze on pause and retain the map after
+  completion. Skip already-faded catch-up notes; despawn at either full fade
+  or the travel deadline. Timing edits apply to new notes. Use `palette` for OKHSL
+  source-color conversion; pitch and octave do not scale source lightness.
+  A single note retains its source color. For overlapping notes, add
+  `(sum(alpha) - max(alpha)) * background.overlap_lightness / 100` to Oklab L,
+  keeping a/b fixed until RGB gamut clipping. `overlap_lightness` is expressed in percentage points
+  (default 10, UI 0–100; Overlap brightness boost), applies live, and zero disables
+  brightening. Fully opaque notes retain the `(N - 1)` boost. Fading notes reduce
+  that contribution smoothly. Cap L at 1 (white), convert to displayable linear
+  RGB, and use combined opacity `1 - product(1 - alpha)` for ordinary blending
+  over the actual background. Preserve the existing linear HDR bloom pipeline.
+  `background.edge_lightness` (default 10 Oklab L percentage points, UI 0–100;
+  Edge brightness boost) brightens only the short ends: top/bottom in landscape,
+  left/right in portrait. Apply live; zero disables it. Use symmetric inward
+  bands covering `background.edge_coverage` percent of the note in total,
+  divided evenly between both short ends (default 50, UI 0–100;
+  Edge brightness coverage). Apply coverage live; zero disables the effect and
+  100 makes the falloffs meet at the center. Use up to 64 equal bands per end,
+  reducing the count for bands narrower than 64 logical pixels. Reuse colors
+  across the symmetric ends. Add the edge boost to the overlap boost before Oklab conversion
+  and clipping; preserve each span's combined fade opacity. Do not brighten the
+  long sides or create bright edges at pitch-axis overlap/viewport cuts.
+  Overlap source colors are independent of the actual background (default
+  `#000000`); no simulated backdrop
+  or color-dodge calculation remains.
+  Global `ClearColor` supplies the actual idle background between notes.
+  Source sprites retain independent note state on `RenderLayers::none()`.
+  Since all notes share a color and fill the cross axis, sweep their clipped
+  pitch-axis interval edges for alpha coverage. Maintain an active alpha multiset
+  and sum log transmissions to avoid product underflow. Compute each span's
+  composite color and opacity, subdivide each span across the common short-end
+  profile, and reuse non-overlapping `BackgroundRegion` sprites on
+  layer 2. Preserve the existing HDR cameras, MSAA, foreground and bloom wiring.
+  Each region spans the full cross-viewport dimension and one-twelfth of the
+  pitch-axis dimension. It starts at its pitch region and reaches a fully
+  offscreen position after its original MIDI duration multiplied by
+  `background.duration_scale` (default 4.0, UI 0.001–64×), independently of visual
+  BPM. Capture that duration at onset; edits apply to new notes.
+  `background.movement_curve` defaults to `QuadraticOut`, editable live through
+  Movement easing. Ease clamped source-time progress without resetting clocks.
+  With `background.direction_split = 6`, C–F move right in landscape/up in
+  portrait, and F♯–B move left/down. Resizing or changing layout preserves phase.
+  Follow the sampler, freeze during pauses, finish after completion using the
+  retained playback speed, and clear on replacement or seek. The Background
+  visibility toggle hides notes while their clocks keep running; re-enabling
+  reveals notes at their current positions and fade phases.
 - `ScenePalette` identifies the ten editable trios in `VisualSettings.palettes`: Neon, Aurora,
   Electric, Sunset, Arcade, Tropical, Jewel, Candy, Cosmic, and Flame & ice.
   Each newly loaded song entity shuffles all ten once, starts at the shuffled
   list's first palette, and cycles through every palette before repeating that
   order. Constrain every cyclic adjacency, including last-to-first, using
   `palettes.minimum_distance` (default 0.22) in `VisualSettings`. Use weighted RMS Oklab
-  distance across matching color roles: 50% primary, 25% low note, 25% high note.
+  distance across matching color roles: 50% primary, 25% color two, 25% color three.
   Randomize indices once, then backtrack to find a valid cycle while retaining
   the random starting palette. If future edits make the target infeasible,
   lower it through the actual pair distances to the largest feasible threshold;
@@ -480,28 +483,25 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   natural completion do not. Audio-only songs shuffle too. Idle before the first
   song uses Neon. README lists the exact sRGB hex values. The original two-color
   palettes are removed. Background regions use the first color's hue and
-  saturation with the octave lightness envelope. The dancer uses the complete
-  first color as its baseline. Every incoming/outgoing triangle and expanding bass/drum
-  shape interpolates colors two and three in Oklab using its linear pitch position
-  within the SongFormer region's lowest/highest note-on bounds. Use
-  `(key - lowest) / (highest - lowest)`, clamping to 0–1; the lowest pitch maps
-  to color two and the highest to color three, without octave folding.
-  Repeated notes and velocity do not change this scaling. Include only finite-time,
-  nonzero-velocity NoteOn events across all tracks including drums. Precompute
-  bounds in `MidiSequence::pitch_ranges` during parsing on the loading task.
-  Every SongFormer marker starts a half-open region through the next marker,
-  regardless of label repetition/silence or whether it triggers a wipe. Include
-  the leading interval before the first marker and the tail after the last.
-  With no markers, use the whole song's range. Empty or single-pitch regions
-  use the configurable fallback blend (default 0.5); clamp out-of-range keys. `MidiPlayback` initializes the cache
-  for sequences constructed directly in memory. Choose the range using the
-  note's original onset, including boundaries, never the approach/current frame
-  time. Store the resulting `PitchBlend` on every shape so palette changes and
-  post-playback fading retain its region's pitch position. Convert
+  saturation with the shared note lightness and musical fade. The dancer uses the complete
+  first color as its baseline. Every incoming/outgoing triangle, diamond and expanding bass/drum
+  shape interpolates colors two and three in Oklab using its source MIDI track.
+  Order note-bearing tracks by original track index, excluding empty and
+  metadata-only tracks. Include drum tracks. Use the zero-based ordinal
+  `track_rank / (note_track_count - 1)`: first track maps to color two, last to
+  color three, with evenly spaced intermediate blends. Pitches, channels,
+  occurrence counts, velocities and SongFormer boundaries do not change a
+  track's blend. Precompute `MidiSequence::track_colors` from finite-time,
+  nonzero-velocity NoteOn events across the whole song during loading.
+  `MidiPlayback::new` initializes visual mappings for sequences constructed
+  directly in memory. Single-track songs and missing mappings use
+  `shapes.fallback_track_blend` (default 0.5), editable as Single-track color blend.
+  Store the resulting `TrackBlend` on every shape so palette changes, seeks and
+  post-playback fading retain its track identity. Convert
   the blend to linear sRGB, then multiply RGB by `velocity / 127.0` to control
   relative luminance while retaining chromaticity and opaque stroke alpha.
   Fade alpha separately. Recolor active shapes on palette changes using each
-  captured pitch blend and original velocity without resetting expansion, stroke
+  captured track blend and original velocity without resetting expansion, stroke
   width, rotation or alpha. A new song resets
   to its shuffled order's first palette.
 - Bass means `key < 48` **or** percussion on zero-based channel 9 (MIDI channel
@@ -537,9 +537,9 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   bottom corner → vertical edge → top corner → top center. The bottom/top segments
   each have length `width / 2`, and the vertical segment has length `height`.
   Percentile 0.5 is the vertical edge's midpoint. Empty/single-pitch regions use 0.5,
-  independently of the editable fallback color blend. `PitchBlend` remains the
-  separate linear color mapping. Repeated SongFormer labels still start new
-  distributions; notes before the first marker have their own distribution and
+  independently of the editable single-track color blend. `TrackBlend` remains
+  the separate track-based color mapping. Repeated SongFormer labels still start
+  new distributions; notes before the first marker have their own distribution and
   unmarked MIDI uses the whole song.
   Resolve by original note onset, including exact boundaries and approaches before
   a new segment. Recompute origins against logical window size each frame,
@@ -586,7 +586,21 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   `VisualBeatClock` and uses elapsed musical beats divided by its captured beat
   count. Tempo changes, pauses, hitches and completion preserve musical phase.
   The default clock uses 120 BPM for effects constructed directly without MIDI.
-- Incoming triangles, bass circles and drum outlines use cached closed Lyon
+- Non-bass, non-drum NoteOn messages also spawn independent centered diamonds
+  (`DiamondPulse`, `OutlineShape::NoteDiamond`), restoring the center-hit effect
+  from commit `8fd968b`. `shapes.diamonds_enabled` defaults false and is controlled
+  by Settings → Note shapes → Enable diamonds. Incoming/outgoing visibility
+  does not affect diamonds. Retain `TrackBlend` and `VisualBeatClock`; use the
+  current palette and original velocity, and share `triangle_stroke_width`.
+  Restore the closed unit outline `[Y, X, -Y, -X]`, identity rotation and radius
+  from `diamond_start_radius` (16px) to
+  `max(start, (width + height) * diamond_end_factor + diamond_margin)` (0.5, 24px).
+  Capture `diamond_expansion_beats` (3.4) at onset; apply
+  `diamond_expansion_curve` (`CircularOut`) and sizing edits live. Retire by
+  elapsed musical beats, including while hidden. Follow the sampler, freeze on
+  pause, retain the tempo map and playback speed after completion, and clear as
+  `TransientGeometry` on seek/replacement. Category/global reset disables diamonds.
+- Incoming triangles, diamonds, bass circles and drum outlines use cached closed Lyon
   stroke meshes, with `MiterClip` joins and a 4.0 miter limit. Close paths once.
   Store centerline positions and extrusion vectors separately, at reference
   radius 4096. The vertex shader scales centerlines and rotates extrusion without
@@ -604,8 +618,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   `NoteOutline` requires `Mesh2d`, `MeshMaterial2d<OutlineMaterial>` and
   `NoFrustumCulling`, since shader strokes/deformation exceed CPU mesh bounds.
   Per-note uniforms carry color, alpha, width and the analytic-triangle flag.
-  Bevy's `AsBindGroup` uses encase for uniform
-  layout, as it does for the laser material. Keep notes on render layer 0, above
+  Bevy's `AsBindGroup` uses encase for uniform layout. Keep notes on render layer 0, above
   the dancer/background and below the separate star camera. Bass/drum rings start
   at `VisualSettings.circle_max_stroke_width` (18 logical pixels, at least the
   minimum) and taper linearly in radius to `circle_stroke_width` (minimum 4 logical
@@ -678,12 +691,12 @@ and forward/backward optical-flow correspondences including the loop seam.
 ## Bloom and camera compositing
 
 `SceneBloomPlugin` in `src/bloom.rs` owns **all three cameras**. Bloom affects the
-entire scene, including the global background color, pitch-flash regions, note
+entire scene, including the global background color, moving pitch regions, note
 shapes, dancer and star wipe. Draw the toolbar after bloom so it stays crisp.
 
 | Order | Layer | Render path |
 | --- | --- | --- |
-| -2 | 1, 2 | Background, pitch-flash regions and dancer: HDR, linear compositing, global `ClearColor`, output `Skip` |
+| -2 | 1, 2 | Background, moving pitch regions and dancer: HDR, linear compositing, global `ClearColor`, output `Skip` |
 | -1 | 0 | Notes: same HDR intermediate, linear compositing, no clear, output `Skip` |
 | 0 | 3 | Star wipe: same HDR intermediate, linear compositing, no clear, bloom the complete scene once, premultiplied-alpha output; primary egui/UI camera |
 
@@ -738,7 +751,7 @@ range is **0–100%**, not the excessive 200% used during an early experiment.
 
 ## Live settings
 
-Settings are session-only `VisualSettings`, organized into background, laser,
+Settings are session-only `VisualSettings`, organized into background,
 shape, dancer, palette, transition and rendering structs, plus the original
 playback/stroke/fade fields. Defaults are documented below. The resizable window has
 scrollable categories, numeric bounds, unit labels, RGB pickers and hexadecimal
@@ -746,7 +759,7 @@ palette inputs. `RenderingCapabilities` limits MSAA choices to the intersection
 supported by the HDR color and 2D depth attachment formats.
 
 Appearance settings apply live. Capture timing when each animation phase starts:
-background attack seconds/lifetime beats, laser travel, bass expansion/outgoing travel
+moving-region travel, bass/diamond expansion and outgoing travel
 beats, dancer flash seconds and wipe beats. Duration edits affect future phases;
 active musical phases keep following the tempo map, preserving
 onset deadlines and the tempo-map behavior. Bass classification
@@ -757,9 +770,9 @@ rotation, color and alpha.
 
 `background.enabled`, `dancer.enabled` and `shapes.bass_rings_enabled` default to
 true, with Settings checkboxes in Background, Dancer and Note shapes respectively.
-These control drawing only: keep background envelopes, dancer clocks/bass flashes
+These control drawing only: keep background travel clocks, dancer clocks/bass flashes
 and bass/drum expansion/lifetimes running while hidden. Re-enabling reveals active
-visuals at their current progress. Background visibility is independent of lasers;
+visuals at their current progress. Background visibility includes moving regions;
 the bass-ring toggle includes every drum outline and does not disable dancer flashes.
 Hide note outlines with zero material alpha while checking expiry using their
 natural opacity; retain the same cached mesh and musical lifetime while hidden.
@@ -775,14 +788,16 @@ Palette edits recolor active artwork without changing the current palette ID or
 song order. Apply edited distance rules and normalized role weights on the next
 song. Retain the source palette ID for each wipe so automatic palette switches
 preserve its outgoing color, while deliberate edits to that palette remain live.
-Only empty/single-pitch regions use the configurable fallback pitch blend.
+Only single-track songs and missing track mappings use the configurable fallback
+track blend.
 
 Rendering controls include bloom threshold/boost/compositing, supported MSAA,
 tone mapping, background color, presentation, redraw policy and frame scheduling.
 Keep the shared HDR/linear pipeline, layer/camera wiring, premultiplied final
 output, surface-clear workaround, asset path policy and disabled PBR plugin fixed.
-Bloom amount zero disables glow even with nonzero low-frequency boost. Background
-strips use the chosen idle background color, adding flashes over it. All rendering
+Bloom amount zero disables glow even with nonzero low-frequency boost. Global
+ClearColor supplies the chosen idle background color; moving notes brighten
+overlaps by a configurable fixed Oklab L increment. All rendering
 settings apply live without replacing the song. Numerical guards, MIDI conventions,
 twelve pitch classes and ten palette identities remain fixed.
 
@@ -791,7 +806,15 @@ twelve pitch classes and ten palette identities remain fixed.
 | Start songs paused | Off | On/off; affects the next song loaded |
 | Playback speed | 1.00× | 0.25×–2.00×; live, changes pitch too |
 | Bloom amount | 0.5 / 50% | 0–100% |
-| Triangle stroke | 2 px | 0.5–20 px |
+| Background note lightness | 10% for every pitch, before overlap boost | 0–100%; live |
+| Background overlap brightness boost | 10 Oklab L percentage points per additional note | 0–100; live |
+| Background short-edge brightness boost | 10 Oklab L percentage points | 0–100; live; zero disables |
+| Background edge brightness coverage | 50% total, 25% at each short end | 0–100%; live; zero disables |
+| Background movement easing | QuadraticOut | Bevy easing curves; live |
+| Background minimum note duration | 0.2 source seconds | 0–60 seconds; new notes |
+| Background travel duration multiplier | 4.0× MIDI note duration | 0.001–64×; new notes |
+| Background fade-out duration | 1 visual beat from onset | 0–64 beats; zero disables fading; new notes |
+| Triangle / diamond stroke | 2 px | 0.5–20 px |
 | Incoming movement easing | Linear | Bevy easing curves; live |
 | Outgoing starting / ending stroke | 2 px / 2 px | Independent 0.5–40 px; live |
 | Outgoing travel duration | 3.4 visual beats, independent of the triangle approach | 0.001–64 beats |
@@ -906,7 +929,8 @@ lockfile remain independent. Do not reintroduce runtime tempo analysis.
 ## Validation and workspace care
 
 Tests are inline in the Rust modules. Coverage includes MIDI tempo persistence,
-independent source timing and marker preservation, linear regional pitch ranges/boundaries,
+independent source timing and marker preservation, track-based note colors,
+regional pitch percentiles/boundaries,
 loaded-MIDI BPM/fallbacks,
 held voices, triangle deadlines, 3–9-sided drum polygons/fallbacks/chords,
 velocity-independent expansion, minimum radii, resizing/completion, distance-based stroke tapering and alpha updates,
@@ -914,8 +938,15 @@ and dancer interpolation/clocks. Native loudness tests cover pair changes, rank
 swaps, configurable intervals, the ITU K-weighting reference response, frequency-based
 selection, continuous/per-channel filter state, stereo energy, sample rates, padding, partial
 intervals, deterministic ties, drum/vocal exclusion and invalid audio. Background tests
-cover onset-time selection, octave mapping/OKHSL lightness, hue/saturation retention, simultaneous octaves,
-attack/beat decay, retriggers, independent laser directions/heights/timing/colors/lifecycles,
+cover onset-time selection, uniform 20% OKHSL source lightness, full initial opacity,
+beat-based fades across tempo changes, pause/completion and captured timing,
+configurable source-duration thresholds
+(including equality and zero), threshold edits for new notes, invalid-duration rejection,
+independent directions/timing/lifecycles, fixed Oklab L increments, white saturation,
+live boost edits, fading alpha coverage, underflow recovery, clipping and
+independence of source colors from the actual background,
+short-end orientation, symmetric edge falloff, configurable total coverage,
+live edge/coverage edits and disabling,
 completion/reset, background layers and resizing; parser tests cover grouped markers,
 same-time notes, tempo maps, SMPTE and sequential timing. Musical animation tests
 cover fractional/off-beat spans, faster/slower tempos, hitches, pauses, retained
@@ -939,15 +970,18 @@ audio/MIDI pair, playback preroll, scene palettes, drum shapes, Full outline, li
 width/fade controls, and resizing. Check bloom at 0%, 50% and 100% with the black
 background, crisp toolbar, and dancer behind notes. Verify that bass/drum hits
 still brighten the dancer briefly. With a marked companion, verify palette-colored C–B
-background regions only on dominant melodic note-ons, octave folding, one-beat
-decay and no divider lines; MIDI without markers should leave them black.
+moving background regions only on dominant melodic note-ons, octave folding,
+full-duration travel and no divider lines; MIDI without markers should leave them black.
 The ignored Linux native test
 `background::tests::gpu::scene_bloom_includes_segments_keeps_toolbar_crisp_and_survives_resize`
 opens a verification window, measures actual background glow at 0%/50%/100%,
 checks toolbar pixels, resizing, growing/full-cover star and the change from
-Neon to Aurora, plus independent lasers in opposite directions at distinct
-positions with distinct octave lightness, measured fixed laser dimensions through resizing,
-portrait C-bottom/B-top strips and up/down lasers, then returns to landscape.
+Neon to Aurora, plus the Oklab overlap lightness boost, a 50%-opacity fade probe,
+short-end brightness in both layouts with the UI hidden and zero disabling it,
+and independent moving regions in
+opposite directions with uniform source lightness, full cross-viewport coverage
+and one-twelfth pitch-axis width through resizing, portrait C-bottom/B-top strips
+and up/down movement, then returns to landscape.
 It checks bloom in both orientations and closes. Run it with the required
 nightly flags/features and `-- --ignored --exact --nocapture`; it requires a
 display and GPU. Screenshots go to a temporary `oscili-bloom-smoke-*` directory

@@ -249,7 +249,7 @@ marker is on the single track containing all notes for that stem.
 The most recent two simultaneous
 `loudest` markers describe the current pair until the next change; no exit markers
 are emitted. SongFormer and existing source markers remain intact. Playback
-uses `loudest` markers to drive the background pitch flashes described below.
+uses `loudest` markers to drive the moving background notes described below.
 
 Beat tracking, section analysis, stem loudness analysis, and the merged MIDI are regenerated on each successful run.
 Inference or merge failures leave the previous merged MIDI untouched. Run from
@@ -399,70 +399,76 @@ uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_s
 
 The default idle scene shows the dancer against a black background.
 
-Turn off **Settings → Background → Enable background note segments** to hide
-the pitch regions. Lasers remain controlled by their own toggle. Flash timing
-continues while hidden, so re-enabling shows any active flashes at their current phase.
+Background notes are moving pitch regions. Turn off **Settings → Background →
+Enable background note segments** to hide them; their travel clocks continue while
+hidden, so re-enabling reveals active notes at their current positions.
 
-The background has 12 equal pitch regions ordered
-**C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**. Landscape and square windows use
-vertical strips ordered left to right by default. With automatic layout, when the window is taller than it is wide,
-the strips become horizontal, with C at the bottom and B at the top. Resizing
-switches the layout immediately. There are no divider lines.
-When a note starts on a currently dominant melodic track (selected by the latest
-simultaneous `loudest` MIDI markers), its pitch class (`MIDI key % 12`) flashes in
-the palette's first color across the matching region. Octave controls the flash's starting **OKHSL
-lightness**, retaining the palette hue and saturation: higher octaves are lighter
-and lower octaves are darker. `background.lightness_baseline` in
-[`src/settings.rs`](src/settings.rs) sets the peak lightness, defaulting to `0.4`
-at middle C (C4, MIDI 60) with reference octave 6.
-Peak lightness before bloom is `baseline × (floor(MIDI key / 12) + 1) / reference_octave`,
-clamped to 0–100%.
-Notes within one octave share the same level. Simultaneous notes in different
-octaves of the same pitch class use the highest lightness. Drums and note-offs
-do not trigger flashes.
-Selection is checked at the note's onset, including markers at
-the same time, so slow render frames do not apply a later selection to old notes.
+The 12 source regions are ordered **C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**.
+Landscape and square windows use vertical strips ordered left to right. Automatic
+layout uses horizontal strips when the window is taller than it is wide, with C
+at the bottom and B at the top. Settings can force either layout or adjust the
+aspect threshold. These source regions are positions, with no persistent strips,
+divider lines or labels.
 
-By default, a flash rises over at most 20 ms, capped at the next 10% of a
-musical beat, and smoothly fades to black after one musical beat from onset.
-Settings → Background controls attack, lifetime, brightness and layout. Each flash captures its lifetime in
-beats and its short attack in seconds. After the attack, fade progress follows
-the MIDI tempo map on every frame, speeding up or slowing down with the music
-without jumping in brightness. Lifetime and attack edits apply to new flashes.
-Repeated notes ease from the region's
-current lightness to the new note's octave-dependent peak, then fade in OKHSL
-lightness to black while retaining hue and saturation.
-Flashes follow the sampler clock and
-freeze with it; the last flashes finish after playback ends, and a new song
-clears them. MIDI without `loudest` markers and audio-only songs leave the
-background at the selected idle color. Reprocess older companions to add the markers. The background
-stays behind the dancer and notes, shares the scene bloom, and resizes with the window.
+Each note-on from a currently dominant melodic track (selected by the latest
+simultaneous `loudest` markers) creates an independent moving region at its pitch
+class (`MIDI key % 12`) when its original MIDI duration meets **Settings → Background
+→ Minimum note duration**. The default minimum is **0.2 seconds**, adjustable from
+`0`–`60` seconds; zero allows every positive duration. The threshold includes notes
+exactly at the minimum and is checked before the travel multiplier. Changes apply
+to new notes. Shorter notes, notes without a finite, positive matching MIDI duration,
+drums, note-offs and unselected tracks are skipped.
+Selection is checked at the note's original onset, so a slow frame does not apply
+a later track selection to older notes. Repeated and simultaneous notes remain
+independent.
 
-Lasers default to enabled. Turn off **Settings → Lasers → Enable lasers** to clear
-active bolts and stop new ones. Re-enabling applies to subsequent notes.
+All notes use the current palette's first hue and saturation with **10% OKHSL
+source lightness** and start at **100% opacity**.
+**Settings → Background → Note lightness** adjusts this initial lightness live
+from 0%–100%, before applying the overlap brightness boost.
+An isolated note retains its source color. Each additional overlapping note adds
+**10 percentage points of Oklab lightness** at full opacity by default: two notes add `0.10` to
+Oklab L, three add `0.20`, and so on. **Settings → Background → Overlap brightness
+boost** adjusts this increment live from `0`–`100`; zero disables overlap
+brightening. The Oklab color axes stay fixed until RGB gamut clipping, and lightness
+caps at 100% (white). The real background defaults to **`#000000`** and remains
+visible between notes and through fading notes. Background color edits do not
+affect the notes' source colors. Fading notes gradually reduce their contribution
+to overlap brightening.
 
-With the default direction split, each qualifying note emits a short laser from the middle of its pitch region.
-In landscape, the first six regions (**C, C♯, D, D♯, E, F**) shoot right and the
-last six (**F♯, G, G♯, A, A♯, B**) shoot left, with a random Y position per laser.
-In portrait, the bottom six regions shoot up and the top six shoot down, with a
-random X position per laser. Each laser retains its relative position within the
-strip while traveling. Its bright head and fading tail travel across the screen;
-the head reaches the chosen screen edge at the note's matching MIDI note-off.
-The laser retains the note's palette hue and saturation, with added OKHSL
-lightness above its octave-dependent peak. `lasers.lightness_boost` in
-`VisualSettings` controls the addition (default `0.2`, clamped at full lightness).
-`lasers.duration_scale` scales the MIDI duration (default `1.0`).
-Only notes strictly longer than `lasers.min_note_seconds` (default
-`0.1` seconds) emit a laser. This threshold uses the original MIDI note duration,
-independently of the travel-duration scale.
-`lasers.length` defaults to a maximum bolt length of 75 logical pixels;
-`lasers.width` defaults to a thickness of 10 logical pixels. Lasers keep this fixed
-size as the screen is resized. Active lasers reposition and turn with the layout,
-preserving their relative spawn position and note-duration progress. Tempo changes do not change travel time.
-Repeated and simultaneous notes create independent lasers with their own matching releases.
-Notes with no valid matching release skip the laser. Lasers freeze with playback,
-finish after playback ends, clear for a new song, adapt to the viewport, and
-share the scene bloom.
+**Settings → Background → Edge brightness boost** adds extra Oklab lightness to
+the **short ends**: top and bottom in landscape, left and right in portrait.
+The default is **10 percentage points**, adjustable live from `0`–`100`; zero
+disables the boost. **Edge brightness coverage** sets the total percentage of
+the note covered by the inward falloff. It defaults to **50% total**: **25% from
+each short end**, leaving the middle half at its usual lightness. Coverage is
+adjustable live from `0%`–`100%`; zero disables the effect, while 100% lets the
+two falloffs meet at the center. The long sides keep their usual lightness.
+Edge and overlap boosts add
+together before color conversion and use the note's existing opacity fade.
+
+**Settings → Background → Fade-out duration** controls a linear fade from full
+opacity at note onset to zero, defaulting to **1 beat**. The range is `0`–`64`
+beats; zero disables fading. Each note captures its fade duration when it spawns.
+The fade follows the full MIDI tempo map, including tempo changes, and freezes
+with playback. A note disappears when it finishes fading or traveling offscreen,
+whichever happens first.
+
+With the default direction split, **C, C♯, D, D♯, E, F** move right in landscape
+and up in portrait; **F♯, G, G♯, A, A♯, B** move left or down. Each rectangle spans
+the screen's cross axis and one-twelfth of the pitch axis. Its path starts at the
+source region and reaches fully offscreen after the original MIDI note duration multiplied by
+**Settings → Background → Travel duration multiplier**. The default is **4.0×**:
+a one-second note has a four-second travel path. The range is `0.001×`–`64×`; changes
+apply to new notes, while active notes retain their captured travel duration.
+**Movement easing** defaults to **Quadratic out** and applies live without resetting
+clocks. Travel time is independent of MIDI tempo changes. Resizing and orientation
+changes preserve each note's travel phase.
+
+Moving regions freeze with the sampler during pauses, finish their travel after
+playback ends, and clear on seek or replacement. They draw behind the dancer and
+foreground shapes and share scene bloom. MIDI without `loudest` markers and
+audio-only songs leave the background at its selected idle color.
 
 With the default bass cutoff, each melodic note below MIDI key 48 / C3 launches a circle from
 the center. Percussion hits on MIDI channel 10 select expanding regular polygons
@@ -504,7 +510,7 @@ the rest of expansion and fading. Width controls and resizing apply live.
 Later notes do not retrigger the taper or widen existing rings. Chords launch one
 shape per note, each retaining its own expansion, color and rotation.
 
-Incoming triangles, bass circles and drum shapes use cached Lyon outline meshes.
+Incoming triangles, diamonds, bass circles and drum shapes use cached Lyon outline meshes.
 Outgoing triangles retain a closed outline and render their deforming strokes
 analytically on a shared quad. This keeps logical-pixel stroke widths consistent
 while the base widens and the nose flattens or passes through it. Growth, motion,
@@ -540,7 +546,7 @@ and movement. At a steady 120 BPM, a 3.4-beat outgoing phase lasts 1.7 seconds.
 width at the center and at the end of travel. Both default to **2 logical pixels**
 and allow **0.5–40 px**. Width follows movement progress, so the triangle can thin
 or thicken as it crosses the screen. Both controls apply live without restarting
-travel. Incoming triangles have their own **Triangle stroke** control.
+travel. Incoming triangles and diamonds share the **Triangle / diamond stroke** control.
 Active effects retain a shared copy of the song's tempo map, so final effects
 continue correctly after completion using real-time advancement and the map's
 final tempo. Pausing freezes their sampler position and musical progress.
@@ -572,7 +578,7 @@ center. The midpoint stays at the middle of the vertical edge. Edge distances us
 logical pixels, so wider windows allocate more of the range to the top/bottom
 edges. This spreads dense pitch ranges over more perimeter instead of spacing by
 semitone distance. Empty or single-pitch segments use the side's midpoint. Note
-colors keep their linear pitch scaling described below.
+colors use the track gradient described below.
 
 The distribution comes from the segment containing the note's onset, even when
 its triangle launches before that segment begins. Repeated section labels still
@@ -589,6 +595,17 @@ past the center while its base expands and its nose retracts, keeping its connec
 triangle outline. Its heading and initial size remain fixed through resizing,
 while the target base span and exit distance follow the viewport.
 Note-offs do not interrupt the outgoing animation.
+
+**Settings → Note shapes → Enable diamonds** restores the expanding center-hit
+diamonds and is **off by default**. Each non-bass, non-drum note spawns a centered,
+axis-aligned diamond when its incoming triangle reaches the center, independently
+of the incoming/outgoing triangle toggles. Diamonds expand from **16 px** to
+**(window width + height) / 2 + 24 px**, using **CircularOut** easing over
+**3.4 musical beats**. Their duration, easing, starting radius, end fraction and
+edge margin are editable. They share the **Triangle / diamond stroke** control
+and the note's track color and velocity brightness. Hiding diamonds preserves
+their timing; re-enabling reveals active diamonds at their current expansion.
+They freeze on pause, finish after audio completion and clear on seek or song replacement.
 
 **Settings → Note shapes → Enable triangles** and **Enable outgoing triangles**
 control the two phases independently; both default to enabled. Turning off
@@ -626,7 +643,7 @@ uv run --project tools --extra xpu --locked python tools/track_beats.py path/to/
 
 Playback follows every companion MIDI tempo change. Note approaches span one
 musical beat through the tempo map; the dancer, scene wipes, expanding shapes
-and background fades integrate beats across changes, including frame hitches.
+integrate beats across changes, including frame hitches.
 In-flight triangles keep their arrival deadlines. The bottom toolbar has no BPM adjustment.
 Audio-only songs use 120 BPM.
 
@@ -639,7 +656,7 @@ Replaying or replacing a song starts its visuals from the beginning. MIDI and
 dancer updates wait for the audio sampler to acknowledge the new playback, so a
 reused sampler's previous playhead cannot skip notes or delay the new animation.
 
-Pausing freezes the note shapes, background flashes, scene transitions and dancer,
+Pausing freezes the note shapes, moving background notes, scene transitions and dancer,
 including the dancer's bass brightness effect. Resuming continues from the same
 playhead without replaying MIDI events. A pause during the visual lead-in also
 holds the audio start; resuming completes the remaining lead-in first.
@@ -659,7 +676,7 @@ Every palette still appears once per cycle. If
 future palette or threshold edits make that separation impossible, the shuffle
 uses the largest feasible distance below the target.
 
-| Palette | Background / dancer | Low-pitch endpoint | High-pitch endpoint |
+| Palette | Background / dancer | Color 2 / first track | Color 3 / last track |
 | --- | --- | --- | --- |
 | Neon | Cyan `#00E5FF` | Hot pink `#FF4FA3` | Gold `#FFD166` |
 | Aurora | Mint `#5CFFD1` | Violet `#B388FF` | Coral `#FF7D7D` |
@@ -675,32 +692,29 @@ uses the largest feasible distance below the target.
 Before any song is loaded, the idle palette defaults to Neon and can be changed
 in Settings → Palettes. Audio-only songs also start
 with a shuffled palette. The dancer's baseline is the complete first color;
-background regions use its hue and saturation with the octave-dependent
-lightness envelope described above. Incoming/outgoing triangles and expanding bass/drum
-shapes interpolate between colors two and three in **Oklab**, using each pitch's
-linear position between the lowest and highest note in its SongFormer region.
-The lowest pitch selects color two and the highest selects color three;
-intermediate pitches scale by `(key - lowest) / (highest - lowest)`.
-For example, pitches 60, 61 and 84 select blends of 0, 1/24 and 1.
-Note frequency and velocity do not affect this pitch scaling, and higher MIDI
-keys stay toward color three without octave folding.
-Pitch bounds are precomputed when MIDI loads from nonzero-velocity note-ons
-across all tracks, including percussion, using original onset times. Each section
-marker starts a new range, including repeated and silent sections, even when no
-palette wipe occurs. A note exactly on a boundary belongs to the new region.
-Notes before the first marker form their own region; without section markers,
-the whole song shares one range. Empty or single-pitch regions use the fallback
-blend setting, which defaults to the midpoint. Out-of-range pitches clamp to
-the nearest endpoint color.
-Approaching triangles use their future onset's region. Each shape retains this
-pitch blend through palette changes and after playback ends.
+background regions use its hue and saturation with the shared note lightness
+and musical fade described above. Incoming/outgoing triangles and expanding bass/drum
+shapes interpolate between colors two and three in **Oklab**, using the MIDI
+track that supplied each note. Note-bearing tracks are ordered by their original
+MIDI track index, excluding empty and metadata-only tracks. The first uses color
+two, the last uses color three, and intermediate tracks are spaced evenly using
+`track_rank / (note_track_count - 1)`. For example, three note-bearing tracks
+select blends of 0, 0.5 and 1, even if metadata tracks separate them in the file.
+Drum tracks participate in the same gradient. All pitches and channels within a
+track share its blend. Blend positions stay fixed across SongFormer sections,
+pausing, seeking and playback completion.
+The track mapping is precomputed when MIDI loads, using finite-time,
+nonzero-velocity note-ons across the whole song. Songs with one note-bearing
+track use **Settings → Note shapes → Single-track color blend**, defaulting to
+the midpoint; this setting also covers unavailable track mappings. Each shape
+retains its track blend through palette changes and after playback ends.
 After interpolation and conversion to linear RGB, `velocity / 127`, multiplied
 by the configurable note-brightness gain (default 1), scales all
 three channels. This scales relative luminance without changing chromaticity
 or stroke opacity: higher velocities are brighter, and velocity 127 uses the
 full palette blend. Bass/drum expansion distance is independent of velocity.
 Expansion fading controls alpha separately.
-Palette changes recolor active shapes using each note's captured pitch blend and
+Palette changes recolor active shapes using each note's captured track blend and
 velocity while preserving motion, fading and stroke width.
 Default palette colors live in [`src/settings.rs`](src/settings.rs);
 [`src/scene_theme.rs`](src/scene_theme.rs) resolves them during playback.
@@ -729,13 +743,13 @@ Only markers in the dedicated `Oscili SongFormer segments` track trigger stage
 changes. Songs without these markers keep their shuffled starting palette.
 
 Open **Settings** in the top toolbar for a resizable window with scrollable
-Playback, Background, Lasers, Note shapes, Dancer, Palettes, Transitions and
+Playback, Background, Note shapes, Dancer, Palettes, Transitions and
 Rendering categories. The controls expose visual timing, dimensions, easing,
 brightness, palette colors and rendering quality, retaining the defaults described
 above. Fields show their units and enforce valid ranges.
 
 Appearance edits apply to active visuals without resetting their phase, placement
-or rotation. Timing edits apply to new animation phases: existing flashes, lasers,
+or rotation. Timing edits apply to new animation phases: existing moving regions,
 expanding shapes, dancer flashes and active wipes retain their
 captured beat counts or second-based timings. Active beat-based effects continue
 to follow MIDI tempo changes. Bass classification applies to new notes. Bass/drum
@@ -756,8 +770,9 @@ animated dancer. The default is 50%; 0% disables the glow, and values up to 100%
 give a stronger effect. Background/dancer, note and star passes share one HDR image,
 which is bloomed once after all three have drawn. The toolbar is drawn afterward
 and stays crisp; the dancer stays behind the note geometry. HDR stays enabled at
-0%, and the configured background color is included in the scene bloom. Pitch
-flashes add their color over that background. Bloom amount zero also suppresses
+0%, and the configured background color is included in the scene bloom. Moving
+notes add Oklab lightness where they overlap, while uncovered areas retain the
+real background. Bloom amount zero also suppresses
 low-frequency boost. Supported MSAA choices are applied to all three cameras
 together. Tone mapping runs only on the final scene camera. Uncapped/VSync
 presentation retains platform fallback; redraw modes can be continuous or reactive.
@@ -778,11 +793,15 @@ captures bloom at 0%, 50% and 100%, resizes it, and closes automatically. It che
 that glow spreads beyond a background region, the star grows to cover the
 scene, and the palette changes from Neon to Aurora while the toolbar stays crisp.
 It also switches antialiasing, tone mapping and frame scheduling live, verifies
-background-color edits, and captures the Lasers, Palettes and Rendering settings.
-It checks independent lasers shooting from the two center strips in opposite
-directions at distinct positions, their octave lightness, fixed laser size
-through resizing, and bloom. It switches to portrait to check C at the bottom, B at the
-top, up/down lasers, and then returns to landscape:
+background-color edits, and captures the Background, Palettes and Rendering settings.
+It checks the Oklab overlap lightness boost, a note halfway through its fade,
+and brighter short ends in both layouts with zero disabling the boost. Probes
+check that the configured coverage reaches farther inward. Additional captures
+hide the UI to expose the top and bottom screen edges. It also checks
+independent moving regions traveling in
+opposite directions, their uniform source lightness, full cross-viewport coverage,
+pitch-region width through resizing, and bloom. It switches to portrait to check C at the bottom, B at the
+top, up/down movement, and then returns to landscape:
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly test --offline --features "bevy/dynamic_linking bevy/debug" background::tests::gpu::scene_bloom_includes_segments_keeps_toolbar_crisp_and_survives_resize -- --ignored --exact --nocapture

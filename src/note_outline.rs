@@ -32,6 +32,7 @@ impl Plugin for NoteOutlinePlugin {
 pub(crate) enum OutlineShape {
     ApproachTriangle,
     OutgoingTriangle,
+    NoteDiamond,
     Bass(BassShape),
 }
 
@@ -43,6 +44,7 @@ impl OutlineShape {
                 Vec2::new(-0.5, 0.866_025_4),
                 Vec2::new(-0.5, -0.866_025_4),
             ],
+            Self::NoteDiamond => vec![Vec2::Y, Vec2::X, Vec2::NEG_Y, Vec2::NEG_X],
             Self::Bass(shape) => {
                 let mut vertices = shape.vertices(resolution);
                 // Lyon closes the path itself, including the join at the first vertex.
@@ -279,6 +281,7 @@ mod tests {
     fn closed_miter_meshes_have_complete_corners_hollow_centers_and_no_duplicate_coverage() {
         for shape in [
             OutlineShape::ApproachTriangle,
+            OutlineShape::NoteDiamond,
             OutlineShape::Bass(BassShape::Polygon(4)),
             OutlineShape::Bass(BassShape::Polygon(3)),
             OutlineShape::Bass(BassShape::Polygon(5)),
@@ -584,7 +587,7 @@ mod tests {
     #[ignore = "opens a native window and requires a working display/GPU"]
     fn native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion() {
         use bevy::{
-            render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
+            render::view::screenshot::{Screenshot, ScreenshotCaptured},
             winit::{WinitPlugin, WinitSettings},
         };
         use std::{
@@ -622,17 +625,34 @@ mod tests {
             event: On<ScreenshotCaptured>,
             mut smoke: ResMut<Smoke>,
             cache: Res<OutlineCache>,
+            windows: Query<&Window>,
         ) {
             let image = &event.image;
+            image
+                .clone()
+                .try_into_dynamic()
+                .unwrap()
+                .to_rgb8()
+                .save(
+                    smoke
+                        .directory
+                        .join(format!("note-mesh-{}.png", smoke.phase)),
+                )
+                .unwrap();
             let size = image.size();
-            let origin = center(3, size.y > size.x);
+            let window = windows.single().unwrap();
+            let portrait = window.height() > window.width();
+            // Screenshots use physical surface pixels. The compositor can retain
+            // its old surface size while the app requests a new logical viewport.
+            let pixel_scale = size.as_vec2() / Vec2::new(window.width(), window.height());
+            let origin = center(3, portrait);
             let half_side = radius(smoke.phase) * std::f32::consts::FRAC_1_SQRT_2;
             let inset = if smoke.phase < 2 { 3.0 } else { 0.0 };
             let pixel = |world: Vec2| {
                 image
                     .get_color_at(
-                        (size.x as f32 * 0.5 + world.x) as u32,
-                        (size.y as f32 * 0.5 - world.y) as u32,
+                        (size.x as f32 * 0.5 + world.x * pixel_scale.x) as u32,
+                        (size.y as f32 * 0.5 - world.y * pixel_scale.y) as u32,
                     )
                     .unwrap()
                     .to_srgba()
@@ -643,12 +663,20 @@ mod tests {
             let hole = pixel(origin);
             if smoke.phase < 3 {
                 assert!(hole.red < 0.01 && hole.green < 0.01 && hole.blue < 0.01);
+                let diamond = center(11, portrait);
+                assert!(pixel(diamond).green < 0.01, "diamond must remain hollow");
+                for tip in [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y] {
+                    assert!(
+                        pixel(diamond + tip * radius(smoke.phase)).green > 0.5,
+                        "diamond must retain all four joined tips"
+                    );
+                }
             }
             let thickness = (-15..=15)
                 .filter(|dx| pixel(origin + Vec2::new(half_side + *dx as f32, 10.0)).green > 0.2)
                 .count();
             if smoke.phase < 3 || smoke.phase == 5 {
-                let cell = center(1, size.y > size.x);
+                let cell = center(1, portrait);
                 let radius = radius(smoke.phase);
                 let progress = [0.0, 0.25, 0.5, 0.75, 0.9, 1.0][smoke.phase];
                 let settings = crate::settings::ShapeSettings {
@@ -710,6 +738,7 @@ mod tests {
                 OutlineShape::Bass(BassShape::Polygon(8)),
                 OutlineShape::Bass(BassShape::Polygon(9)),
                 OutlineShape::Bass(BassShape::Heart),
+                OutlineShape::NoteDiamond,
             ];
             for shape in shapes {
                 commands.spawn(NoteOutline {
@@ -779,12 +808,8 @@ mod tests {
             if !smoke.pending && smoke.frames >= 32 && smoke.changed.elapsed().as_secs_f32() > delay
             {
                 smoke.pending = true;
-                let path = smoke
-                    .directory
-                    .join(format!("note-mesh-{}.png", smoke.phase));
                 commands
                     .spawn(Screenshot::primary_window())
-                    .observe(save_to_disk(path))
                     .observe(capture);
             }
         }
@@ -856,11 +881,11 @@ mod tests {
         }
         assert!((3..=5).contains(&samples[2].0));
         assert!((3..=5).contains(&samples[5].0));
-        assert_eq!(samples[0].4, 11);
-        assert_eq!(samples[1].4, 11);
+        assert_eq!(samples[0].4, 12);
+        assert_eq!(samples[1].4, 12);
         // Bass/drum and line widths animate without rebuilding their geometry.
-        assert_eq!(samples[2].4, 12);
-        assert_eq!(samples[5].4, 12);
+        assert_eq!(samples[2].4, 14);
+        assert_eq!(samples[5].4, 14);
         println!(
             "Closed note meshes verified through expansion, width edits, bloom and portrait resize; screenshots: {}",
             directory.display()
