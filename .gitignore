@@ -6,5 +6,3 @@ __pycache__/
 /tools/.venv-inference/
 /tools/checkpoints/
 /songs
-*.flac
-*.wav
