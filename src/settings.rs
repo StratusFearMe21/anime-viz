@@ -212,7 +212,7 @@ impl Default for BackgroundSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            lightness: 0.15,
+            lightness: 0.12,
             overlap_lightness: 10.0,
             edge_lightness: 25.0,
             edge_coverage: 50.0,
