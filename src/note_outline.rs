@@ -22,7 +22,7 @@ pub struct NoteOutlinePlugin;
 
 impl Plugin for NoteOutlinePlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "note_outline.wgsl");
+        embedded_asset!(app, "note_outline.wesl");
         app.add_plugins(Material2dPlugin::<OutlineMaterial>::default())
             .init_resource::<OutlineCache>();
     }
@@ -97,10 +97,10 @@ pub(crate) struct OutlineMaterial {
 
 impl Material2d for OutlineMaterial {
     fn vertex_shader() -> ShaderRef {
-        "embedded://oscili_bevy/note_outline.wgsl".into()
+        "embedded://oscili_bevy/note_outline.wesl".into()
     }
     fn fragment_shader() -> ShaderRef {
-        "embedded://oscili_bevy/note_outline.wgsl".into()
+        "embedded://oscili_bevy/note_outline.wesl".into()
     }
     fn alpha_mode(&self) -> AlphaMode2d {
         AlphaMode2d::Blend

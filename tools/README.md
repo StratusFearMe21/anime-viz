@@ -45,7 +45,7 @@ timing, pitches and velocities are preserved, and `loudest` markers share each
 stem's single instrument track.
 Tsumugi model weights are downloaded into its ignored `checkpoints/` directory.
 
-Stem loudness analysis runs natively in Rust, using `symphonium`, `rayon` and `biquad`.
+Stem loudness analysis runs natively in Rust, using `rodio`, `rayon` and `biquad`.
 `LOUDNESS_INTERVAL_BEATS` in `src/process.rs` defaults to one quarter-note beat.
 Only piano, guitar, other and bass participate; drums and vocals are excluded
 from decoding, ranking, comparison duration and marker selection. All six stems

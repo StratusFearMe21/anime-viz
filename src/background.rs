@@ -1171,6 +1171,12 @@ mod tests {
     #[test]
     fn opaque_regions_follow_overlap_visibility_background_and_expiry() {
         let (mut app, song, _) = moving_app();
+        // This assertion exercises a fixed 10-point boost, independent of the
+        // editable repository defaults baked from oscili.toml.
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .background
+            .overlap_lightness = 10.0;
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .rendering
@@ -2408,15 +2414,14 @@ mod tests {
                 settings.rendering.msaa = Msaa::Off;
                 settings.rendering.parallel_schedules = true;
                 settings.rendering.tonemapping = if smoke.phase == 17 {
-                    bevy::core_pipeline::tonemapping::Tonemapping::Reinhard
+                    bevy::render::view::Tonemapping::Reinhard
                 } else {
-                    bevy::core_pipeline::tonemapping::Tonemapping::None
+                    bevy::render::view::Tonemapping::None
                 };
             } else if smoke.phase == 18 {
                 settings.rendering.msaa = Msaa::Sample4;
                 settings.rendering.background_color = [24, 8, 16];
-                settings.rendering.tonemapping =
-                    bevy::core_pipeline::tonemapping::Tonemapping::None;
+                settings.rendering.tonemapping = bevy::render::view::Tonemapping::None;
             } else if smoke.phase >= 19 {
                 settings.rendering = crate::settings::RenderingSettings::default();
             }
@@ -2563,7 +2568,7 @@ mod tests {
                     crate::visualizer::VisualizerPlugin,
                     crate::dancer::DancerPlugin,
                 ))
-                .init_asset::<bevy_seedling::prelude::AudioSample>()
+                .init_asset::<AudioSource>()
                 .add_systems(Startup, |mut commands: Commands| {
                     // Unison notes verify the Oklab lightness boost in the C-region probe.
                     for _ in 0..2 {

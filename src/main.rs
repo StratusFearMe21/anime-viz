@@ -17,15 +17,17 @@ use bevy::{
     winit::{WINIT_WINDOWS, WinitSettings},
 };
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
-use bevy_seedling::SeedlingPlugins;
 use clap::{Parser, Subcommand};
 
+mod audio_decode;
 mod background;
 mod bloom;
 mod dancer;
+mod export;
 mod midi;
 mod midi_playback;
 mod note_outline;
+mod playback_clock;
 mod player;
 mod process;
 mod scene_theme;
@@ -39,22 +41,41 @@ use dancer::DancerPlugin;
 use midi_playback::{MidiNoteEntity, MidiPlaybackPlugin};
 use player::{MusicPlayer, MusicPlayerPlugin};
 use scene_theme::SceneThemePlugin;
-use settings::{SettingsUi, VisualSettings, VisualSettingsPlugin};
+use settings::{LoadedSettings, SettingsUi, VisualSettings, VisualSettingsPlugin};
 use visualizer::VisualizerPlugin;
 
 #[derive(Parser, Debug)]
 struct Cli {
+    /// Load visual settings from this TOML file (also used by Save settings).
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    Process { file: PathBuf },
+    Process {
+        file: PathBuf,
+    },
+    /// Render a song and its MIDI companion to an MP4 with audio.
+    Render(export::RenderOptions),
 }
 
 fn main() {
     let cli = Cli::parse();
+    let settings = match cli
+        .config
+        .as_deref()
+        .map(LoadedSettings::from_file)
+        .transpose()
+    {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("Configuration failed: {error}");
+            std::process::exit(1);
+        }
+    };
 
     match cli.command {
         Some(Command::Process { file }) => {
@@ -63,14 +84,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Command::Render(options)) => {
+            if let Err(error) = export::render_song(options, settings) {
+                eprintln!("Rendering failed: {error}");
+                std::process::exit(1);
+            }
+        }
         None => {
-            visualizer_app().run();
+            visualizer_app_with_settings(settings).run();
         }
     }
 }
 
+#[cfg(test)]
 fn visualizer_app() -> App {
+    visualizer_app_with_settings(None)
+}
+
+fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
     let mut app = App::new();
+    if let Some(settings) = settings {
+        app.insert_resource(settings);
+    }
     app.insert_resource(ClearColor(Color::BLACK))
         // Keep the visualizer smooth on a second monitor while another app has focus.
         .insert_resource(WinitSettings::continuous())
@@ -96,7 +131,6 @@ fn visualizer_app() -> App {
                 .set(bevy::winit::WinitPlugin {
                     run_on_any_thread: cfg!(test),
                 }),
-            SeedlingPlugins,
             EguiPlugin::default(),
             VisualSettingsPlugin,
             SceneBloomPlugin,
@@ -251,4 +285,23 @@ fn toolbar(
     settings.show(context, &mut player);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn config_is_optional_and_available_for_native_launches_and_subcommands() {
+        assert!(Cli::try_parse_from(["oscili"]).unwrap().config.is_none());
+        for arguments in [
+            vec!["oscili", "--config", "show.toml"],
+            vec!["oscili", "--config", "show.toml", "render", "song.wav"],
+            vec!["oscili", "render", "song.wav", "--config", "show.toml"],
+        ] {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            assert_eq!(cli.config, Some(PathBuf::from("show.toml")));
+        }
+        assert!(Cli::try_parse_from(["oscili", "--config"]).is_err());
+    }
 }

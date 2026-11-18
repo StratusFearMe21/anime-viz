@@ -1,4 +1,4 @@
-#import bevy_sprite::mesh2d_functions as mesh_functions
+import bevy_sprite_render::mesh2d::functions as mesh_functions;
 
 struct OutlineMaterial {
     color: vec4<f32>,
@@ -6,7 +6,7 @@ struct OutlineMaterial {
     stroke: vec4<f32>,
 };
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> material: OutlineMaterial;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: OutlineMaterial;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,

@@ -33,20 +33,7 @@ const STAR_BRIGHTNESS: f32 = 4.0;
 #[cfg(test)]
 const MIN_PALETTE_DISTANCE: f32 = 0.22;
 
-#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScenePalette {
-    #[default]
-    Neon,
-    Aurora,
-    Electric,
-    Sunset,
-    Arcade,
-    Tropical,
-    Jewel,
-    Candy,
-    Cosmic,
-    FlameAndIce,
-}
+pub use crate::settings::ScenePalette;
 
 impl ScenePalette {
     pub const ALL: [Self; 10] = [
@@ -434,7 +421,7 @@ impl StageTheme {
         (progress > 0.0 && progress < 1.0).then_some(progress)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn preview_wipe(&mut self, palette: ScenePalette, progress: f64) {
         // Hold exactly one phase during GPU captures, including uneven frames.
         self.preview = true;

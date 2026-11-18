@@ -33,13 +33,13 @@ tracking uses Beat This!, installed with the `tools` project.
 RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug"
 ```
 
-This opens the Oscili window. Choose **File → Play…**, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Seedling. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
+This opens the Oscili window. Choose **File → Play…**, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Bevy's native audio backend. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
 
 Press **Space** to pause or resume the song and all its visuals, including in
 fullscreen. Space stays available for typing while a text field or menu has
 keyboard focus. Enable **Settings → Playback → Start songs paused** to load future
-songs paused, then press Space to begin. This setting defaults to off, lasts for
-the session, and does not change the current song's playback state.
+songs paused, then press Space to begin. This setting defaults to off and does
+not change the current song's playback state. Use **Save settings** to retain it.
 
 **Settings → Playback** has a seek bar above the speed control, with a
 **Play/Pause** button alongside it and elapsed/total song time. Drag or click
@@ -52,16 +52,23 @@ position. Controls are disabled until a song is loaded.
 **Settings → Playback → Playback speed** changes music and visuals live from
 **0.25× to 2.00×**, defaulting to **1.00×**. Pitch changes with speed: 0.5× is
 half speed and an octave lower; 2× is double speed and an octave higher. The
-setting also applies to subsequently loaded songs and lasts for the session.
+setting also applies to subsequently loaded songs; **Save settings** retains it
+across launches.
 Playback-category and global resets restore normal speed. Changing it while
 paused keeps the song paused and applies the new rate on resume.
 
-MIDI timestamps and tempo maps stay on the original song clock. Visuals follow
-the sampler's actual position, so changing speed needs no song reprocessing and
+MIDI timestamps and tempo maps stay on the original song clock. MIDI and visuals
+share one playback clock, so changing speed needs no song reprocessing and
 does not restart the song or replay notes. Preroll preserves its remaining
 musical distance when speed changes; finishing animations retain the last played
-speed after the audio ends. Second-based visual envelopes follow playback speed,
-while the dancer's clock correction keeps its wall-time smoothing scale.
+speed after the audio ends. Second-based visual envelopes follow playback speed.
+During playback, the shared clock advances with Bevy's elapsed real time at the
+selected speed and corrects against new audio playhead readings. Repeated readings
+do not repeatedly pull it toward stale audio time. **Settings → Playback** exposes
+the shared correction scale (0.08 seconds) and direct catch-up frame threshold
+(0.1 seconds); their TOML keys are now top-level `clock_correction_seconds` and
+`smoothing_frame_limit`, rather than dancer settings. Export feeds the same clock
+with exact frame timestamps and bypasses smoothing.
 
 The first build compiles the engine and takes considerably longer than subsequent builds.
 
@@ -121,7 +128,89 @@ counters are not required. `OSCILI_BENCHMARK_STAR=1` injects stage changes durin
 playback to visually check continuously animated star transitions; omit it for
 comparisons of the song's original workload.
 
-The project uses Bevy 0.19 to match `bevy_seedling` 0.8, with `bevy_egui` 0.42 for the toolbar and `rfd` for native file dialogs. Bevy's built-in audio feature is disabled because Seedling provides audio playback.
+The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the toolbar and `rfd` for native file dialogs. Bevy's built-in `AudioSource` loader and Symphonia decoder handle playback, and `AudioSink` provides the playback position and transport controls. Format features select Symphonia for MP3, FLAC, Ogg/Vorbis and WAV; Bevy handles conversion to the audio device's sample rate and channels. Offline stem analysis and export call `rodio::Decoder`; export converts sample rates with `rodio::source::UniformSourceIterator`, preserving channel order and source duration. Rodio uses its internal Symphonia backend for all supported formats. Its rate converter uses linear interpolation rather than a sinc filter.
+
+## Export MP4 video
+
+Render a song and its same-basename MIDI companion without opening a window:
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --resolution 1280x720 --fps 30 --audio-bitrate 256K --video-bitrate 8M --output song.mp4
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --config show.toml --output show.mp4
+```
+
+Defaults are **1920×1080**, **60 FPS**, **192K AAC**, **5M H.264**, and **out.mp4**. `--output` also accepts
+`-o`. Resolution uses `WIDTHxHEIGHT`; both dimensions must be even, between 2
+and 16384, and supported by the GPU. FPS accepts integers from 1 to 240.
+
+`--audio-bitrate` and `--video-bitrate` use [FFmpeg-style bitrate units](https://ffmpeg.org/ffmpeg-codecs.html#Codec-Options):
+plain numbers are bits per second, `K` means 1,000, `M` means 1,000,000, and `G`
+means 1,000,000,000. Lowercase `k` is also accepted, as are decimal values such as `2.5M`.
+Bitrates must be positive, finite and at most 4,294,967,295 bits/s. The audio value
+is the total across all channels. AAC uses CBR; H.264 uses the requested average
+VBR target with a peak limit of twice that rate and a two-second buffer.
+Actual file bitrates depend on the content. Unsupported hardware rate settings
+or AAC sample-rate/channel/bitrate combinations report an error; lower the
+requested rate when needed. The specified defaults are 192,000 bits/s for audio
+and 5,000,000 bits/s for video.
+
+Export uses the saved appearance settings from `oscili.toml` or `--config FILE`,
+including bloom, backgrounds, palettes and the dancer, with the toolbars hidden. It renders the
+original song at 1× speed; the saved pause and playback-speed settings do not
+affect export. Frames advance at exact source-song timestamps independently of
+rendering speed. Opening-note approaches are simulated before frame zero without
+adding silence to the output. The video ends with the song, with no trailing
+animation. Missing or invalid MIDI produces a warning and dancer-only visuals,
+as in native playback. Run `process` separately to generate a companion.
+
+H.264 video encoding uses `gpu-video` 0.5 with **Metal/VideoToolbox on macOS**
+and **Vulkan Video on Linux/Windows**. Export creates one video-capable device
+and passes its same wgpu device, queue and adapter to Bevy. Frames stay in GPU
+memory: the complete HDR scene is rendered to RGBA, converted to BT.709
+limited-range NV12 on the GPU, and written directly into encoder-owned input
+textures. On macOS these are two IOSurface-backed Metal plane textures shared
+with VideoToolbox; Vulkan uses a single NV12 texture. Both paths preserve the
+sRGB/unorm views so conversion reads the original display RGB values.
+
+Encoding allows up to three frames in flight; completion callbacks deliver
+compressed chunks, and finalization flushes all pending frames before checking
+timestamps/counts and finishing the MP4. There is no CPU pixel readback, CPU
+RGB→NV12 conversion or frame re-upload. Only compressed H.264 data reaches the
+CPU for MP4 writing. Bevy and `gpu-video` share wgpu 30 and the same native device.
+AAC audio encoding remains on the CPU.
+
+macOS requires a Metal device and a hardware H.264 VideoToolbox encoder supported
+by `gpu-video`; the OS frameworks ship with macOS. Build with Xcode or its Command
+Line Tools, then use the same `render` command shown above. Linux/Windows require
+a GPU/driver with Vulkan H.264 encoding and renderable NV12 textures. Missing
+hardware support reports an error; there is no software video fallback.
+
+On hybrid Linux systems select the encoding GPU explicitly. For this machine's
+RTX 4060 Laptop GPU, use the requested environment for video encoding:
+
+```sh
+MESA_VK_DEVICE_SELECT=10de:28a0! ANV_DEBUG=video-decode,video-encode RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac
+```
+
+The application retains the inherited adapter policy. `MESA_VK_DEVICE_SELECT` can
+hide other GPUs, and Mesa's driver may require its video debug options to expose
+video capabilities. Use the vendor/device IDs appropriate for other machines.
+
+Audio is decoded natively and encoded as **AAC-LC with `fdk-aac`**; `mp4` writes
+both tracks. No FFmpeg executable, Python environment, inference models, display
+server or audio output device is needed. Mono and stereo files are supported.
+Common sample rates through 48 kHz are retained; higher and nonstandard rates
+are resampled to 48 kHz. MP4 edit lists compensate for AAC encoder delay and
+padding to preserve synchronization and the original duration. Building FDK's
+bundled library requires a C/C++ compiler in addition to the native Bevy tools.
+
+Video and audio progress bars are shown in a terminal. The video bar includes the
+rendered timestamp (`HH:MM:SS.mmm`) and average speed relative to realtime
+(for example, `3.2× realtime`). Speed measures completed video seconds per wall
+second, excluding scene warmup and MIDI preroll. Export writes temporary
+files beside the destination and replaces an existing output only after
+successful encoding and muxing. A failed export preserves the previous output.
 
 ## MIDI companions
 
@@ -223,7 +312,7 @@ Processing also compares four audio stems (piano, guitar, other, and bass)
 over consecutive beat intervals starting at song time zero. Drums and vocals
 are excluded from decoding, ranking, comparison duration, and `loudest` marker
 selection. All six stems still undergo transcription and are merged into MIDI.
-Rust decodes the eligible stems with `symphonium`
+Rust decodes the eligible stems with `rodio`
 and analyzes them in parallel with `rayon`. Each channel passes through the
 BS.1770 K-weighting shelf and high-pass filters using `biquad`, then stems are
 ranked by average squared filtered amplitude across samples and channels.
@@ -267,7 +356,7 @@ Newly processed companions contain the tracked beats; reprocess older companions
 to replace their constant tempo. Missing tempo metadata uses a 120 BPM fallback.
 
 
-The engine dispatches `MidiNoteEvent` messages from Seedling's actual sampler playhead, once per engine frame. Each event carries the song entity, song time, MIDI track, channel, key, velocity, and note-on/off kind. Gameplay systems can use `MessageReader<MidiNoteEvent>` to react to these messages.
+The engine dispatches `MidiNoteEvent` messages from Bevy's `AudioSink::position()`, converted to source-song seconds, once per engine frame. Each event carries the song entity, song time, MIDI track, channel, key, velocity, and note-on/off kind. Gameplay systems can use `MessageReader<MidiNoteEvent>` to react to these messages.
 
 Note-ons spawn `MidiNoteEntity` entities for gameplay, and note-offs remove the matching held note. These entities are children of the song, so finishing or replacing it removes the remaining held notes and pending timeline.
 
@@ -465,7 +554,7 @@ apply to new notes, while active notes retain their captured travel duration.
 clocks. Travel time is independent of MIDI tempo changes. Resizing and orientation
 changes preserve each note's travel phase.
 
-Moving regions freeze with the sampler during pauses, finish their travel after
+Moving regions freeze with the audio source during pauses, finish their travel after
 playback ends, and clear on seek or replacement. They draw behind the dancer and
 foreground shapes and share scene bloom. MIDI without `loudest` markers and
 audio-only songs leave the background at its selected idle color.
@@ -491,7 +580,7 @@ percentage slider is disabled and its value is retained for unlocking.
 **Show ring spawn point** draws a red dot at the current origin and the full
 red line toward the dancer's point. With the circle lock enabled, it also shows
 the circle and extends the line when needed to reach the intersection. The line
-remains visible at 0% and 100%. This defaults to off. These session settings reset with Note shapes
+remains visible at 0% and 100%. This defaults to off. These settings reset with Note shapes
 or the global reset.
 Percussion hits on MIDI channel 10 select expanding regular polygons
 with 3–9 sides, assigned in ascending MIDI-pitch order:
@@ -574,7 +663,7 @@ or thicken as it crosses the screen. Both controls apply live without restarting
 travel. Incoming triangles and diamonds share the **Triangle / diamond stroke** control.
 Active effects retain a shared copy of the song's tempo map, so final effects
 continue correctly after completion using real-time advancement and the map's
-final tempo. Pausing freezes their sampler position and musical progress.
+final tempo. Pausing freezes their audio source position and musical progress.
 **Fade begins** and **Fade gone by** use fractions of the distance from screen center
 to the nearest window edge, defaulting to **75%/95%**, at every spawn distance. Both thresholds account for
 half the current stroke width plus **Additional fade stroke margin** (default
@@ -680,11 +769,14 @@ Audio-only songs use 120 BPM.
 The top and bottom toolbars hide in fullscreen and return when you leave it.
 An open Settings panel also hides during fullscreen and returns afterward.
 
-Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses Seedling's audio clock at the selected playback speed, and the animations then follow the sampler playhead, with arrivals resolved on rendering frames. Final outgoing triangles finish their travel and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
+Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses a real-time deadline at the selected playback speed, and the animations then follow the shared playback clock, corrected against Bevy's `AudioSink::position()` in source-song seconds, with arrivals resolved on rendering frames. Final outgoing triangles finish their travel and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
 
-Replaying or replacing a song starts its visuals from the beginning. MIDI and
-dancer updates wait for the audio sampler to acknowledge the new playback, so a
-reused sampler's previous playhead cannot skip notes or delay the new animation.
+Replaying or replacing a song starts its visuals from the beginning with a fresh
+Bevy audio sink. Finished-song replay reuses the loaded audio asset. MIDI and
+dancer updates consume the same shared clock in original song seconds, with
+rate/seek anchors preserving the audio input through speed changes and seeking.
+Seeks reset the shared clock at the acknowledged destination; replacing or
+replaying a song discards its previous clock history.
 
 Pausing freezes the note shapes, moving background notes, scene transitions and dancer,
 including the dancer's bass brightness effect. Resuming continues from the same
@@ -746,7 +838,7 @@ full palette blend. Bass/drum expansion distance is independent of velocity.
 Expansion fading controls alpha separately.
 Palette changes recolor active shapes using each note's captured track blend and
 velocity while preserving motion, fading and stroke width.
-Default palette colors live in [`src/settings.rs`](src/settings.rs);
+Default palette colors live in [`oscili.toml`](oscili.toml);
 [`src/scene_theme.rs`](src/scene_theme.rs) resolves them during playback.
 
 The first non-silent SongFormer label establishes the song's stage. Each later
@@ -760,7 +852,7 @@ switches, and the star fades out to reveal it. Repeated labels and
 `silent`/`silence` labels do not trigger a wipe;
 silence does not reset the last stage. Labels are compared without case or
 surrounding whitespace. `transitions.wipe_beats` in `VisualSettings` sets the
-complete transition's duration, defaulting to 2 visual beats. Progress follows the sampler clock directly, using the current
+complete transition's duration, defaulting to 2 visual beats. Progress follows the shared playback clock, using the current
 MIDI tempo map. Tempo changes adjust an active transition's speed without jumping its progress; pausing
 freezes it. By default, growth and fade-in occupy the first 55% of the transition,
 followed by the covering fade-out. Both opacity changes use smoothstep easing.
@@ -778,6 +870,17 @@ Rendering categories. The controls expose visual timing, dimensions, easing,
 brightness, palette colors and rendering quality, retaining the defaults described
 above. Fields show their units and enforce valid ranges.
 
+The complete [`oscili.toml`](oscili.toml) beside `Cargo.toml` supplies the built-in
+defaults for every setting. `build.rs` uses `databake` to turn that file into typed
+Rust values at compile time; the executable needs no external file for defaults.
+The settings model is shared in [`src/settings/model.rs`](src/settings/model.rs)
+and included by the build script, so fields and enum variants are defined once.
+Edit the file and rebuild to change defaults, including category resets and
+**Restore palette colors**. Cargo regenerates the defaults when the file changes.
+The build requires the file and every setting; malformed TOML, unknown fields,
+invalid types and enum variants fail the build. Runtime overrides may omit fields
+and inherit these compiled defaults.
+
 Appearance edits apply to active visuals without resetting their phase, placement
 or rotation. Timing edits apply to new animation phases: existing moving regions,
 expanding shapes, dancer flashes and active wipes retain their
@@ -792,8 +895,25 @@ preserving its color and opacity.
 
 **Reset category** restores only that category, and **Reset all settings** restores
 every category, including edited palette colors and the Dancer Full outline
-setting. Settings last for the app session; closing the application restores
-defaults on the next launch.
+setting. Launch with `--config FILE` to select a TOML settings file for native
+playback or `render`; the option works before or after the subcommand. For example:
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- --config show.toml
+```
+
+An explicit file must exist and pass validation; errors stop startup. Relative
+paths resolve from the working directory without changing it. **Save settings**
+writes every category back to the selected file, replacing its previous contents.
+Without `--config`, Oscili loads and saves `oscili.toml` in the working directory.
+A missing default file uses built-in defaults; an unreadable or invalid default
+file reports an error and uses defaults. Fields omitted from either TOML file use
+their built-in defaults, including fields added by future versions.
+Edits and resets apply immediately; click **Save settings** to keep them for the
+next launch. Save results appear below the buttons. Use the same `--config` option
+or launch directory to reuse the file. To use only compiled defaults, run the built
+executable from a directory without an override file. Keep the repository's
+`oscili.toml` for builds; saving there also changes the defaults source for the next build.
 
 **Settings → Rendering → Bloom amount** adjusts the glow across the entire scene: the
 background and pitch regions, every note shape, star wipe and the
@@ -805,8 +925,10 @@ and stays crisp; the dancer stays behind the note geometry. HDR stays enabled at
 notes add Oklab lightness where they overlap, while uncovered areas retain the
 real background. Bloom amount zero also suppresses
 low-frequency boost. Supported MSAA choices are applied to all three cameras
-together. Tone mapping runs only on the final scene camera. Uncapped/VSync
-presentation retains platform fallback; redraw modes can be continuous or reactive.
+together. Tone mapping runs only on the final scene camera. `None` keeps the
+default full passthrough; `Linear` applies color grading and dithering without a
+tone curve. Uncapped/VSync presentation retains platform fallback; redraw modes
+can be continuous or reactive.
 
 The note and star cameras reuse the shared multisampled attachment directly,
 avoiding two full-screen MSAA writeback copies. This depends on having no
@@ -824,7 +946,8 @@ spawning and despawning them. Seeking, hiding the background and finishing notes
 still remove their visible regions immediately.
 
 Before the camera passes, a shader-free window clear keeps Vulkan presentation
-valid while Bevy 0.19's output pipelines compile at startup or after resizing.
+valid while Bevy 0.20's output pipelines compile at startup or after resizing.
+The clear is explicitly ordered before camera rendering, including with parallel schedules.
 This avoids undefined-image-layout and already-signaled acquire-semaphore errors.
 
 On Linux, an optional GPU regression test opens a temporary verification window,
@@ -907,14 +1030,14 @@ draws the dancer behind the circle, triangles and toolbar.
 
 No video decoder or image-processing library runs in the engine; the baked asset is
 embedded into the executable. Interpolation evaluates directly from the baked vector
-correspondence on each frame. The animation clock smooths audio buffer updates at the
-render rate while staying anchored to the sampler. The correction scale is
-0.08 real seconds; its prediction uses the selected playback speed. Frames lasting
-0.1 seconds or more catch up directly to the sampler.
+correspondence on each frame. The dancer has no separate clock smoothing: its
+musical phase follows the same playback clock as note shapes, moving regions and
+scene wipes. Native playback smooths the clock once for all consumers; export
+uses exact frame time without prediction or correction.
 
 The source dance is **120 BPM**. Playback speed follows the local MIDI tempo
 relative to 120 BPM. The loop lasts 7.74 seconds at its original speed. Dance
-phase integrates musical beats from the sampler playhead and the complete tempo
+phase integrates musical beats from the audio source playhead and the complete tempo
 map, catching up across tempo changes and slow frames without jumping. It freezes
 during preroll/pauses, resets for a new song, and holds its last pose at completion.
 Audio-only songs animate at the 120 BPM fallback.

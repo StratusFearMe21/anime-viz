@@ -9,16 +9,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Seedling 0.8 targets Bevy 0.19 and replaces Bevy's built-in audio backend.
-bevy = { version = "0.19", default-features = false, features = [
+# Bevy loads and decodes playback audio through its built-in Symphonia backend.
+bevy = { version = "0.20", default-features = false, features = [
     "2d",
     "3d",
     "ui",
+    "bevy_audio",
+    "mp3",
+    "symphonia-flac",
+    "symphonia-vorbis",
+    "symphonia-wav",
     "debug",
     "dynamic_linking",
 ] }
-bevy_egui = "0.42"
-bevy_seedling = { version = "0.8", features = ["mp3", "flac"] }
+bevy_egui = "0.43"
 midly = "0.5.3"
 palette = "0.7.7"
 rand = "0.10"
@@ -26,10 +30,28 @@ rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.6.7", features = ["derive"] }
-symphonium = { version = "0.12", features = ["mp3", "flac"] }
+rodio = { version = "0.22", default-features = false, features = ["flac", "mp3", "vorbis", "wav", "symphonia-simd"] }
 rayon = "1.12.0"
 biquad = "0.6.0"
 lyon_tessellation = "1.0.23"
+toml = "1.2.1"
+mp4 = "0.14.0"
+fdk-aac = "0.8.0"
+indicatif = "0.18.6"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+gpu-video = "0.5"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+
+[build-dependencies]
+databake = { version = "0.2.1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2.1"
 
 # Optimize project code lightly for responsive development builds.
 [profile.dev]

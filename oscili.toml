@@ -1,0 +1,286 @@
+start_songs_paused = false
+playback_speed = 1.0
+clock_correction_seconds = 0.08
+smoothing_frame_limit = 0.1
+bloom_amount = 0.5
+triangle_stroke_width = 2.0
+circle_stroke_width = 4.0
+circle_max_stroke_width = 18.0
+circle_stroke_min_edge_fraction = 1.0
+dancer_stroke_width = 3.0
+circle_fade_start = 0.75
+circle_fade_end = 0.95
+
+[rendering]
+bloom_threshold = 0.0001
+low_frequency_boost = 0.0
+bloom_mode = "Additive"
+msaa = "Sample4"
+tonemapping = "None"
+background_color = [
+    0,
+    0,
+    0,
+]
+present_mode = "AutoNoVsync"
+focused_updates = "Continuous"
+unfocused_updates = "Continuous"
+reactive_interval_ms = 16.666666666666668
+parallel_schedules = false
+
+[transitions]
+wipe_beats = 2.0
+cover_fraction = 0.55
+inner_radius = 0.45
+fade_brightness = 0.5
+peak_brightness = 4.0
+hdr_boost_start = 0.9
+points = 5
+rotation_degrees = 90.0
+coverage_margin = 64.0
+growth_curve = "CubicInOut"
+fade_curve = "SmoothStep"
+brightness_curve = "SmoothStep"
+
+[palettes]
+colors = [
+    [
+    [
+    0,
+    229,
+    255,
+],
+    [
+    255,
+    79,
+    163,
+],
+    [
+    255,
+    209,
+    102,
+],
+],
+    [
+    [
+    92,
+    255,
+    209,
+],
+    [
+    179,
+    136,
+    255,
+],
+    [
+    255,
+    125,
+    125,
+],
+],
+    [
+    [
+    197,
+    255,
+    61,
+],
+    [
+    170,
+    119,
+    255,
+],
+    [
+    77,
+    202,
+    255,
+],
+],
+    [
+    [
+    255,
+    150,
+    61,
+],
+    [
+    255,
+    92,
+    147,
+],
+    [
+    153,
+    149,
+    255,
+],
+],
+    [
+    [
+    255,
+    77,
+    94,
+],
+    [
+    86,
+    245,
+    140,
+],
+    [
+    92,
+    157,
+    255,
+],
+],
+    [
+    [
+    50,
+    230,
+    196,
+],
+    [
+    255,
+    155,
+    84,
+],
+    [
+    225,
+    140,
+    255,
+],
+],
+    [
+    [
+    64,
+    232,
+    160,
+],
+    [
+    102,
+    159,
+    255,
+],
+    [
+    255,
+    204,
+    102,
+],
+],
+    [
+    [
+    255,
+    142,
+    212,
+],
+    [
+    118,
+    228,
+    255,
+],
+    [
+    255,
+    240,
+    128,
+],
+],
+    [
+    [
+    189,
+    155,
+    255,
+],
+    [
+    140,
+    242,
+    255,
+],
+    [
+    255,
+    179,
+    138,
+],
+],
+    [
+    [
+    255,
+    90,
+    79,
+],
+    [
+    71,
+    222,
+    255,
+],
+    [
+    255,
+    241,
+    206,
+],
+],
+]
+minimum_distance = 0.22
+distance_weights = [
+    0.5,
+    0.25,
+    0.25,
+]
+idle_palette = "Neon"
+note_brightness_gain = 1.0
+
+[dancer]
+enabled = true
+full_outline = false
+min_height = 400.0
+height_fraction = 0.72
+width_fraction = 0.86
+flash_decay_seconds = 0.23
+flash_floor = 0.3
+flash_velocity_gain = 0.7
+flash_headroom = 0.8
+
+[shapes]
+triangles_enabled = true
+outgoing_enabled = true
+diamonds_enabled = false
+bass_rings_enabled = true
+bass_spawn_fraction = 0.5
+bass_spawn_circle_enabled = true
+bass_spawn_circle_radius = 100.0
+show_bass_spawn_point = false
+bass_cutoff = 48
+bass_expansion_beats = 6.3
+bass_expansion_curve = "CircularOut"
+min_despawn_radius = 300.0
+incoming_movement_curve = "QuadraticIn"
+diamond_expansion_beats = 3.4
+diamond_expansion_curve = "CircularOut"
+diamond_start_radius = 16.0
+diamond_end_factor = 0.5
+diamond_margin = 24.0
+outgoing_duration_beats = 3.4
+outgoing_growth_curve = "CircularIn"
+outgoing_movement_curve = "CircularOut"
+outgoing_nose_past_base = false
+outgoing_nose_depth = 0.5
+outgoing_start_stroke_width = 16.0
+outgoing_end_stroke_width = 2.0
+triangle_base_size = 18.0
+triangle_velocity_size = 16.0
+outgoing_end_factor = 1.0
+outgoing_edge_margin = 24.0
+bass_start_fraction = 0.095
+bass_end_factor = 0.5
+circle_resolution = 256
+fade_margin = 2.0
+fallback_track_blend = 0.5
+
+[background]
+enabled = true
+lightness = 0.15
+overlap_lightness = 25.0
+edge_lightness = 25.0
+edge_coverage = 50.0
+layout = "Automatic"
+portrait_ratio = 1.0
+min_note_seconds = 0.2
+duration_scale = 4.0
+fade_beats = 2.0
+movement_curve = "QuadraticOut"
+direction_split = 6

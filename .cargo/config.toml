@@ -1,6 +1,6 @@
 [build]
 # This Mac has 16 logical CPUs. Use all of them for Cargo and rustc's frontend.
-jobs = 16
+jobs = 4
 rustflags = ["-Zthreads=16"]
 
 [alias]

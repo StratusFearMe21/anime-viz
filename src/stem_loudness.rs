@@ -4,9 +4,11 @@ use std::{f64::consts::PI, path::Path};
 
 use biquad::{Biquad, Coefficients, DirectForm2Transposed};
 use rayon::prelude::*;
-use symphonium::{DecodeConfig, DecodedAudioF32};
 
-use crate::midi::{LoudestMoment, MERGED_PPQ, MergedTempoMap};
+use crate::{
+    audio_decode::{DecodedAudio, decode_file},
+    midi::{LoudestMoment, MERGED_PPQ, MergedTempoMap},
+};
 
 // Indices in process::STEM_MODELS: piano, guitar, other, bass (no drums or vocals).
 // Keep original source indices so markers still target the correct MIDI tracks.
@@ -80,20 +82,9 @@ pub fn analyze(
         .par_iter()
         .map(|&index| {
             let path = paths[index];
-            let probed = symphonium::probe_from_file(path, None)
-                .map_err(|error| format!("Probe stem audio {}: {error}", path.display()))?;
             // Preserve native sample rate, gain, leading silence and channels.
-            let audio = symphonium::decode_f32(
-                probed,
-                &DecodeConfig {
-                    verify: true,
-                    ..Default::default()
-                },
-                None,
-                None,
-                None,
-            )
-            .map_err(|error| format!("Decode stem audio {}: {error}", path.display()))?;
+            let audio = decode_file(path)
+                .map_err(|error| format!("Decode stem audio {}: {error}", path.display()))?;
             summarize(&audio, tempo, interval_beats)
                 .map_err(|error| format!("Analyze stem audio {}: {error}", path.display()))
         })
@@ -102,7 +93,7 @@ pub fn analyze(
 }
 
 fn summarize(
-    audio: &DecodedAudioF32,
+    audio: &DecodedAudio,
     tempo: &MergedTempoMap,
     interval_beats: f64,
 ) -> Result<StemEnergy, String> {
@@ -198,7 +189,7 @@ mod tests {
 
     use super::*;
 
-    fn summarize(audio: &DecodedAudioF32, interval_seconds: f64) -> Result<StemEnergy, String> {
+    fn summarize(audio: &DecodedAudio, interval_seconds: f64) -> Result<StemEnergy, String> {
         super::summarize(
             audio,
             &MergedTempoMap::constant(120.0).unwrap(),
@@ -218,12 +209,12 @@ mod tests {
         )
     }
 
-    fn audio(data: Vec<Vec<f32>>, rate: u32) -> DecodedAudioF32 {
+    fn audio(data: Vec<Vec<f32>>, rate: u32) -> DecodedAudio {
         let rate = NonZeroU32::new(rate).unwrap();
-        DecodedAudioF32::new(data, rate, rate)
+        DecodedAudio::new(data, rate)
     }
 
-    fn tone(envelope: &[(f32, f64)], frequency: f64, rate: u32) -> DecodedAudioF32 {
+    fn tone(envelope: &[(f32, f64)], frequency: f64, rate: u32) -> DecodedAudio {
         let samples = envelope
             .iter()
             .flat_map(|&(amplitude, seconds)| {
@@ -237,11 +228,11 @@ mod tests {
         audio(vec![samples], rate)
     }
 
-    fn stem(envelope: &[(f32, f64)]) -> DecodedAudioF32 {
+    fn stem(envelope: &[(f32, f64)]) -> DecodedAudio {
         tone(envelope, 1000.0, 8000)
     }
 
-    fn compare(data: [DecodedAudioF32; 6], interval_beats: f64) -> Vec<LoudestMoment> {
+    fn compare(data: [DecodedAudio; 6], interval_beats: f64) -> Vec<LoudestMoment> {
         let seconds = 0.5 * interval_beats;
         let summaries = LOUDNESS_STEM_INDICES
             .iter()
@@ -516,11 +507,9 @@ mod tests {
                 .contains("Invalid")
             );
         }
-        assert!(
-            analyze(&paths, &MergedTempoMap::constant(120.0).unwrap(), 1.0)
-                .unwrap_err()
-                .contains("Probe stem audio")
-        );
+        let error = analyze(&paths, &MergedTempoMap::constant(120.0).unwrap(), 1.0).unwrap_err();
+        assert!(error.contains("Decode stem audio"), "{error}");
+        assert!(error.contains("oscili-stem.wav"), "{error}");
         assert!(summarize(&audio(vec![vec![]], 8000), 0.5).is_err());
         assert!(summarize(&audio(vec![vec![f32::NAN; 500]], 8000), 0.5).is_err());
         assert!(summarize(&audio(vec![vec![f32::INFINITY; 500]], 8000), 0.5).is_err());

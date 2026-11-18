@@ -5,7 +5,6 @@ use bevy::{
         CameraOutputMode, ClearColorConfig, CompositingSpace, Hdr, MsaaWriteback,
         visibility::RenderLayers,
     },
-    core_pipeline::tonemapping::Tonemapping,
     post_process::bloom::{Bloom, BloomPrefilter},
     prelude::*,
     render::{
@@ -15,7 +14,7 @@ use bevy::{
             StoreOp,
         },
         renderer::{RenderContext, RenderGraph, RenderGraphSystems},
-        view::ExtractedWindows,
+        view::{ExtractedWindow, Tonemapping},
     },
 };
 use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
@@ -37,23 +36,25 @@ impl Plugin for SceneBloomPlugin {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.add_systems(
                 RenderGraph,
-                clear_window_surfaces.in_set(RenderGraphSystems::Begin),
+                clear_window_surfaces
+                    .in_set(RenderGraphSystems::Begin)
+                    .before(RenderGraphSystems::Render),
             );
         }
     }
 }
 
 fn clear_window_surfaces(
-    windows: Res<ExtractedWindows>,
+    windows: Query<&ExtractedWindow>,
     clear_color: Res<ClearColor>,
     mut context: RenderContext,
 ) {
-    // Bevy 0.19's upscaling pass can mark the output for presentation before its
+    // Bevy's upscaling pass can mark the output for presentation before its
     // pipeline is ready, without submitting any work that uses the surface.
     // A shader-free clear consumes Vulkan's acquire semaphore and lets wgpu
     // transition the image to PRESENT, including the first Wayland buffer commit.
     // Run before all cameras so this never erases the composited artwork or UI.
-    for window in windows.values() {
+    for window in &windows {
         let Some(view) = &window.swap_chain_texture_view else {
             continue;
         };

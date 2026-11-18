@@ -1,4 +1,4 @@
-//! Dispatch notes from the audio playhead and turn them into short-lived Bevy entities.
+//! Dispatch notes from the shared playback clock and create held MIDI entities.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -6,11 +6,12 @@ use std::{
 };
 
 use bevy::prelude::*;
-use bevy_seedling::prelude::{Audio, AudioTime};
 
 use crate::{
     midi::{BeatTimeline, MidiSequence, NoteKind, SongStage, TimedNote},
-    player::{MusicPlayer, MusicPlayerSystems, SongAudio},
+    playback_clock::{PlaybackClock, update_playback_clock},
+    player::{MusicPlayer, MusicPlayerSystems},
+    settings::VisualSettings,
 };
 
 pub struct MidiPlaybackPlugin;
@@ -25,6 +26,8 @@ pub struct VisualBeatClock(BeatTimeline);
 impl Plugin for MidiPlaybackPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MusicPlayer>()
+            .init_resource::<PlaybackClock>()
+            .init_resource::<VisualSettings>()
             .add_message::<MidiNoteEvent>()
             .add_message::<MidiNoteApproachEvent>()
             .add_message::<MidiSongStageEvent>()
@@ -33,6 +36,7 @@ impl Plugin for MidiPlaybackPlugin {
                 Update,
                 (
                     reset_held_notes_on_seek,
+                    update_playback_clock,
                     dispatch_notes,
                     spawn_note_entities,
                 )
@@ -207,7 +211,7 @@ impl MidiPlayback {
     }
 
     /// Preserve the remaining source-song lead-in when its wall-clock rate changes.
-    /// Once playing, the sampler remains the source of truth; never scale it again.
+    /// Once playing, the audio source remains the source of truth; never scale it again.
     pub fn set_playback_speed(&mut self, speed: f64, audio_now: Option<f64>) {
         if !speed.is_finite() || speed <= 0.0 || speed == self.playback_speed {
             return;
@@ -309,18 +313,18 @@ impl MidiPlayback {
         self.data.sequence.pitch_percentile_at(seconds, key)
     }
 
-    fn update_clock(&mut self, audio_now: Option<f64>, sampler_position: Option<f64>) {
+    fn update_clock(&mut self, audio_now: Option<f64>, source_position: Option<f64>) {
         if self.paused {
             return;
         }
-        if let Some(position) = sampler_position {
+        if let Some(position) = source_position {
             self.position = Some(position);
             self.started = true;
             self.awaiting_seek = false;
         } else if !self.started
             && let Some((now, start)) = audio_now.zip(self.audio_start)
         {
-            // Hold just before zero until the sampler confirms the audio actually started.
+            // Hold just before zero until the audio source confirms the audio actually started.
             self.position = Some(((now - start) * self.playback_speed).min(-f64::EPSILON));
         }
     }
@@ -417,7 +421,7 @@ fn reset_held_notes_on_seek(
     }
 }
 
-/// A held MIDI note. Its parent is the song's `SamplePlayer` entity.
+/// A held MIDI note. Its parent is the song's `AudioPlayer` entity.
 #[derive(Component, Debug)]
 pub struct MidiNoteEntity {
     pub note: MidiNoteEvent,
@@ -425,8 +429,8 @@ pub struct MidiNoteEntity {
 
 fn dispatch_notes(
     mut players: Query<(Entity, &mut MidiPlayback)>,
-    audio: SongAudio,
-    audio_time: Option<Res<Time<Audio>>>,
+    clock: Res<PlaybackClock>,
+    audio_time: Option<Res<Time<Real>>>,
     mut events: MessageWriter<MidiNoteEvent>,
     mut approaches: MessageWriter<MidiNoteApproachEvent>,
     mut stages: MessageWriter<MidiSongStageEvent>,
@@ -437,11 +441,11 @@ fn dispatch_notes(
             continue;
         }
         playback.update_clock(
-            audio_time.as_ref().map(|time| time.now().0),
-            audio.position_seconds(song),
+            audio_time.as_ref().map(|time| time.elapsed_secs_f64()),
+            clock.midi_position_seconds(song),
         );
         if playback.awaiting_seek {
-            continue; // Wait for the sampler to acknowledge the seek before new onsets.
+            continue; // Wait for the audio source to acknowledge the seek before new onsets.
         }
         let Some(position) = playback.position_seconds() else {
             continue;
@@ -824,7 +828,7 @@ mod tests {
         assert_eq!(playback.due_notes(0.02).len(), 1);
         playback.set_playback_speed(0.25, Some(21.0));
         playback.update_clock(Some(22.0), Some(0.5));
-        // Once started, the sampler already accounts for speed. Do not scale it.
+        // Once started, the audio source already accounts for speed. Do not scale it.
         assert_eq!(playback.position_seconds(), Some(0.5));
         assert!(playback.due_notes(0.5).is_empty());
         assert_eq!(playback.approaching_notes(0.5).len(), 1);
@@ -878,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_clock_follows_the_sampler_and_freezes_when_playback_pauses() {
+    fn visual_clock_follows_the_audio_source_and_freezes_when_playback_pauses() {
         let mut playback = MidiPlayback::new(MidiSequence::default());
         playback.schedule_start(20.0);
         playback.update_clock(Some(22.0), Some(1.9));
@@ -916,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn pausing_a_started_song_freezes_notes_and_resumes_from_the_sampler() {
+    fn pausing_a_started_song_freezes_notes_and_resumes_from_the_audio_source() {
         let mut playback = MidiPlayback::new(MidiSequence {
             notes: vec![note(0.0, NoteKind::On), note(0.5, NoteKind::Off)],
             ..default()

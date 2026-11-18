@@ -1,96 +1,83 @@
-use crate::{
-    player::{MusicPlayer, PlaybackProgress},
-    scene_theme::ScenePalette,
-};
-use bevy::{
-    core_pipeline::tonemapping::Tonemapping, post_process::bloom::BloomCompositeMode,
-    window::PresentMode, winit::UpdateMode,
-};
+use crate::player::{MusicPlayer, PlaybackProgress};
 use bevy::{ecs::system::SystemParam, prelude::*};
+use bevy::{
+    post_process::bloom::BloomCompositeMode, render::view::Tonemapping, window::PresentMode,
+    winit::UpdateMode,
+};
 use bevy_egui::egui;
+
+mod persistence;
+use persistence::{SettingsFile, poll_save};
+
+// The shared model gets runtime defaults here and Bake derives in build.rs.
+macro_rules! settings_type {
+    (resource $($item:tt)*) => {
+        settings_type! { #[derive(bevy::prelude::Resource)] $($item)* }
+    };
+    ($(#[$attribute:meta])* pub struct $name:ident { $($fields:tt)* }) => {
+        $(#[$attribute])*
+        #[serde(default)]
+        pub struct $name { $($fields)* }
+    };
+    ($item:item) => { $item };
+}
+macro_rules! rendering_enum {
+    ($remote:literal, $($path:ident)::+, enum $name:ident as $adapter:ident { $($variant:ident),* $(,)? }) => {
+        use $($path)::+::$name;
+        #[derive(Serialize, Deserialize)]
+        #[serde(remote = $remote)]
+        pub(super) enum $adapter { $($variant),* }
+    };
+}
+mod model;
+
+pub use model::{
+    BackgroundSettings, DancerVisualSettings, LayoutMode, MotionCurve, PaletteSettings,
+    RedrawPolicy, RenderingSettings, ScenePalette, ShapeSettings, TransitionSettings,
+    VisualSettings,
+};
+
+include!(concat!(env!("OUT_DIR"), "/settings_defaults.rs"));
+
+/// Explicit settings validated before initializing the window, audio or GPU.
+#[derive(Resource)]
+pub struct LoadedSettings {
+    settings: VisualSettings,
+    file: SettingsFile,
+}
+
+impl LoadedSettings {
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let (settings, file) = SettingsFile::load_from_file(path)?;
+        Ok(Self { settings, file })
+    }
+}
 
 pub struct VisualSettingsPlugin;
 
 impl Plugin for VisualSettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<VisualSettings>()
+        let LoadedSettings { settings, file } = app
+            .world_mut()
+            .remove_resource::<LoadedSettings>()
+            .unwrap_or_else(|| {
+                let (settings, file) = SettingsFile::load_from_working_directory();
+                LoadedSettings { settings, file }
+            });
+        app.insert_resource(settings)
+            .insert_resource(file)
             .init_resource::<SettingsPanel>()
-            .init_resource::<RenderingCapabilities>();
+            .init_resource::<RenderingCapabilities>()
+            .add_systems(Update, poll_save);
     }
-}
-
-#[derive(Resource, Clone, PartialEq)]
-pub struct VisualSettings {
-    pub start_songs_paused: bool,
-    pub playback_speed: f64,
-    pub bloom_amount: f32,
-    pub rendering: RenderingSettings,
-    pub transitions: TransitionSettings,
-    pub palettes: PaletteSettings,
-    pub dancer: DancerVisualSettings,
-    pub shapes: ShapeSettings,
-    pub background: BackgroundSettings,
-    pub triangle_stroke_width: f32,
-    /// Minimum logical-pixel width of expanding bass/drum outlines.
-    pub circle_stroke_width: f32,
-    pub circle_max_stroke_width: f32,
-    /// Fraction of travel from the initial ring radius to the nearest screen edge.
-    pub circle_stroke_min_edge_fraction: f32,
-    pub dancer_stroke_width: f32,
-    /// Fractions of the nearest window-edge distance, with a stroke margin.
-    pub circle_fade_start: f32,
-    pub circle_fade_end: f32,
 }
 
 impl Default for VisualSettings {
     fn default() -> Self {
-        Self {
-            start_songs_paused: false,
-            playback_speed: 1.0,
-            bloom_amount: 0.5,
-            rendering: RenderingSettings::default(),
-            transitions: TransitionSettings::default(),
-            palettes: PaletteSettings::default(),
-            dancer: DancerVisualSettings::default(),
-            shapes: ShapeSettings::default(),
-            background: BackgroundSettings::default(),
-            triangle_stroke_width: 2.0,
-            circle_stroke_width: 4.0,
-            circle_max_stroke_width: 18.0,
-            circle_stroke_min_edge_fraction: 1.0,
-            dancer_stroke_width: 3.0,
-            circle_fade_start: 0.75,
-            circle_fade_end: 0.95,
-        }
+        DEFAULT_SETTINGS
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MotionCurve {
-    Linear,
-    SmoothStep,
-    QuadraticIn,
-    QuadraticOut,
-    QuadraticInOut,
-    CubicIn,
-    CubicOut,
-    CubicInOut,
-    QuarticIn,
-    QuarticOut,
-    QuarticInOut,
-    QuinticIn,
-    QuinticOut,
-    QuinticInOut,
-    SineIn,
-    SineOut,
-    SineInOut,
-    CircularIn,
-    CircularOut,
-    CircularInOut,
-    ExponentialIn,
-    ExponentialOut,
-    ExponentialInOut,
-}
 impl MotionCurve {
     const ALL: [Self; 23] = [
         Self::Linear,
@@ -183,232 +170,42 @@ fn curve_control(ui: &mut egui::Ui, label: &str, value: &mut MotionCurve) {
         });
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayoutMode {
-    Automatic,
-    Landscape,
-    Portrait,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BackgroundSettings {
-    pub enabled: bool,
-    pub lightness: f32,
-    /// Oklab lightness percentage points added per additional overlapping note.
-    pub overlap_lightness: f32,
-    /// Extra Oklab lightness percentage points at the moving note edges.
-    pub edge_lightness: f32,
-    /// Percentage of the note covered in total, split between the two short ends.
-    pub edge_coverage: f32,
-    pub layout: LayoutMode,
-    pub portrait_ratio: f32,
-    pub min_note_seconds: f64,
-    pub duration_scale: f64,
-    pub fade_beats: f64,
-    pub movement_curve: MotionCurve,
-    pub direction_split: u8,
-}
 impl Default for BackgroundSettings {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            lightness: 0.15,
-            overlap_lightness: 25.0,
-            edge_lightness: 25.0,
-            edge_coverage: 50.0,
-            layout: LayoutMode::Automatic,
-            portrait_ratio: 1.0,
-            min_note_seconds: 0.2,
-            duration_scale: 4.0,
-            fade_beats: 2.0,
-            movement_curve: MotionCurve::QuadraticOut,
-            direction_split: 6,
-        }
+        DEFAULT_SETTINGS.background
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShapeSettings {
-    pub triangles_enabled: bool,
-    pub outgoing_enabled: bool,
-    pub diamonds_enabled: bool,
-    pub bass_rings_enabled: bool,
-    pub bass_spawn_fraction: f32,
-    pub bass_spawn_circle_enabled: bool,
-    pub bass_spawn_circle_radius: f32,
-    pub show_bass_spawn_point: bool,
-    pub bass_cutoff: u8,
-    pub bass_expansion_beats: f64,
-    pub bass_expansion_curve: MotionCurve,
-    pub min_despawn_radius: f32,
-    pub incoming_movement_curve: MotionCurve,
-    pub diamond_expansion_beats: f64,
-    pub diamond_expansion_curve: MotionCurve,
-    pub diamond_start_radius: f32,
-    pub diamond_end_factor: f32,
-    pub diamond_margin: f32,
-    pub outgoing_duration_beats: f64,
-    pub outgoing_growth_curve: MotionCurve,
-    pub outgoing_movement_curve: MotionCurve,
-    pub outgoing_nose_past_base: bool,
-    pub outgoing_nose_depth: f32,
-    pub outgoing_start_stroke_width: f32,
-    pub outgoing_end_stroke_width: f32,
-    pub triangle_base_size: f32,
-    pub triangle_velocity_size: f32,
-    pub outgoing_end_factor: f32,
-    pub outgoing_edge_margin: f32,
-    pub bass_start_fraction: f32,
-    pub bass_end_factor: f32,
-    pub circle_resolution: usize,
-    pub fade_margin: f32,
-    pub fallback_track_blend: f32,
-}
 impl Default for ShapeSettings {
     fn default() -> Self {
-        Self {
-            triangles_enabled: true,
-            outgoing_enabled: true,
-            diamonds_enabled: false,
-            bass_rings_enabled: true,
-            bass_spawn_fraction: 0.5,
-            bass_spawn_circle_enabled: true,
-            bass_spawn_circle_radius: 100.0,
-            show_bass_spawn_point: false,
-            bass_cutoff: 48,
-            bass_expansion_beats: 6.3,
-            bass_expansion_curve: MotionCurve::CircularOut,
-            min_despawn_radius: 300.0,
-            incoming_movement_curve: MotionCurve::QuadraticIn,
-            diamond_expansion_beats: 3.4,
-            diamond_expansion_curve: MotionCurve::CircularOut,
-            diamond_start_radius: 16.0,
-            diamond_end_factor: 0.5,
-            diamond_margin: 24.0,
-            outgoing_duration_beats: 3.4,
-            outgoing_growth_curve: MotionCurve::CircularIn,
-            outgoing_movement_curve: MotionCurve::CircularOut,
-            outgoing_nose_past_base: false,
-            outgoing_nose_depth: 0.5,
-            outgoing_start_stroke_width: 16.0,
-            outgoing_end_stroke_width: 2.0,
-            triangle_base_size: 18.0,
-            triangle_velocity_size: 16.0,
-            outgoing_end_factor: 1.0,
-            outgoing_edge_margin: 24.0,
-            bass_start_fraction: 0.095,
-            bass_end_factor: 0.5,
-            circle_resolution: 256,
-            fade_margin: 2.0,
-            fallback_track_blend: 0.5,
-        }
+        DEFAULT_SETTINGS.shapes
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DancerVisualSettings {
-    pub enabled: bool,
-    pub full_outline: bool,
-    pub min_height: f32,
-    pub height_fraction: f32,
-    pub width_fraction: f32,
-    pub flash_decay_seconds: f32,
-    pub flash_floor: f32,
-    pub flash_velocity_gain: f32,
-    pub flash_headroom: f32,
-    pub clock_correction_seconds: f64,
-    pub smoothing_frame_limit: f64,
-}
 impl Default for DancerVisualSettings {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            full_outline: false,
-            min_height: 400.0,
-            height_fraction: 0.72,
-            width_fraction: 0.86,
-            flash_decay_seconds: 0.23,
-            flash_floor: 0.3,
-            flash_velocity_gain: 0.7,
-            flash_headroom: 0.8,
-            clock_correction_seconds: 0.08,
-            smoothing_frame_limit: 0.1,
-        }
+        DEFAULT_SETTINGS.dancer
     }
 }
 
-const DEFAULT_PALETTE_COLORS: [[[u8; 3]; 3]; 10] = [
-    [[0, 229, 255], [255, 79, 163], [255, 209, 102]],
-    [[92, 255, 209], [179, 136, 255], [255, 125, 125]],
-    [[197, 255, 61], [170, 119, 255], [77, 202, 255]],
-    [[255, 150, 61], [255, 92, 147], [153, 149, 255]],
-    [[255, 77, 94], [86, 245, 140], [92, 157, 255]],
-    [[50, 230, 196], [255, 155, 84], [225, 140, 255]],
-    [[64, 232, 160], [102, 159, 255], [255, 204, 102]],
-    [[255, 142, 212], [118, 228, 255], [255, 240, 128]],
-    [[189, 155, 255], [140, 242, 255], [255, 179, 138]],
-    [[255, 90, 79], [71, 222, 255], [255, 241, 206]],
-];
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PaletteSettings {
-    pub colors: [[[u8; 3]; 3]; 10],
-    pub minimum_distance: f32,
-    pub distance_weights: [f32; 3],
-    pub idle_palette: ScenePalette,
-    pub note_brightness_gain: f32,
-}
 impl Default for PaletteSettings {
     fn default() -> Self {
-        Self {
-            colors: DEFAULT_PALETTE_COLORS,
-            minimum_distance: 0.22,
-            distance_weights: [0.5, 0.25, 0.25],
-            idle_palette: ScenePalette::Neon,
-            note_brightness_gain: 1.0,
-        }
+        DEFAULT_SETTINGS.palettes
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TransitionSettings {
-    pub wipe_beats: f64,
-    pub cover_fraction: f64,
-    pub inner_radius: f32,
-    pub fade_brightness: f32,
-    pub peak_brightness: f32,
-    pub hdr_boost_start: f32,
-    pub points: u32,
-    pub rotation_degrees: f32,
-    pub coverage_margin: f32,
-    pub growth_curve: MotionCurve,
-    pub fade_curve: MotionCurve,
-    pub brightness_curve: MotionCurve,
+impl Default for ScenePalette {
+    fn default() -> Self {
+        DEFAULT_SETTINGS.palettes.idle_palette
+    }
 }
+
 impl Default for TransitionSettings {
     fn default() -> Self {
-        Self {
-            wipe_beats: 2.0,
-            cover_fraction: 0.55,
-            inner_radius: 0.45,
-            fade_brightness: 0.5,
-            peak_brightness: 4.0,
-            hdr_boost_start: 0.9,
-            points: 5,
-            rotation_degrees: 90.0,
-            coverage_margin: 64.0,
-            growth_curve: MotionCurve::CubicInOut,
-            fade_curve: MotionCurve::SmoothStep,
-            brightness_curve: MotionCurve::SmoothStep,
-        }
+        DEFAULT_SETTINGS.transitions
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RedrawPolicy {
-    Continuous,
-    Reactive,
-}
 impl RedrawPolicy {
     pub fn mode(self, milliseconds: f64) -> UpdateMode {
         match self {
@@ -431,35 +228,9 @@ impl Default for RenderingCapabilities {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RenderingSettings {
-    pub bloom_threshold: f32,
-    pub low_frequency_boost: f32,
-    pub bloom_mode: BloomCompositeMode,
-    pub msaa: Msaa,
-    pub tonemapping: Tonemapping,
-    pub background_color: [u8; 3],
-    pub present_mode: PresentMode,
-    pub focused_updates: RedrawPolicy,
-    pub unfocused_updates: RedrawPolicy,
-    pub reactive_interval_ms: f64,
-    pub parallel_schedules: bool,
-}
 impl Default for RenderingSettings {
     fn default() -> Self {
-        Self {
-            bloom_threshold: 0.0001,
-            low_frequency_boost: 0.0,
-            bloom_mode: BloomCompositeMode::Additive,
-            msaa: Msaa::Sample4,
-            tonemapping: Tonemapping::None,
-            background_color: [0, 0, 0],
-            present_mode: PresentMode::AutoNoVsync,
-            focused_updates: RedrawPolicy::Continuous,
-            unfocused_updates: RedrawPolicy::Continuous,
-            reactive_interval_ms: 1000.0 / 60.0,
-            parallel_schedules: false,
-        }
+        DEFAULT_SETTINGS.rendering
     }
 }
 
@@ -509,6 +280,7 @@ pub struct SettingsUi<'w> {
     pub panel: ResMut<'w, SettingsPanel>,
     pub values: ResMut<'w, VisualSettings>,
     pub capabilities: Res<'w, RenderingCapabilities>,
+    file: ResMut<'w, SettingsFile>,
 }
 
 impl SettingsUi<'_> {
@@ -520,6 +292,7 @@ impl SettingsUi<'_> {
             &mut values,
             &self.capabilities,
             player.progress(),
+            &mut self.file,
         ) {
             Some(TransportAction::TogglePause) => player.toggle_pause(),
             Some(TransportAction::Seek(seconds)) => player.seek_to(seconds),
@@ -895,20 +668,6 @@ fn dancer_controls(ui: &mut egui::Ui, s: &mut DancerVisualSettings) {
         0.0..=1.0,
         "",
     );
-    number(
-        ui,
-        "Audio clock smoothing scale",
-        &mut s.clock_correction_seconds,
-        0.001..=10.0,
-        " s",
-    );
-    number(
-        ui,
-        "Direct catch-up frame threshold",
-        &mut s.smoothing_frame_limit,
-        0.001..=10.0,
-        " s",
-    );
     ui.checkbox(&mut s.full_outline, "Full outline");
     ui.small("Flash decay applies to new hits. Outline, fit and brightness update live.");
 }
@@ -996,7 +755,7 @@ fn palettes_controls(ui: &mut egui::Ui, s: &mut PaletteSettings) {
                     color_editor(ui, role, color);
                 }
                 if ui.button("Restore palette colors").clicked() {
-                    s.colors[i] = DEFAULT_PALETTE_COLORS[i];
+                    s.colors[i] = PaletteSettings::default().colors[i];
                 }
             });
         });
@@ -1126,6 +885,7 @@ fn rendering_controls(
         .show_ui(ui, |ui| {
             for mode in [
                 Tonemapping::None,
+                Tonemapping::Linear,
                 Tonemapping::Reinhard,
                 Tonemapping::ReinhardLuminance,
                 Tonemapping::AcesFitted,
@@ -1175,6 +935,7 @@ pub fn show_settings(
         settings,
         &RenderingCapabilities::default(),
         None,
+        &mut SettingsFile::default(),
     );
 }
 
@@ -1287,6 +1048,8 @@ impl VisualSettings {
             SettingsCategory::General => {
                 self.start_songs_paused = defaults.start_songs_paused;
                 self.playback_speed = defaults.playback_speed;
+                self.clock_correction_seconds = defaults.clock_correction_seconds;
+                self.smoothing_frame_limit = defaults.smoothing_frame_limit;
             }
             SettingsCategory::Background => self.background = defaults.background,
             SettingsCategory::Shapes => {
@@ -1318,6 +1081,7 @@ fn show_settings_with_capabilities(
     settings: &mut VisualSettings,
     capabilities: &RenderingCapabilities,
     progress: Option<PlaybackProgress>,
+    file: &mut SettingsFile,
 ) -> Option<TransportAction> {
     let mut action = None;
     egui::Window::new("Settings")
@@ -1335,7 +1099,7 @@ fn show_settings_with_capabilities(
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt(panel.category)
-                .max_height((ui.available_height() - 45.0).max(120.0))
+                .max_height((ui.available_height() - 80.0).max(120.0))
                 .show(ui, |ui| match panel.category {
                     SettingsCategory::General => {
                         action = transport_controls(ui, progress);
@@ -1351,6 +1115,21 @@ fn show_settings_with_capabilities(
                         ui.separator();
                         ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
                         ui.small("Applies to the next song loaded. Press Space to play or pause.");
+                        ui.separator();
+                        number(
+                            ui,
+                            "Shared clock correction scale",
+                            &mut settings.clock_correction_seconds,
+                            0.001..=10.0,
+                            " s",
+                        );
+                        number(
+                            ui,
+                            "Direct catch-up frame threshold",
+                            &mut settings.smoothing_frame_limit,
+                            0.001..=10.0,
+                            " s",
+                        );
                     }
                     SettingsCategory::Background => {
                         background_controls(ui, &mut settings.background)
@@ -1391,8 +1170,15 @@ fn show_settings_with_capabilities(
                 if ui.button("Reset all settings").clicked() {
                     *settings = VisualSettings::default();
                 }
-                ui.small("Session only");
+                if ui
+                    .add_enabled(!file.is_saving(), egui::Button::new("Save settings"))
+                    .on_hover_text(file.save_tooltip())
+                    .clicked()
+                {
+                    file.save(settings.clone());
+                }
             });
+            file.show_status(ui);
         });
     action
 }
@@ -1600,6 +1386,7 @@ mod tests {
                 &mut VisualSettings::default(),
                 &RenderingCapabilities::default(),
                 progress,
+                &mut SettingsFile::default(),
             );
             let mut output = ctx.end_pass();
             output.textures_delta.clear();
