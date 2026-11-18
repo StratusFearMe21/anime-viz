@@ -15,7 +15,11 @@ to play an already processed audio/MIDI pair.
 
 `rust-toolchain.toml` selects nightly Rust and includes rustfmt and Clippy.
 
-Bevy's `debug` and `dynamic_linking` features are enabled in `Cargo.toml`. Use the explicit nightly commands below with `RUSTFLAGS="-Z threads=22"` and the Bevy features. This overrides the older 16-thread rustflags in `.cargo/config.toml`.
+Bevy's `debug` and `dynamic_linking` features are opt-in and disabled in
+`Cargo.toml`. The development commands below enable them explicitly with
+`--features "bevy/dynamic_linking bevy/debug"`. Use the explicit nightly commands
+with `RUSTFLAGS="-Z threads=22"` to override the older 16-thread rustflags in
+`.cargo/config.toml`.
 
 Offline transcription uses the pinned Tsumugi submodule. Before processing songs,
 initialize it from the workspace root:

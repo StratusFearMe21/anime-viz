@@ -10,16 +10,18 @@ user-facing documentation. Keep both documents aligned when changing behavior.
 
 - The root package and sole active workspace member is `oscili-bevy` (Rust 2024).
   Beat tracking is an offline Python tool, not a native Rust/C++ dependency.
-- `rust-toolchain.toml` selects **nightly**, with rustfmt and Clippy. Nightly,
-  Bevy's **`debug` and `dynamic_linking` features**, and the unstable parallel
-  compiler frontend are explicit user requirements; retain them.
+- `rust-toolchain.toml` selects **nightly**, with rustfmt and Clippy. Nightly and
+  the unstable parallel compiler frontend are explicit user requirements;
+  retain them.
 - Use `RUSTFLAGS="-Z threads=22"` and `cargo +nightly` explicitly for running,
-  checking, testing, and linting. Pass `--features "bevy/dynamic_linking bevy/debug"`
-  as shown below. These commands override the older 16-thread rustflags in
-  `.cargo/config.toml`; do not rely on plain Cargo commands or `cargo dev`.
+  checking, testing, and linting. For development, pass
+  `--features "bevy/dynamic_linking bevy/debug"` as shown below. Keep both features
+  opt-in; do not enable them by default in `Cargo.toml`. These commands override
+  the older 16-thread rustflags in `.cargo/config.toml`; do not rely on plain
+  Cargo commands or `cargo dev`.
 - Bevy resolves to **0.20.1** in `Cargo.lock`; `bevy_egui` 0.43 is the matching
   UI integration. Bevy defaults are disabled; retain `2d`, `3d`, `ui`,
-  `bevy_audio`, `debug`, and `dynamic_linking`. Enable `mp3`, `symphonia-flac`,
+  `bevy_audio`. Enable `mp3`, `symphonia-flac`,
   `symphonia-vorbis`, and `symphonia-wav` for native audio formats.
   Native playback uses Bevy's built-in `AudioSource`, loader and Symphonia
   decoder, with `AudioPlayer` and `AudioSink`. Do not add a custom playback
