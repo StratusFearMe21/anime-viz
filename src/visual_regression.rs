@@ -346,8 +346,6 @@ fn native_pool_and_color_cache_reference_frames() {
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
         .add_plugins((
             DefaultPlugins
-                .build()
-                .disable::<bevy::pbr::PbrPlugin>()
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Oscili visual equivalence".into(),
@@ -599,8 +597,6 @@ fn native_background_cost_profile() {
         })
         .add_plugins((
             DefaultPlugins
-                .build()
-                .disable::<bevy::pbr::PbrPlugin>()
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Oscili background performance".into(),

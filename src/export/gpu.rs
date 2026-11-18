@@ -166,7 +166,6 @@ fn render_app(
         .add_plugins((
             DefaultPlugins
                 .build()
-                .disable::<bevy::pbr::PbrPlugin>()
                 .disable::<bevy::audio::AudioPlugin>()
                 .disable::<WinitPlugin>()
                 .disable::<PipelinedRenderingPlugin>()

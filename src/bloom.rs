@@ -5,6 +5,7 @@ use bevy::{
         CameraOutputMode, ClearColorConfig, CompositingSpace, Hdr, MsaaWriteback,
         visibility::RenderLayers,
     },
+    core_pipeline::{Core2d, Core2dSystems},
     post_process::bloom::{Bloom, BloomPrefilter},
     prelude::*,
     render::{
@@ -34,6 +35,12 @@ impl Plugin for SceneBloomPlugin {
             .add_systems(Update, apply_bloom_amount);
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            // Without Bevy UI, egui only orders itself after the main pass.
+            // Finish bloom and tone mapping before drawing the crisp toolbar.
+            render_app.configure_sets(
+                Core2d,
+                Core2dSystems::PostProcess.before(bevy_egui::render::egui_pass),
+            );
             render_app.add_systems(
                 RenderGraph,
                 clear_window_surfaces
@@ -152,7 +159,6 @@ fn setup_camera(
         RenderLayers::from_layers(&[0, 1, 2, 3]),
         bloom(settings.bloom_amount, &settings.rendering),
         PrimaryEguiContext,
-        IsDefaultUiCamera,
     ));
 }
 
@@ -278,7 +284,6 @@ mod tests {
             assert_eq!(blend_state, Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING));
             assert!(matches!(clear_color, ClearColorConfig::None));
             assert!(world.get::<PrimaryEguiContext>(entity).is_some());
-            assert!(world.get::<IsDefaultUiCamera>(entity).is_some());
             assert!(
                 !world
                     .resource::<EguiGlobalSettings>()

@@ -20,8 +20,12 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   the older 16-thread rustflags in `.cargo/config.toml`; do not rely on plain
   Cargo commands or `cargo dev`.
 - Bevy resolves to **0.20.1** in `Cargo.lock`; `bevy_egui` 0.43 is the matching
-  UI integration. Bevy defaults are disabled; retain `2d`, `3d`, `ui`,
-  `bevy_audio`. Enable `mp3`, `symphonia-flac`,
+  UI integration. Bevy defaults are disabled; retain `2d`, `tonemapping_luts`,
+  `bevy_audio`. Do not enable the unused `3d` or `ui` features. Keep
+  `bevy_egui` defaults disabled and explicitly retain `manage_clipboard`,
+  `open_url`, `default_fonts`, `render` and `picking`, without its `bevy_ui`
+  integration. `tonemapping_luts` preserves all selectable tone mapping methods
+  independently of `3d`. Enable `mp3`, `symphonia-flac`,
   `symphonia-vorbis`, and `symphonia-wav` for native audio formats.
   Native playback uses Bevy's built-in `AudioSource`, loader and Symphonia
   decoder, with `AudioPlayer` and `AudioSink`. Do not add a custom playback
@@ -41,8 +45,8 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   request to clean it was part of initial environment setup.
 - The native app defaults to `WinitSettings::continuous()` and fixed `AutoVsync`, including
   when unfocused. Preserve the platform presentation fallback. All visuals are
-  2D, so `PbrPlugin` is disabled at runtime to skip unused 3D rendering systems;
-  retain the explicitly required Cargo features. Rendering settings can change
+  2D, so unused 3D and Bevy UI rendering are excluded through Cargo features.
+  Do not reference or disable the absent `PbrPlugin`. Rendering settings can change
   focused/unfocused redraw policies; presentation mode is not configurable.
   The startup adapter log is the
   source of truth for GPU selection. On hybrid Linux machines, an inherited
@@ -960,6 +964,9 @@ Tone mapping defaults to disabled to preserve the palette; configurable tone
 mapping applies to the scene camera. Keep `Tonemapping::None` for full
 passthrough; Bevy 0.20's `Linear` option applies grading/dither without a tone curve.
 Expose both in the settings UI and shared serialization/build-time model.
+With Bevy UI excluded, explicitly order `bevy_egui::render::egui_pass` after
+`Core2dSystems::PostProcess`; egui's standalone default only follows the main
+pass, allowing tone mapping to overwrite the toolbar.
 `EguiGlobalSettings::auto_create_primary_context` is disabled and the scene camera
 is explicitly primary; the toolbar is drawn after bloom. The final UI amount
 range is **0–100%**, not the excessive 200% used during an early experiment.
@@ -1041,7 +1048,7 @@ track blend.
 Rendering controls include bloom threshold/boost/compositing, supported MSAA,
 tone mapping, background color, redraw policy and frame scheduling.
 Keep the shared HDR/linear pipeline, layer/camera wiring, premultiplied final
-output, surface-clear workaround, asset path policy and disabled PBR plugin fixed.
+output, surface-clear workaround, asset path policy and exclusion of PBR fixed.
 Bloom amount zero disables glow even with nonzero low-frequency boost. Global
 ClearColor supplies the chosen idle background color; moving notes brighten
 overlaps by a configurable fixed Oklab L increment. All rendering

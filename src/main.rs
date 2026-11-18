@@ -111,10 +111,6 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
         .insert_resource(WinitSettings::continuous())
         .add_plugins((
             DefaultPlugins
-                // All artwork uses Camera2d. Keep the requested Cargo features,
-                // but skip unused 3D lighting, shadows and material systems.
-                .build()
-                .disable::<bevy::pbr::PbrPlugin>()
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Oscili".into(),

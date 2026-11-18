@@ -12,15 +12,21 @@ edition = "2024"
 # Bevy loads and decodes playback audio through its built-in Symphonia backend.
 bevy = { version = "0.20", default-features = false, features = [
     "2d",
-    "3d",
-    "ui",
+    "tonemapping_luts",
     "bevy_audio",
     "mp3",
     "symphonia-flac",
     "symphonia-vorbis",
     "symphonia-wav",
 ] }
-bevy_egui = "0.43"
+# Keep egui's standalone UI without its unused Bevy UI integration.
+bevy_egui = { version = "0.43", default-features = false, features = [
+    "manage_clipboard",
+    "open_url",
+    "default_fonts",
+    "render",
+    "picking",
+] }
 midly = "0.5.3"
 palette = "0.7.7"
 rand = "0.10"

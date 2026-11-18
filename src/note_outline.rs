@@ -853,8 +853,6 @@ mod tests {
             })
             .add_plugins((
                 DefaultPlugins
-                    .build()
-                    .disable::<bevy::pbr::PbrPlugin>()
                     .set(WindowPlugin {
                         primary_window: Some(Window {
                             title: "Oscili closed note meshes".into(),

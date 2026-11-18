@@ -85,8 +85,11 @@ By default, Oscili renders continuously, including when another window has focus
 the platform fallback when unsupported. Presentation mode is fixed. Actual
 performance depends on GPU, physical window resolution and compositor. All artwork
 retains HDR, 4× MSAA and the existing bloom settings by default. Rendering settings
-expose supported MSAA levels, tone mapping and redraw policies. The unused 3D PBR
-renderer is disabled at runtime; the requested Bevy Cargo features remain enabled.
+expose supported MSAA levels, tone mapping and redraw policies. Bevy's `3d` and
+`ui` features are disabled: artwork uses the `2d` renderer and the interface uses
+`bevy_egui` without its Bevy UI integration. `tonemapping_luts` remains enabled
+explicitly to support every tone mapping option. The egui pass explicitly follows
+scene postprocessing so the toolbar stays crisp with tone mapping enabled.
 
 By default, the short systems in `PreUpdate`, `Update`, `PostUpdate`, and render preparation
 run sequentially to reduce worker scheduling overhead for this small scene.
