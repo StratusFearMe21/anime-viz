@@ -212,8 +212,8 @@ impl Default for BackgroundSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            lightness: 0.12,
-            overlap_lightness: 10.0,
+            lightness: 0.15,
+            overlap_lightness: 25.0,
             edge_lightness: 25.0,
             edge_coverage: 50.0,
             layout: LayoutMode::Automatic,
@@ -233,6 +233,10 @@ pub struct ShapeSettings {
     pub outgoing_enabled: bool,
     pub diamonds_enabled: bool,
     pub bass_rings_enabled: bool,
+    pub bass_spawn_fraction: f32,
+    pub bass_spawn_circle_enabled: bool,
+    pub bass_spawn_circle_radius: f32,
+    pub show_bass_spawn_point: bool,
     pub bass_cutoff: u8,
     pub bass_expansion_beats: f64,
     pub bass_expansion_curve: MotionCurve,
@@ -267,6 +271,10 @@ impl Default for ShapeSettings {
             outgoing_enabled: true,
             diamonds_enabled: false,
             bass_rings_enabled: true,
+            bass_spawn_fraction: 0.5,
+            bass_spawn_circle_enabled: true,
+            bass_spawn_circle_radius: 100.0,
+            show_bass_spawn_point: false,
             bass_cutoff: 48,
             bass_expansion_beats: 6.3,
             bass_expansion_curve: MotionCurve::CircularOut,
@@ -646,7 +654,7 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         );
     ui.checkbox(&mut s.outgoing_enabled, "Enable outgoing triangles")
         .on_hover_text(
-            "Show triangles widening and retracting their nose as they travel past the center.",
+            "Show triangles widening and retracting their nose as they travel past the hit point.",
         );
     ui.checkbox(&mut s.diamonds_enabled, "Enable diamonds")
         .on_hover_text(
@@ -656,6 +664,30 @@ fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
         .on_hover_text(
             "Show expanding bass circles and drum outlines. Dancer flashes continue independently.",
         );
+    ui.add_enabled(
+        !s.bass_spawn_circle_enabled,
+        egui::Slider::new(&mut s.bass_spawn_fraction, 0.0..=1.0)
+            .text("Ring spawn distance")
+            .step_by(0.01)
+            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+            .custom_parser(|text| {
+                text.trim().trim_end_matches('%').trim().parse::<f64>().ok()
+                    .filter(|value| value.is_finite())
+                    .map(|value| value / 100.0)
+            }),
+    )
+    .on_hover_text("Distance from screen center toward the dancer's beat target. 0% is screen center; 100% is the dancer's point.");
+    ui.checkbox(&mut s.bass_spawn_circle_enabled, "Lock spawn point to circle")
+        .on_hover_text("Place the spawn point where the line toward the dancer intersects a circle centered on the screen. The circle radius replaces the percentage distance while locked.");
+    ui.add_enabled(
+        s.bass_spawn_circle_enabled,
+        egui::Slider::new(&mut s.bass_spawn_circle_radius, 0.0..=2048.0)
+            .text("Spawn circle radius")
+            .suffix(" px")
+            .step_by(1.0),
+    );
+    ui.checkbox(&mut s.show_bass_spawn_point, "Show ring spawn point")
+        .on_hover_text("Draw the ring origin, the line toward the dancer, and the spawn circle when its lock is enabled.");
     number(ui, "Bass pitch cutoff", &mut s.bass_cutoff, 0..=128, "");
     number(
         ui,
@@ -1224,7 +1256,7 @@ fn shape_stroke_controls(ui: &mut egui::Ui, s: &mut VisualSettings) {
             .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
     )
     .on_hover_text(
-        "Percentage of travel from the ring's starting size to the nearest screen edge.",
+        "Percentage of travel from the ring's starting size to half the shorter window dimension.",
     );
     ui.small("Rings start at the maximum width and thin linearly as they expand. Later notes do not change their width.");
     ui.add(
@@ -1446,6 +1478,10 @@ mod tests {
         settings.shapes.bass_expansion_curve = MotionCurve::Linear;
         settings.shapes.min_despawn_radius = 440.0;
         settings.shapes.bass_end_factor = 0.8;
+        settings.shapes.bass_spawn_fraction = 0.0;
+        settings.shapes.bass_spawn_circle_enabled = true;
+        settings.shapes.bass_spawn_circle_radius = 240.0;
+        settings.shapes.show_bass_spawn_point = true;
         settings.shapes.fade_margin = 20.0;
         settings.shapes.outgoing_growth_curve = MotionCurve::QuadraticIn;
         settings.shapes.incoming_movement_curve = MotionCurve::QuadraticIn;

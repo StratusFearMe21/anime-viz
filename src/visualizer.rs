@@ -1,8 +1,12 @@
 //! Geometric note visuals, animated against the same clock as audio playback.
 
-use bevy::{prelude::*, window::PrimaryWindow};
+use bevy::{
+    camera::visibility::RenderLayers, ecs::system::SystemParam, gizmos::config::GizmoConfigGroup,
+    prelude::*, window::PrimaryWindow,
+};
 
 use crate::{
+    dancer::{DancerBeatTarget, DancerPoseSystems, OutlineClip},
     midi::{DRUM_CHANNEL, NoteKind},
     midi_playback::{
         MidiNoteApproachEvent, MidiNoteEvent, MidiPlayback, MidiPlaybackSystems, MidiSeekEvent,
@@ -21,11 +25,15 @@ impl Plugin for VisualizerPlugin {
         app.add_plugins(NoteOutlinePlugin)
             .init_resource::<ScenePalette>()
             .init_resource::<VisualScene>()
+            .init_gizmo_group::<BassSpawnGizmos>()
+            .add_systems(Startup, spawn_bass_spawn_guide)
             .add_systems(
                 Update,
                 (
                     sync_scene,
                     apply_palette,
+                    update_bass_spawn_guide,
+                    draw_bass_spawn_circle,
                     spawn_geometry,
                     spawn_bass_rings,
                     spawn_diamonds,
@@ -37,7 +45,8 @@ impl Plugin for VisualizerPlugin {
                 )
                     .chain()
                     .after(MidiPlaybackSystems)
-                    .after(SceneThemeSystems),
+                    .after(SceneThemeSystems)
+                    .after(DancerPoseSystems),
             );
     }
 }
@@ -63,6 +72,27 @@ struct OutgoingFlight {
     duration_beats: f64,
     heading: Vec2,
     start_length: f32,
+    origin: Vec2,
+}
+
+#[derive(Component, Default)]
+/// Retain the note-onset pose; project it with live settings until the hit.
+struct TriangleTarget(Option<DancerBeatTarget>);
+
+#[derive(SystemParam)]
+struct NoteTargets<'w> {
+    clip: Option<Res<'w, OutlineClip>>,
+    displayed: Option<Res<'w, DancerBeatTarget>>,
+}
+
+impl NoteTargets<'_> {
+    /// Predict from musical onset time, independently of playhead jitter or rate.
+    fn at(&self, seconds: f64, clock: &VisualBeatClock) -> Option<DancerBeatTarget> {
+        self.clip
+            .as_ref()
+            .map(|clip| clip.target_at_beats(clock.beats_at_seconds(seconds)))
+            .or_else(|| self.displayed.as_deref().copied())
+    }
 }
 #[derive(Component)]
 struct BassTiming(f64);
@@ -176,6 +206,144 @@ struct VisualScene {
 #[derive(Component, Default)]
 struct TransientGeometry;
 
+#[derive(Component)]
+#[require(Transform, Visibility)]
+enum BassSpawnGuide {
+    Point,
+    Line,
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct BassSpawnGizmos;
+
+fn bass_spawn_circle_radius(settings: &ShapeSettings) -> f32 {
+    if settings.bass_spawn_circle_radius.is_finite() {
+        settings.bass_spawn_circle_radius.clamp(0.0, 2048.0)
+    } else {
+        ShapeSettings::default().bass_spawn_circle_radius
+    }
+}
+
+fn bass_spawn_target(
+    target: Option<&DancerBeatTarget>,
+    window: Option<&Window>,
+    settings: &VisualSettings,
+) -> Option<Vec2> {
+    target.zip(window).map(|(target, window)| {
+        target.position(Vec2::new(window.width(), window.height()), &settings.dancer)
+    })
+}
+
+fn bass_spawn_origin(
+    target: Option<&DancerBeatTarget>,
+    window: Option<&Window>,
+    settings: &VisualSettings,
+) -> Vec2 {
+    let Some(endpoint) = bass_spawn_target(target, window, settings) else {
+        return Vec2::ZERO;
+    };
+    if settings.shapes.bass_spawn_circle_enabled {
+        return endpoint.normalize_or(Vec2::X) * bass_spawn_circle_radius(&settings.shapes);
+    }
+    let fraction = settings.shapes.bass_spawn_fraction;
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        ShapeSettings::default().bass_spawn_fraction
+    };
+    Vec2::ZERO.lerp(endpoint, fraction)
+}
+
+fn spawn_bass_spawn_guide(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut configs: ResMut<GizmoConfigStore>,
+) {
+    let (config, _) = configs.config_mut::<BassSpawnGizmos>();
+    config.render_layers = RenderLayers::layer(0);
+    config.line.width = 2.0;
+    let material = materials.add(Color::srgb(1.0, 0.0, 0.0));
+    commands.spawn((
+        Name::new("Bass/drum spawn point"),
+        BassSpawnGuide::Point,
+        Mesh2d(meshes.add(Circle::new(6.0))),
+        MeshMaterial2d(material.clone()),
+        Transform::from_xyz(0.0, 0.0, 10.0),
+        Visibility::Hidden,
+        RenderLayers::layer(0),
+    ));
+    commands.spawn((
+        Name::new("Bass/drum interpolation line"),
+        BassSpawnGuide::Line,
+        Mesh2d(meshes.add(Rectangle::new(1.0, 1.0))),
+        MeshMaterial2d(material),
+        Visibility::Hidden,
+        RenderLayers::layer(0),
+    ));
+}
+
+fn update_bass_spawn_guide(
+    target: Option<Res<DancerBeatTarget>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    settings: Res<VisualSettings>,
+    mut guides: Query<(&BassSpawnGuide, &mut Transform, &mut Visibility)>,
+) {
+    let window = windows.single().ok();
+    let origin = bass_spawn_origin(target.as_deref(), window, &settings);
+    let endpoint =
+        bass_spawn_target(target.as_deref(), window, &settings).map_or(Vec2::ZERO, |endpoint| {
+            if settings.shapes.bass_spawn_circle_enabled {
+                endpoint.normalize_or(Vec2::X)
+                    * endpoint
+                        .length()
+                        .max(bass_spawn_circle_radius(&settings.shapes))
+            } else {
+                endpoint
+            }
+        });
+    for (guide, mut transform, mut visibility) in &mut guides {
+        let visible = settings.shapes.show_bass_spawn_point && window.is_some();
+        let visible = match guide {
+            BassSpawnGuide::Point => {
+                transform.translation = origin.extend(10.0);
+                visible
+            }
+            BassSpawnGuide::Line => {
+                *transform = Transform {
+                    translation: (endpoint * 0.5).extend(9.0),
+                    rotation: Quat::from_rotation_z(endpoint.to_angle()),
+                    scale: Vec3::new(endpoint.length().max(f32::EPSILON), 2.0, 1.0),
+                };
+                visible && endpoint.length_squared() > f32::EPSILON
+            }
+        };
+        *visibility = if visible {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+fn draw_bass_spawn_circle(
+    mut gizmos: Gizmos<BassSpawnGizmos>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    settings: Res<VisualSettings>,
+) {
+    if settings.shapes.show_bass_spawn_point
+        && settings.shapes.bass_spawn_circle_enabled
+        && windows.single().is_ok()
+    {
+        let radius = bass_spawn_circle_radius(&settings.shapes);
+        if radius > 0.0 {
+            gizmos
+                .circle_2d(Isometry2d::IDENTITY, radius, Color::srgb(1.0, 0.0, 0.0))
+                .resolution(512);
+        }
+    }
+}
+
 /// Retain the source track's gradient position, including after the song ends.
 #[derive(Component)]
 struct TrackBlend(f32);
@@ -208,6 +376,7 @@ enum GeometryPhase {
     TransientGeometry,
     TrackBlend,
     OutgoingTiming,
+    TriangleTarget,
     NoteOutline,
     VisualBeatClock
 )]
@@ -219,6 +388,15 @@ struct NoteGeometry {
     phase: GeometryPhase,
     clock: f64,
 }
+
+type TriangleAnimation = (
+    Entity,
+    &'static mut NoteGeometry,
+    &'static mut Transform,
+    &'static mut OutgoingTiming,
+    &'static VisualBeatClock,
+    &'static mut TriangleTarget,
+);
 
 #[derive(Component)]
 #[require(Transform, TransientGeometry, TrackBlend, NoteOutline, VisualBeatClock)]
@@ -333,6 +511,7 @@ fn spawn_geometry(
     palette: Res<ScenePalette>,
     settings: Option<Res<VisualSettings>>,
     mut launches: Local<TriangleLaunchSequence>,
+    targets: NoteTargets,
 ) {
     let settings = settings.as_deref().cloned().unwrap_or_default();
     for approach in approaches.read() {
@@ -353,6 +532,8 @@ fn spawn_geometry(
         }
         let from_right = launches.from_right;
         launches.from_right = !from_right;
+        let beat_clock = player.visual_beat_clock();
+        let target = TriangleTarget(targets.at(note.seconds, &beat_clock));
         commands.spawn((
             Name::new(format!(
                 "Incoming / outgoing triangle: MIDI {} at {:.3}s",
@@ -371,7 +552,8 @@ fn spawn_geometry(
                 phase: GeometryPhase::Triangle,
             },
             blend,
-            player.visual_beat_clock(),
+            beat_clock,
+            target,
         ));
     }
 }
@@ -382,6 +564,8 @@ fn spawn_bass_rings(
     players: Query<&MidiPlayback>,
     palette: Res<ScenePalette>,
     settings: Res<VisualSettings>,
+    targets: NoteTargets,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     for note in hits.read() {
         if note.kind != NoteKind::On || !is_bass_with(note, settings.shapes.bass_cutoff) {
@@ -390,6 +574,9 @@ fn spawn_bass_rings(
         let Ok(player) = players.get(note.song) else {
             continue;
         };
+        let beat_clock = player.visual_beat_clock();
+        let target = targets.at(note.seconds, &beat_clock);
+        let origin = bass_spawn_origin(target.as_ref(), windows.single().ok(), &settings);
         let ring = BassPulse {
             note: *note,
             clock: player.position_seconds().unwrap_or(note.seconds),
@@ -426,7 +613,7 @@ fn spawn_bass_rings(
                 ),
                 color: color.to_linear(),
             },
-            Transform::from_rotation(rotation),
+            Transform::from_translation(origin.extend(0.0)).with_rotation(rotation),
             BassTiming(settings.shapes.bass_expansion_beats),
             BassGeometry {
                 shape,
@@ -434,7 +621,7 @@ fn spawn_bass_rings(
             },
             ring,
             blend,
-            player.visual_beat_clock(),
+            beat_clock,
         ));
     }
 }
@@ -508,15 +695,22 @@ fn triangle_origin(from_right: bool, edge_percentile: f32, size: Vec2) -> Vec2 {
     }
 }
 
-fn flight_position(edge: Vec2, clock: f64, launch: f64, onset: f64, curve: MotionCurve) -> Vec2 {
+fn flight_position(
+    edge: Vec2,
+    destination: Vec2,
+    clock: f64,
+    launch: f64,
+    onset: f64,
+    curve: MotionCurve,
+) -> Vec2 {
     if clock <= launch {
         return edge;
     }
     if clock >= onset {
-        return Vec2::ZERO;
+        return destination;
     }
     let progress = ((clock - launch) / (onset - launch)).clamp(0.0, 1.0) as f32;
-    edge * (1.0 - curve.sample(progress))
+    edge.lerp(destination, curve.sample(progress))
 }
 
 fn triangle_size(note: &MidiNoteEvent, settings: &ShapeSettings) -> f32 {
@@ -563,6 +757,7 @@ pub(crate) fn outgoing_triangle_geometry(
 fn outgoing_position_with(
     progress: f32,
     heading: Vec2,
+    origin: Vec2,
     size: Vec2,
     start_length: f32,
     settings: &VisualSettings,
@@ -574,11 +769,12 @@ fn outgoing_position_with(
     };
     let trailing_depth = start_length / 3.0_f32.sqrt() * (0.5 + 1.5 * past_base);
     // Clear the retracted nose/base and the maximum four-half-width miter.
-    let distance = (size * 0.5).dot(heading.abs())
+    let distance = ((size * 0.5).dot(heading.abs()) - origin.dot(heading)
         + trailing_depth
         + settings.shapes.outgoing_end_stroke_width * 2.0
-        + settings.shapes.outgoing_edge_margin;
-    heading * distance * settings.shapes.outgoing_movement_curve.sample(progress)
+        + settings.shapes.outgoing_edge_margin)
+        .max(0.0);
+    origin + heading * distance * settings.shapes.outgoing_movement_curve.sample(progress)
 }
 
 fn expansion_radius_with(age: f64, duration: f64, start: f32, end: f32, curve: MotionCurve) -> f32 {
@@ -657,23 +853,22 @@ fn animate_geometry(
     players: Query<&MidiPlayback>,
     time: PlaybackTime,
     settings: Option<Res<VisualSettings>>,
-    mut shapes: Query<(
-        Entity,
-        &mut NoteGeometry,
-        &mut Transform,
-        &mut OutgoingTiming,
-        &VisualBeatClock,
-    )>,
+    mut shapes: Query<TriangleAnimation>,
+    targets: NoteTargets,
 ) {
     let settings = settings.as_deref().cloned().unwrap_or_default();
     let Ok(window) = windows.single() else {
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    for (entity, mut shape, mut transform, mut timing, beat_clock) in &mut shapes {
+    for (entity, mut shape, mut transform, mut timing, beat_clock, mut target) in &mut shapes {
         let song = shape.note.song;
         let alive = advance_clock(&mut shape.clock, song, &players, time.delta_seconds());
         let age = shape.clock - shape.note.seconds;
+        if target.0.is_none() {
+            target.0 = targets.at(shape.note.seconds, beat_clock);
+        }
+        let destination = bass_spawn_origin(target.0.as_ref(), Some(window), &settings);
         if !alive && shape.phase == GeometryPhase::Triangle {
             commands.entity(entity).try_despawn();
             continue;
@@ -682,26 +877,29 @@ fn animate_geometry(
             let edge = triangle_origin(shape.from_right, shape.edge_percentile, size);
             transform.translation = flight_position(
                 edge,
+                destination,
                 shape.clock,
                 shape.note.approach_seconds,
                 shape.note.seconds,
                 settings.shapes.incoming_movement_curve,
             )
             .extend(0.0);
-            transform.rotation = Quat::from_rotation_z((-edge).to_angle());
+            transform.rotation = Quat::from_rotation_z((destination - edge).to_angle());
             transform.scale = Vec3::splat(triangle_size(&shape.note, &settings.shapes));
         } else {
             shape.phase = GeometryPhase::Outgoing;
             let age = beat_clock.elapsed_beats(shape.note.seconds, shape.clock);
             let flight = timing.0.get_or_insert_with(|| OutgoingFlight {
                 duration_beats: settings.shapes.outgoing_duration_beats,
-                heading: (-triangle_origin(shape.from_right, shape.edge_percentile, size))
-                    .normalize_or(if shape.from_right {
-                        Vec2::NEG_X
-                    } else {
-                        Vec2::X
-                    }),
+                heading: (destination
+                    - triangle_origin(shape.from_right, shape.edge_percentile, size))
+                .normalize_or(if shape.from_right {
+                    Vec2::NEG_X
+                } else {
+                    Vec2::X
+                }),
                 start_length: 3.0_f32.sqrt() * triangle_size(&shape.note, &settings.shapes),
+                origin: destination,
             });
             if age >= flight.duration_beats {
                 commands.entity(entity).try_despawn();
@@ -713,6 +911,7 @@ fn animate_geometry(
             transform.translation = (outgoing_position_with(
                 progress,
                 flight.heading,
+                flight.origin,
                 size,
                 flight.start_length,
                 &settings,
@@ -2179,15 +2378,24 @@ mod tests {
                     (MotionCurve::ExponentialIn, 992.0 / 1023.0),
                     (MotionCurve::ExponentialOut, 31.0 / 1023.0),
                 ] {
-                    assert_eq!(flight_position(edge, launch, launch, 4.0, curve), edge);
+                    assert_eq!(
+                        flight_position(edge, Vec2::ZERO, launch, launch, 4.0, curve),
+                        edge
+                    );
                     assert!(
-                        (flight_position(edge, 4.0 - beat * 0.5, launch, 4.0, curve)
+                        (flight_position(edge, Vec2::ZERO, 4.0 - beat * 0.5, launch, 4.0, curve)
                             - edge * midpoint_remaining)
                             .length()
                             < 0.001
                     );
-                    assert_eq!(flight_position(edge, 4.0, launch, 4.0, curve), Vec2::ZERO);
-                    assert_eq!(flight_position(edge, 4.05, launch, 4.0, curve), Vec2::ZERO);
+                    assert_eq!(
+                        flight_position(edge, Vec2::ZERO, 4.0, launch, 4.0, curve),
+                        Vec2::ZERO
+                    );
+                    assert_eq!(
+                        flight_position(edge, Vec2::ZERO, 4.05, launch, 4.0, curve),
+                        Vec2::ZERO
+                    );
                 }
             }
         }
@@ -2225,6 +2433,258 @@ mod tests {
     }
 
     #[test]
+    fn triangles_predict_the_hit_target_and_meet_rings_across_tempos_pause_and_looping() {
+        use crate::midi::MidiSequence;
+
+        for (onset, onset_beats) in [(1.1, 2.1), (5.575, 15.525)] {
+            for (fraction, circle, speed) in
+                [(0.0, false, 0.25), (0.4, false, 2.0), (0.8, true, 1.0)]
+            {
+                let clip = OutlineClip::embedded();
+                let future = clip.target_at_beats(onset_beats);
+                let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
+                    (0.0, 120.0),
+                    (0.4, 60.0),
+                    (0.8, 180.0),
+                ]));
+                let launch = playback.seconds_at_beat(playback.beats_at_seconds(onset) - 1.0);
+                let displayed = clip.target_at_beats(playback.beats_at_seconds(launch));
+                playback.set_playback_speed(speed, None);
+                playback.set_test_position(launch);
+                let mut app = App::new();
+                app.init_resource::<Time<Real>>()
+                    .init_resource::<VisualSettings>()
+                    .init_resource::<ScenePalette>()
+                    .insert_resource(clip)
+                    .insert_resource(displayed)
+                    .add_message::<MidiNoteApproachEvent>()
+                    .add_message::<MidiNoteEvent>()
+                    .add_systems(
+                        Update,
+                        (
+                            spawn_geometry,
+                            spawn_bass_rings,
+                            animate_geometry,
+                            animate_bass,
+                        )
+                            .chain(),
+                    );
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.playback_speed = speed;
+                    settings.shapes.incoming_movement_curve = MotionCurve::Linear;
+                    settings.shapes.bass_spawn_fraction = fraction;
+                    settings.shapes.bass_spawn_circle_enabled = circle;
+                }
+                let window = app
+                    .world_mut()
+                    .spawn((
+                        Window {
+                            resolution: (1000, 800).into(),
+                            ..default()
+                        },
+                        PrimaryWindow,
+                    ))
+                    .id();
+                let song = app.world_mut().spawn(playback).id();
+                app.world_mut()
+                    .write_message(MidiNoteApproachEvent(MidiNoteEvent {
+                        song,
+                        seconds: onset,
+                        approach_seconds: launch,
+                        ..note(72, 0)
+                    }));
+                app.update();
+                let triangle = app
+                    .world_mut()
+                    .query_filtered::<Entity, With<NoteGeometry>>()
+                    .single(app.world())
+                    .unwrap();
+                let target = app
+                    .world()
+                    .get::<TriangleTarget>(triangle)
+                    .unwrap()
+                    .0
+                    .unwrap();
+                assert!(target.point.abs_diff_eq(future.point, 1e-5));
+                let expected = |app: &App| {
+                    bass_spawn_origin(
+                        Some(&future),
+                        app.world().get::<Window>(window),
+                        app.world().resource::<VisualSettings>(),
+                    )
+                };
+                let shape = app.world().get::<NoteGeometry>(triangle).unwrap();
+                let edge = triangle_origin(
+                    shape.from_right,
+                    shape.edge_percentile,
+                    Vec2::new(1000.0, 800.0),
+                );
+                assert!(
+                    app.world()
+                        .get::<Transform>(triangle)
+                        .unwrap()
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(edge, 1e-3)
+                );
+                let middle = (launch + onset) * 0.5;
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(middle);
+                app.world_mut().resource_mut::<DancerBeatTarget>().point = Vec2::new(-0.35, 0.35);
+                app.update();
+                let halfway = *app.world().get::<Transform>(triangle).unwrap();
+                assert!(
+                    halfway
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(edge.lerp(expected(&app), 0.5), 1e-3)
+                );
+                assert!(
+                    (halfway.rotation * Vec3::X)
+                        .truncate()
+                        .dot((expected(&app) - edge).normalize())
+                        > 0.9999
+                );
+
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_paused(true, None);
+                app.world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .advance_by(Duration::from_secs(1));
+                app.update();
+                assert_eq!(*app.world().get::<Transform>(triangle).unwrap(), halfway);
+                app.world_mut()
+                    .get_mut::<Window>(window)
+                    .unwrap()
+                    .resolution
+                    .set(600.0, 1000.0);
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    if circle {
+                        settings.shapes.bass_spawn_circle_radius = 220.0;
+                    } else if fraction > 0.0 {
+                        settings.shapes.bass_spawn_fraction = 0.7;
+                    }
+                }
+                app.update();
+                let shape = app.world().get::<NoteGeometry>(triangle).unwrap();
+                let edge = triangle_origin(
+                    shape.from_right,
+                    shape.edge_percentile,
+                    Vec2::new(600.0, 1000.0),
+                );
+                let destination = expected(&app);
+                assert!(
+                    app.world()
+                        .get::<Transform>(triangle)
+                        .unwrap()
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(edge.lerp(destination, 0.5), 1e-3)
+                );
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_paused(false, None);
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(onset);
+                app.world_mut().write_message(MidiNoteEvent {
+                    song,
+                    seconds: onset,
+                    ..note(36, 0)
+                });
+                app.update();
+                assert!(
+                    app.world()
+                        .get::<Transform>(triangle)
+                        .unwrap()
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(destination, 1e-3)
+                );
+                let ring = app
+                    .world_mut()
+                    .query_filtered::<Entity, With<BassPulse>>()
+                    .single(app.world())
+                    .unwrap();
+                assert!(
+                    app.world()
+                        .get::<Transform>(ring)
+                        .unwrap()
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(destination, 1e-3)
+                );
+
+                // A delayed frame must sample each onset, rather than the current guide point.
+                let later_onset = onset + 0.02;
+                let later_target = app.world().resource::<OutlineClip>().target_at_beats(
+                    app.world()
+                        .get::<MidiPlayback>(song)
+                        .unwrap()
+                        .beats_at_seconds(later_onset),
+                );
+                let later_destination = bass_spawn_origin(
+                    Some(&later_target),
+                    app.world().get::<Window>(window),
+                    app.world().resource::<VisualSettings>(),
+                );
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(onset + 0.05);
+                app.world_mut().write_message(MidiNoteEvent {
+                    song,
+                    seconds: later_onset,
+                    ..note(38, DRUM_CHANNEL)
+                });
+                app.update();
+                let world = app.world_mut();
+                let mut rings = world.query::<(&BassPulse, &Transform)>();
+                assert_eq!(rings.iter(world).count(), 2);
+                for (pulse, transform) in rings.iter(world) {
+                    let expected = if pulse.note.seconds == onset {
+                        destination
+                    } else {
+                        later_destination
+                    };
+                    assert!(transform.translation.truncate().abs_diff_eq(expected, 1e-3));
+                }
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.shapes.bass_spawn_fraction = 0.0;
+                    settings.shapes.bass_spawn_circle_enabled = false;
+                }
+                app.update();
+                let flight = app
+                    .world()
+                    .get::<OutgoingTiming>(triangle)
+                    .unwrap()
+                    .0
+                    .as_ref()
+                    .unwrap();
+                assert!(flight.origin.abs_diff_eq(destination, 1e-3));
+                let direction = (app
+                    .world()
+                    .get::<Transform>(triangle)
+                    .unwrap()
+                    .translation
+                    .truncate()
+                    - destination)
+                    .normalize();
+                assert!(direction.dot(flight.heading) > 0.9999);
+            }
+        }
+    }
+
+    #[test]
     fn outgoing_triangles_use_independent_growth_and_movement_curves_and_clear_every_viewport_edge()
     {
         let start = 34.0 * 3.0_f32.sqrt();
@@ -2257,37 +2717,40 @@ mod tests {
                 Vec2::new(0.8, 0.6),
                 Vec2::new(-0.6, -0.8),
             ] {
-                assert_eq!(
-                    outgoing_position_with(0.0, heading, size, start, &settings),
-                    Vec2::ZERO
-                );
-                let exit = outgoing_position_with(1.0, heading, size, start, &settings);
-                let midpoint = outgoing_position_with(0.5, heading, size, start, &settings);
-                assert!((midpoint - exit * 0.8660254).length() < 0.001);
-                // The entire perpendicular line plane, including its stroke, is
-                // beyond all four viewport corners at the movement deadline.
-                for corner in [
-                    size * 0.5,
-                    -size * 0.5,
-                    Vec2::new(size.x, -size.y) * 0.5,
-                    Vec2::new(-size.x, size.y) * 0.5,
-                ] {
-                    assert!(
-                        (exit - corner).dot(heading)
-                            > settings.shapes.outgoing_end_stroke_width * 0.5
+                for origin in [Vec2::ZERO, size * 0.3, size * -0.35] {
+                    assert_eq!(
+                        outgoing_position_with(0.0, heading, origin, size, start, &settings),
+                        origin
                     );
+                    let exit = outgoing_position_with(1.0, heading, origin, size, start, &settings);
+                    let midpoint =
+                        outgoing_position_with(0.5, heading, origin, size, start, &settings);
+                    assert!((midpoint - origin.lerp(exit, 0.8660254)).length() < 0.001);
+                    // The entire perpendicular line plane, including its stroke, is
+                    // beyond all four viewport corners at the movement deadline.
+                    for corner in [
+                        size * 0.5,
+                        -size * 0.5,
+                        Vec2::new(size.x, -size.y) * 0.5,
+                        Vec2::new(-size.x, size.y) * 0.5,
+                    ] {
+                        assert!(
+                            (exit - corner).dot(heading)
+                                > settings.shapes.outgoing_end_stroke_width * 0.5
+                        );
+                    }
                 }
             }
             settings.shapes.outgoing_growth_curve = MotionCurve::QuadraticIn;
             settings.shapes.outgoing_movement_curve = MotionCurve::Linear;
             let length = outgoing_length_with(0.5, start, size, &settings.shapes);
-            let position = outgoing_position_with(0.5, Vec2::X, size, start, &settings);
-            let exit = outgoing_position_with(1.0, Vec2::X, size, start, &settings);
+            let position = outgoing_position_with(0.5, Vec2::X, Vec2::ZERO, size, start, &settings);
+            let exit = outgoing_position_with(1.0, Vec2::X, Vec2::ZERO, size, start, &settings);
             assert!((length - start.lerp(end, 0.25)).abs() < 0.001);
             assert!((position - exit * 0.5).length() < 0.001);
             settings.shapes.outgoing_growth_curve = MotionCurve::Linear;
             assert_eq!(
-                outgoing_position_with(0.5, Vec2::X, size, start, &settings),
+                outgoing_position_with(0.5, Vec2::X, Vec2::ZERO, size, start, &settings),
                 position
             );
             let length = outgoing_length_with(0.5, start, size, &settings.shapes);
@@ -2298,7 +2761,8 @@ mod tests {
                 length
             );
             assert!(
-                (outgoing_position_with(0.5, Vec2::X, size, start, &settings) - exit * 0.25)
+                (outgoing_position_with(0.5, Vec2::X, Vec2::ZERO, size, start, &settings)
+                    - exit * 0.25)
                     .length()
                     < 0.001
             );
@@ -2668,6 +3132,442 @@ mod tests {
                     "ring leaked at {size:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bass_and_drums_capture_the_displayed_target_and_keep_their_spawn_centers() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<VisualSettings>()
+            .init_resource::<ScenePalette>()
+            .insert_resource(DancerBeatTarget {
+                point: Vec2::new(0.2, -0.25),
+                aspect_ratio: 0.8576,
+            })
+            .add_message::<MidiNoteEvent>()
+            .add_systems(Update, (spawn_bass_rings, animate_bass).chain());
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_circle_enabled = false;
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .dancer
+            .enabled = false;
+        let size = Vec2::new(1000.0, 800.0);
+        app.world_mut().spawn((
+            Window {
+                resolution: (1000, 800).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        let mut playback = MidiPlayback::new(default());
+        playback.set_test_position(0.0);
+        let song = app.world_mut().spawn(playback).id();
+        let origin = app
+            .world()
+            .resource::<DancerBeatTarget>()
+            .position(size, &app.world().resource::<VisualSettings>().dancer)
+            * 0.5;
+        for (key, channel) in [(36, 0), (42, DRUM_CHANNEL)] {
+            app.world_mut().write_message(MidiNoteEvent {
+                song,
+                ..note(key, channel)
+            });
+        }
+        app.update();
+        let first: Vec<_> = app
+            .world_mut()
+            .query_filtered::<(Entity, &Transform), With<BassPulse>>()
+            .iter(app.world())
+            .map(|(entity, transform)| {
+                assert_eq!(transform.translation.truncate(), origin);
+                (entity, transform.rotation)
+            })
+            .collect();
+        assert_eq!(first.len(), 2);
+        app.world_mut().resource_mut::<DancerBeatTarget>().point = Vec2::new(-0.25, 0.1);
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_fraction = 0.75;
+        let next_origin = app
+            .world()
+            .resource::<DancerBeatTarget>()
+            .position(size, &app.world().resource::<VisualSettings>().dancer)
+            * 0.75;
+        app.world_mut().write_message(MidiNoteEvent {
+            song,
+            ..note(38, DRUM_CHANNEL)
+        });
+        app.update();
+        let world = app.world_mut();
+        let mut rings = world.query_filtered::<(Entity, &Transform), With<BassPulse>>();
+        assert_eq!(rings.iter(world).count(), 3);
+        for (entity, transform) in rings.iter(world) {
+            if let Some((_, rotation)) = first.iter().find(|(id, _)| *id == entity) {
+                assert_eq!(transform.translation.truncate(), origin);
+                assert_eq!(transform.rotation, *rotation);
+            } else {
+                assert_eq!(transform.translation.truncate(), next_origin);
+            }
+        }
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_fraction = 0.0;
+        for (key, channel) in [(36, 0), (42, DRUM_CHANNEL)] {
+            app.world_mut().write_message(MidiNoteEvent {
+                song,
+                ..note(key, channel)
+            });
+        }
+        app.update();
+        let world = app.world_mut();
+        let mut rings = world.query_filtered::<&Transform, With<BassPulse>>();
+        assert_eq!(
+            rings
+                .iter(world)
+                .filter(|t| t.translation == Vec3::ZERO)
+                .count(),
+            2
+        );
+        assert_eq!(
+            rings
+                .iter(world)
+                .filter(|t| t.translation.truncate() == origin)
+                .count(),
+            2
+        );
+        assert_eq!(
+            rings
+                .iter(world)
+                .filter(|t| t.translation.truncate() == next_origin)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn circle_lock_places_the_origin_on_the_circle_and_toward_the_dancer() {
+        let mut settings = VisualSettings::default();
+        settings.shapes.bass_spawn_circle_enabled = true;
+        settings.shapes.bass_spawn_circle_radius = 150.0;
+        for (width, height) in [(1280, 720), (600, 1000)] {
+            let window = Window {
+                resolution: (width, height).into(),
+                ..default()
+            };
+            for point in [
+                Vec2::new(0.2, 0.1),
+                Vec2::new(-0.2, 0.1),
+                Vec2::new(-0.2, -0.1),
+                Vec2::new(0.2, -0.1),
+                Vec2::ZERO,
+            ] {
+                let target = DancerBeatTarget {
+                    point,
+                    aspect_ratio: 0.8576,
+                };
+                let endpoint =
+                    target.position(Vec2::new(window.width(), window.height()), &settings.dancer);
+                for fraction in [0.0, 0.5, 1.0] {
+                    settings.shapes.bass_spawn_fraction = fraction;
+                    let origin = bass_spawn_origin(Some(&target), Some(&window), &settings);
+                    assert!((origin.length() - 150.0).abs() < 1e-3);
+                    if endpoint == Vec2::ZERO {
+                        assert_eq!(origin, Vec2::X * 150.0);
+                    } else {
+                        assert!(origin.normalize().perp_dot(endpoint.normalize()).abs() < 1e-6);
+                        assert!(origin.dot(endpoint) > 0.0);
+                    }
+                }
+            }
+        }
+        let target = DancerBeatTarget {
+            point: Vec2::X,
+            aspect_ratio: 1.0,
+        };
+        for (radius, expected) in [
+            (0.0, 0.0),
+            (-1.0, 0.0),
+            (3000.0, 2048.0),
+            (f32::NAN, ShapeSettings::default().bass_spawn_circle_radius),
+            (
+                f32::INFINITY,
+                ShapeSettings::default().bass_spawn_circle_radius,
+            ),
+        ] {
+            settings.shapes.bass_spawn_circle_radius = radius;
+            assert_eq!(
+                bass_spawn_origin(Some(&target), Some(&Window::default()), &settings),
+                Vec2::X * expected
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_guide_distance_and_visibility_apply_live_while_the_dancer_is_hidden() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .insert_resource(DancerBeatTarget {
+                point: Vec2::new(0.25, -0.2),
+                aspect_ratio: 0.8576,
+            });
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_circle_enabled = false;
+        let window = Window::default();
+        let target_position = app.world().resource::<DancerBeatTarget>().position(
+            Vec2::new(window.width(), window.height()),
+            &app.world().resource::<VisualSettings>().dancer,
+        );
+        app.world_mut().spawn((window, PrimaryWindow));
+        let dot = app.world_mut().spawn(BassSpawnGuide::Point).id();
+        let line = app.world_mut().spawn(BassSpawnGuide::Line).id();
+        assert_eq!(
+            app.world()
+                .resource::<VisualSettings>()
+                .shapes
+                .bass_spawn_fraction,
+            0.5
+        );
+        assert!(
+            !app.world()
+                .resource::<VisualSettings>()
+                .shapes
+                .show_bass_spawn_point
+        );
+        app.world_mut()
+            .run_system_once(update_bass_spawn_guide)
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Visibility>(dot).unwrap(),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(line).unwrap(),
+            Visibility::Hidden
+        );
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.dancer.enabled = false;
+            settings.shapes.show_bass_spawn_point = true;
+        }
+        app.world_mut()
+            .run_system_once(update_bass_spawn_guide)
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Visibility>(dot).unwrap(),
+            Visibility::Visible
+        );
+        assert_ne!(
+            app.world()
+                .get::<Transform>(dot)
+                .unwrap()
+                .translation
+                .truncate(),
+            Vec2::ZERO
+        );
+        for (fraction, expected) in [
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (0.75, 0.75),
+            (1.0, 1.0),
+            (-1.0, 0.0),
+            (2.0, 1.0),
+            (f32::NAN, 0.5),
+            (f32::INFINITY, 0.5),
+        ] {
+            app.world_mut()
+                .resource_mut::<VisualSettings>()
+                .shapes
+                .bass_spawn_fraction = fraction;
+            app.world_mut()
+                .run_system_once(update_bass_spawn_guide)
+                .unwrap();
+            assert!(
+                app.world()
+                    .get::<Transform>(dot)
+                    .unwrap()
+                    .translation
+                    .truncate()
+                    .abs_diff_eq(target_position * expected, 1e-4)
+            );
+            let transform = app.world().get::<Transform>(line).unwrap();
+            assert!(
+                transform
+                    .transform_point(Vec3::new(-0.5, 0.0, 0.0))
+                    .truncate()
+                    .abs_diff_eq(Vec2::ZERO, 1e-4)
+            );
+            assert!(
+                transform
+                    .transform_point(Vec3::new(0.5, 0.0, 0.0))
+                    .truncate()
+                    .abs_diff_eq(target_position, 1e-4)
+            );
+            assert_eq!(transform.scale.y, 2.0);
+            assert_eq!(
+                *app.world().get::<Visibility>(line).unwrap(),
+                Visibility::Visible
+            );
+        }
+        assert_eq!(
+            *app.world().get::<Visibility>(dot).unwrap(),
+            Visibility::Visible
+        );
+        for radius in [400.0, 60.0] {
+            {
+                let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                settings.shapes.bass_spawn_circle_enabled = true;
+                settings.shapes.bass_spawn_circle_radius = radius;
+                settings.shapes.bass_spawn_fraction = 0.0;
+            }
+            app.world_mut()
+                .run_system_once(update_bass_spawn_guide)
+                .unwrap();
+            let position = app
+                .world()
+                .get::<Transform>(dot)
+                .unwrap()
+                .translation
+                .truncate();
+            assert!((position.length() - radius).abs() < 1e-3);
+            let transform = app.world().get::<Transform>(line).unwrap();
+            let endpoint = transform
+                .transform_point(Vec3::new(0.5, 0.0, 0.0))
+                .truncate();
+            assert!(endpoint.abs_diff_eq(
+                target_position.normalize() * target_position.length().max(radius),
+                1e-4
+            ));
+            assert!(position.normalize().perp_dot(endpoint.normalize()).abs() < 1e-6);
+        }
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_circle_enabled = false;
+        app.world_mut().resource_mut::<DancerBeatTarget>().point = Vec2::ZERO;
+        app.world_mut()
+            .run_system_once(update_bass_spawn_guide)
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Visibility>(line).unwrap(),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(dot).unwrap(),
+            Visibility::Visible
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .show_bass_spawn_point = false;
+        app.world_mut()
+            .run_system_once(update_bass_spawn_guide)
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Visibility>(dot).unwrap(),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(line).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn off_center_bass_and_drums_keep_the_centered_expansion_taper_and_lifetime() {
+        for size in [
+            Vec2::new(1280.0, 720.0),
+            Vec2::new(720.0, 1280.0),
+            Vec2::splat(200.0),
+        ] {
+            let mut app = App::new();
+            app.init_resource::<Time<Real>>()
+                .init_resource::<VisualSettings>();
+            app.world_mut().spawn((
+                Window {
+                    resolution: (size.x as u32, size.y as u32).into(),
+                    ..default()
+                },
+                PrimaryWindow,
+            ));
+            let mut rings = Vec::new();
+            for origin in [
+                Vec2::ZERO,
+                Vec2::new(size.x * 0.5 - 2.0, 0.0),
+                Vec2::new(2.0 - size.x * 0.5, 0.0),
+                Vec2::new(0.0, size.y * 0.5 - 2.0),
+                Vec2::new(0.0, 2.0 - size.y * 0.5),
+            ] {
+                for shape in [BassShape::Circle, BassShape::Polygon(4)] {
+                    let entity = app
+                        .world_mut()
+                        .spawn((
+                            BassPulse {
+                                note: note(
+                                    36,
+                                    if shape == BassShape::Circle {
+                                        0
+                                    } else {
+                                        DRUM_CHANNEL
+                                    },
+                                ),
+                                clock: 0.0,
+                            },
+                            BassGeometry { shape, ..default() },
+                            Transform::from_translation(origin.extend(0.0)),
+                        ))
+                        .id();
+                    rings.push((entity, origin));
+                }
+            }
+            let reference = rings[0].0;
+            let mut last_radius = 0.0;
+            for step in 0..=160 {
+                for &(entity, _) in &rings {
+                    if let Some(mut pulse) = app.world_mut().get_mut::<BassPulse>(entity) {
+                        pulse.clock = BASS_EXPANSION_BEATS * 0.5 * f64::from(step) / 160.0;
+                    }
+                }
+                app.world_mut().run_system_once(animate_bass).unwrap();
+                let expected = app
+                    .world()
+                    .get::<Transform>(reference)
+                    .copied()
+                    .zip(app.world().get::<NoteOutline>(reference).cloned());
+                for &(entity, origin) in &rings {
+                    assert_eq!(
+                        app.world().get_entity(entity).is_ok(),
+                        expected.is_some(),
+                        "ring at {origin:?} retired earlier than the centered ring in {size:?}"
+                    );
+                    if let Some((transform, outline)) = &expected {
+                        let actual = app.world().get::<Transform>(entity).unwrap();
+                        let actual_outline = app.world().get::<NoteOutline>(entity).unwrap();
+                        assert_eq!(actual.translation.truncate(), origin);
+                        assert_eq!(actual.scale, transform.scale);
+                        assert_eq!(actual_outline.width, outline.width);
+                        assert_eq!(actual_outline.color.alpha, outline.color.alpha);
+                        // These origins are only 2px from an edge; their strokes
+                        // must stay alive while expanding well beyond that edge.
+                        assert!(actual_outline.color.alpha > 0.0);
+                    }
+                }
+                if let Some((transform, _)) = expected {
+                    last_radius = transform.scale.x;
+                } else {
+                    break;
+                }
+            }
+            assert!(app.world().get_entity(reference).is_err());
+            assert!(last_radius >= (size.min_element() * 0.5).max(300.0) * 0.98);
         }
     }
 

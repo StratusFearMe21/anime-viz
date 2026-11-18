@@ -86,7 +86,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/visualizer.rs` | Track colors, bass/drum classification, incoming/outgoing triangles, optional center-hit diamonds and expanding bass/drum outlines with distance-based stroke tapering |
 | `src/note_outline.rs` | Cached Lyon outlines/analytic outgoing triangles and per-note material uniforms |
 | `src/note_outline.wgsl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
-| `src/dancer.rs` | Embedded clip validation, interpolated animation, musical clock and bass lightness response |
+| `src/dancer.rs` | Embedded clip validation, interpolated animation/beat target, musical clock and bass lightness response |
 | `src/bloom.rs` | All three HDR cameras, whole-scene bloom, compositing and live bloom amount |
 | `src/settings.rs` | Session-only playback/visual settings resource and panel |
 | `tools/track_beats.py` | Offline Beat This! tracking, minimum-105-BPM DBN postprocessing and JSON output |
@@ -520,7 +520,48 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 - Bass means `key < 48` **or** percussion on zero-based channel 9 (MIDI channel
   10). `DRUM_CHANNEL` is centralized in `midi.rs`. Drums count as bass for
   dancer lightness.
-- Low melodic notes spawn centered expanding circles. Drum notes choose
+- Low melodic notes spawn expanding circles along the line from screen center to
+  the dancer's interpolated `beat_target`; drum outlines use the same origin. `DancerPoseSystems` runs after
+  MIDI/theme updates and before the visualizer chain. The live guide uses the
+  displayed pose. For notes, `NoteTargets` samples the baked target at the note's
+  original onset, converting seconds through its complete `VisualBeatClock` to
+  musical beats and then dance source seconds. Triangles and rings share this
+  prediction, including tempo boundaries, loop seams, seeks and late dispatch.
+  Playback speed is already represented in source time; never multiply it again.
+  Share the dancer's fitting/minimum-height transform. Capture the screen position once per ring;
+  subsequent dancer motion, sizing edits and window resizing do not move existing
+  ring centers. Keep target updates running while the dancer is hidden.
+  `ShapeSettings.bass_spawn_fraction` (Ring spawn distance) defaults to 0.5;
+  the slider spans 0%–100%. Lerp from `Vec2::ZERO` to the world-space dancer target:
+  0% is screen center, 100% is the body point, and 50% is halfway. Clamp finite
+  fractions to 0–1; nonfinite values use 0.5. This replaces the former moving-origin
+  toggle. Apply edits to new rings and the dot immediately, retaining existing
+  rings' captured positions. `show_bass_spawn_point` (Show ring spawn
+  point) defaults false and draws an independent red 6px-radius filled dot on layer
+  0 above shapes at the actual selected origin, including while the dancer/rings
+  are hidden. The same toggle also draws the full red line from screen center to
+  the world-space dancer target, 2 logical pixels wide on layer 0 above rings and
+  behind the dot. Its endpoints do not depend on the spawn fraction: retain the
+  full segment at 0% and 100%, hiding only a zero-length line. Both guides follow
+  live pose/size changes and hide together when the toggle is off or no primary
+  window exists. Both session settings live in Note shapes and reset with that category
+  or the global reset.
+  `bass_spawn_circle_enabled` (Lock spawn point to circle) defaults true.
+  While enabled, intersect the screen-center-to-dancer ray with a circle centered
+  on screen: `target.normalize_or(Vec2::X) * radius`, choosing the dancer's side.
+  `bass_spawn_circle_radius` (Spawn circle radius) defaults 100 logical pixels,
+  UI 0–2048px. Clamp finite radii to that range; nonfinite values use 100px.
+  Disable the percentage slider while locked, retaining its value for unlocking.
+  Radius zero places the origin at center. If the dancer point equals center,
+  use the circle's rightmost point as the deterministic direction fallback.
+  Extend the line beyond the dancer point when needed to reach the circle.
+  Draw the circle only when both its lock and Show ring spawn point are enabled:
+  red, 2 logical pixels wide, centered, with equal radii in all viewport shapes.
+  `BassSpawnGizmos` uses layer 0 and 512 circle segments; zero radius hides the
+  degenerate circle. Radius/lock edits update guides and new rings immediately;
+  existing rings retain their captured origins and centered growth/fade behavior.
+  Circle settings reset with Note shapes and the global reset.
+  Use one shared origin function for the dot and new rings. Drum notes choose
   `BassShape::Polygon(sides)` directly from their MIDI key: 35 kick → 3,
   38 snare → 4, 42 closed hi-hat → 5, 46 open hi-hat → 6, 47 tom → 7,
   49 crash → 8, and 51 ride → 9 sides. Every other drum pitch uses Heart.
@@ -561,12 +602,16 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   `shapes.incoming_movement_curve` defaults to `Linear` and is editable live via
   Incoming movement easing. Normalize source-time progress between the captured
   approach/onset seconds and ease it before interpolating from the perimeter to
-  the center. Curve edits preserve note-onset deadlines, launch assignment and
+  the predicted ring spawn point at the note's onset. Cache the normalized future
+  dancer target in `TriangleTarget` at launch; do not chase the current guide.
+  Apply current dancer sizing, Ring spawn distance and circle-lock/radius settings
+  when projecting incoming destinations so edits and resizing stay aligned with
+  rings spawned at that onset. Curve edits preserve note-onset deadlines, launch assignment and
   outgoing phase timing. At onset, continue as a deforming closed triangle.
-  Capture the incoming heading, base width (`sqrt(3) * triangle_size`) and
+  Capture the hit position, incoming heading toward it, base width (`sqrt(3) * triangle_size`) and
   `shapes.outgoing_duration_beats` in `OutgoingTiming` at the transition. Keep
   the base perpendicular to that heading while its corners spread and its nose
-  retracts along the heading. The complete shape continues past the center.
+  retracts along the heading. The complete shape continues past the captured hit position.
   Retain the captured heading and initial size through resizing. Arrival is
   resolved on render frames. NoteOff does not cancel outgoing animation.
   `VisualSettings.shapes.triangles_enabled` and `outgoing_enabled` both default
@@ -586,7 +631,8 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   width interpolates from its captured value to at least
   `viewport_diagonal * outgoing_end_factor` (default factor 1).
   `outgoing_duration_beats` defaults to 3.4 beats, independent of the incoming
-  one-beat approach. Movement uses the captured heading and viewport support,
+  one-beat approach. Movement uses the captured heading and viewport support
+  minus the captured hit position's projection along that heading,
   plus the final trailing depth `R * (0.5 + 1.5*d)`, up to four half-widths of
   stroke miter, and `outgoing_edge_margin` (default 24px), clearing the full shape.
   Recompute target width/exit distance on resizing without restarting the clock.
@@ -660,8 +706,12 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   dimension, and the starting radius. Sizing settings and resizing apply live
   at the current musical phase without restarting clocks. Velocity still controls
   brightness; do not add a velocity expansion lookup or modify MIDI velocities.
-- Fade uses smoothstep between fractions of the distance from the center to the
-  nearest window edge, defaulting to 75%–95%. Shift both thresholds inward by
+- Fade uses smoothstep between fractions of half the shorter logical window
+  dimension, defaulting to 75%–95%, at every spawn distance. Ring origins affect
+  translation only: retain centered expansion, stroke taper and retirement
+  distances, allowing off-center bass/drum shapes to keep expanding past nearby
+  edges. Never subtract the spawn offset or use clipping to shorten their lifetime.
+  Shift both thresholds inward by
   `current_tapered_stroke_width / 2 + shapes.fade_margin`;
   the additional margin defaults to 2 logical pixels and is editable in Note shapes.
   Extend the fade end to at least `shapes.min_despawn_radius` and the nearest edge's distance, so rings
@@ -676,11 +726,15 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 
 ## Dancer animation
 
-The source video is `anime-dancing.mp4`, dancing at **120 BPM**. Its **86 frames
+The baked source is `assets/animations/anime-dancing.gif`, dancing at **120 BPM**. Its **86 frames
 are all source frames**, not an arbitrary downsample: timestamps are 90 ms apart,
-with a 7.74-second loop. The version-2 baked clip uses
+with a 7.74-second loop. The version-3 baked clip uses
 `motion_guided_linear` interpolation with closed silhouettes, interior strokes,
 and forward/backward optical-flow correspondences including the loop seam.
+Every frame also requires a finite normalized `beat_target: [x, y]` in the same
+coordinate system. Interpolate targets linearly using the exact displayed frame
+pair/fraction, including the last-to-first transition. The target shares the
+dancer's musical/smoothed clock, pause, seek and completion behavior.
 
 - Default rendering shows only the outer silhouette. **Settings → Dancer → Full outline** adds hair,
   face, clothing and hands. The baseline stroke is the current palette's full
@@ -924,14 +978,33 @@ it into context. Regenerate it through the tool instead of hand-editing vectors.
 
 ```sh
 uv sync --project tools --locked
-uv run --project tools python tools/extract_dance.py anime-dancing.mp4 \
-  assets/animations/anime-dancing.json --source-bpm 120 --preview-dir /tmp/dance-preview
+uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing.gif \
+  assets/animations/anime-dancing.json --source-bpm 120 \
+  --beat-targets-dir assets/animations/anime-dancing --preview-dir /tmp/dance-preview
 ```
 
 Install FFmpeg's `ffprobe` on `PATH`. Python requirements are NumPy and headless
 OpenCV, used only offline. `tools/.venv/` is ignored. The tool excludes the cream
 background and disconnected watermark, simplifies silhouette/interior edge paths,
 bakes optical-flow/contour correspondence, and records the source SHA-256.
+Videos and GIFs retain their source timestamps. Import reviewed `beat-target`
+SVG circles from `--beat-targets-dir` (default: output path without `.json`),
+requiring exactly one matching-canvas SVG per source frame. Normalize their pixels
+with the silhouette's shared center/height and flip Y once. Missing/malformed
+annotations fail; without an annotation directory, derive heuristic targets from
+optical-flow movement/deceleration over the coming source-BPM beat, excluding the
+head region, then track the point between beats and keep it on the silhouette.
+Store `beat_target_source` as `svg_annotations` or `motion_estimate`. Preview PNGs
+show red target dots. Atomically replace JSON only after a successful bake.
+Run `tools/.venv/bin/python -m unittest discover -s tools -p 'test_extract_dance.py'`
+for model-free annotation validation and synthetic motion checks.
+`dancer::tests::native_rings_spawn_at_interpolated_dancer_targets` opens a native
+verification window and checks ring centers and rendered pixels across interpolated
+poses, predicted incoming triangle paths and shared triangle/ring hit points,
+off-center expansion past nearby edges, the loop seam, 0%–100% spawn distances,
+the circle lock/radius, red guides' visibility, hidden dancer and a portrait resize.
+Run it with the required nightly flags/features and
+`-- --ignored --exact --nocapture`. Captures go to `/tmp/oscili-dancer-targets-*`.
 Inspect previews across all frames and the loop seam after authoring changes;
 keep asset schema, source metadata and Rust validation compatible. The engine
 does not decode video or run Python at runtime.

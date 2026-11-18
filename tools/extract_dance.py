@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bake a dance video into vector keyframes with motion-guided interpolation.
+"""Bake a dance video or GIF into vector keyframes and interpolated beat targets.
 
 Run with Python, NumPy, OpenCV and ffprobe installed. This is an offline authoring
 tool: the engine only needs the resulting JSON, never the video or Python.
@@ -11,6 +11,8 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 
 import cv2
 import numpy as np
@@ -70,7 +72,7 @@ def match_contours(source, target, flow):
     return source[[i for i, _ in pairs]], target[[j for _, j in pairs]]
 
 
-def bake_motion(frames, images):
+def bake_motion(frames, images, retain_flow=False):
     estimator = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     motion = [dict() for _ in frames]
     for index, (outline, details) in enumerate(frames):
@@ -80,12 +82,97 @@ def bake_motion(frames, images):
         start, end = match_contours(outline, frames[following][0], forward)
         motion[index]["outline_from"] = start
         motion[index]["outline_to"] = end
+        if retain_flow:
+            motion[index]["flow_forward"] = forward
         motion[index]["details_forward"] = [path + sample_flow(path, forward) for path in details]
         motion[following]["details_backward"] = [
             path + sample_flow(path, backward) for path in frames[following][1]]
         if index % 16 == 0:
             print(f"Matched transition {index + 1}/{len(frames)}", flush=True)
     return motion
+
+
+def read_beat_targets(directory, count, size):
+    """Import reviewed SVG dots in the source image's pixel coordinate system."""
+    paths = sorted(directory.glob("frame_*.svg"))
+    expected = [directory / f"frame_{index + 1:03}.svg" for index in range(count)]
+    if len(paths) != count or set(paths) != set(expected):
+        raise ValueError(f"Expected exactly {count} sequential annotated SVG frames in {directory}")
+    points = []
+    for path in expected:
+        root = ET.parse(path).getroot()
+        if (float(root.attrib["width"]), float(root.attrib["height"])) != tuple(size):
+            raise ValueError(f"SVG canvas must match the source dimensions: {path}")
+        dots = [element for element in root.iter() if element.get("id") == "beat-target"
+                and element.tag == "{http://www.w3.org/2000/svg}circle"]
+        if len(dots) != 1:
+            raise ValueError(f"Expected one beat-target circle in {path}")
+        point = np.array([float(dots[0].attrib[axis]) for axis in ("cx", "cy")], np.float32)
+        if not np.isfinite(point).all() or (point < 0).any() or (point >= size).any():
+            raise ValueError(f"Beat target must be finite and inside the source canvas: {path}")
+        points.append(point)
+    return np.array(points)
+
+
+def derive_beat_targets(frames, motion, timestamps, duration, source_bpm):
+    """Estimate an accent from limb motion over the coming beat, then track it.
+
+    This is a motion heuristic, not anatomical recognition. Reviewed SVG dots
+    take precedence. Ignore the head region, remove shared body translation,
+    and favor movement/deceleration over the coming beat.
+    """
+    period = 60.0 / source_bpm
+    height, width = motion[0]["flow_forward"].shape[:2]
+    yy, xx = np.mgrid[:height, :width]
+    grid = (xx % 8 == 4) & (yy % 8 == 4)
+    targets = []
+    previous_beat = None
+    active = None
+    for index, ((outline, _), seconds) in enumerate(zip(frames, timestamps, strict=True)):
+        mask = np.zeros((height, width), np.uint8)
+        cv2.fillPoly(mask, [outline.astype(np.int32)], 255)
+        mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+        top, bottom = outline[:, 1].min(), outline[:, 1].max()
+        mask[:int(top + (bottom - top) * 0.18)] = 0
+        candidates = np.column_stack(np.where((mask != 0) & grid)[::-1]).astype(np.float32)
+        if not len(candidates):
+            raise ValueError(f"No body points available for frame {index + 1}")
+        beat = math.floor((seconds - timestamps[0]) / period + 1e-8)
+        if active is not None and beat == previous_beat:
+            active += sample_flow(active[None], motion[index - 1]["flow_forward"])[0]
+        else:
+            predicted = candidates.copy()
+            score = np.zeros(len(candidates))
+            previous_velocity = None
+            # Follow candidate trajectories instead of comparing unrelated pixels.
+            for offset in range(len(frames)):
+                following = (index + offset) % len(frames)
+                elapsed = timestamps[following] - seconds
+                if following < index:
+                    elapsed += duration
+                if elapsed >= period:
+                    break
+                flow = motion[following]["flow_forward"]
+                velocity = sample_flow(predicted, flow)
+                shared = np.median(sample_flow(frames[following][0], flow), axis=0)
+                relative = velocity - shared
+                score += np.linalg.norm(relative, axis=1)
+                if previous_velocity is not None:
+                    score += 0.5 * np.linalg.norm(relative - previous_velocity, axis=1)
+                previous_velocity = relative
+                predicted += velocity
+            if score.max() > 1e-5:
+                active = candidates[int(np.argmax(score))].copy()
+            else:
+                active = candidates[np.argmin(np.linalg.norm(
+                    candidates - candidates.mean(axis=0), axis=1))].copy()
+        # Occlusions must not leave an estimated point floating off the body.
+        x, y = np.rint(active).astype(int)
+        if not (0 <= x < width and 0 <= y < height and mask[y, x]):
+            active = candidates[np.argmin(np.linalg.norm(candidates - active, axis=1))].copy()
+        targets.append(active.copy())
+        previous_beat = beat
+    return np.array(targets)
 
 
 def trace_edges(edges, min_length=9.0):
@@ -176,6 +263,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--source-bpm", type=float, default=120.0)
     parser.add_argument("--preview-dir", type=Path)
+    parser.add_argument("--beat-targets-dir", type=Path,
+                        help="reviewed frame_NNN.svg dots; defaults to the output's sibling directory")
     args = parser.parse_args()
     if not math.isfinite(args.source_bpm) or args.source_bpm <= 0:
         parser.error("--source-bpm must be positive and finite")
@@ -208,7 +297,20 @@ def main():
     capture.release()
     if len(frames) != len(timestamps) or not frames:
         raise ValueError(f"Decoded {len(frames)} frames, expected {len(timestamps)} timestamps")
-    motion = bake_motion(frames, images)
+    if len(frames) < 2 or any(not math.isfinite(t) for t in timestamps) or any(
+            b <= a for a, b in zip(timestamps, timestamps[1:])):
+        raise ValueError("At least two frames with increasing finite timestamps are required")
+    if not math.isfinite(duration) or duration <= timestamps[-1] - timestamps[0]:
+        raise ValueError("Source duration must include the final frame")
+    target_directory = args.beat_targets_dir or args.output.with_suffix("")
+    annotated = args.beat_targets_dir is not None or any(target_directory.glob("frame_*.svg"))
+    targets = read_beat_targets(target_directory, len(frames),
+                                np.array([stream["width"], stream["height"]])) if annotated else None
+    motion = bake_motion(frames, images, retain_flow=targets is None)
+    if targets is None:
+        targets = derive_beat_targets(frames, motion, timestamps, duration, args.source_bpm)
+    target_source = "svg_annotations" if annotated else "motion_estimate"
+    print(f"Beat targets: {target_source} ({len(targets)} frames)", flush=True)
 
     all_points = np.concatenate([outline for outline, _ in frames])
     minimum, maximum = all_points.min(axis=0), all_points.max(axis=0)
@@ -221,29 +323,37 @@ def main():
         return [[round(float(x), 5), round(float(y), 5)] for x, y in points]
 
     data = {
-        "version": 2,
+        "version": 3,
         "source": args.video.name,
         "source_sha256": hashlib.sha256(args.video.read_bytes()).hexdigest(),
         "source_bpm": args.source_bpm,
         "duration_seconds": duration,
         "aspect_ratio": round(float((maximum[0] - minimum[0]) / height), 6),
         "interpolation": "motion_guided_linear",
+        "beat_target_source": target_source,
         "frames": [
             {"seconds": round(seconds - timestamps[0], 6),
+             "beat_target": normalized(target[None])[0],
              "outline": normalized(outline),
              "details": [normalized(path) for path in details],
              "outline_from": normalized(tween["outline_from"]),
              "outline_to": normalized(tween["outline_to"]),
              "details_forward": [normalized(path) for path in tween["details_forward"]],
              "details_backward": [normalized(path) for path in tween["details_backward"]]}
-            for seconds, (outline, details), tween in zip(timestamps, frames, motion)
+            for seconds, (outline, details), tween, target in zip(timestamps, frames, motion, targets)
         ],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(data, separators=(",", ":")) + "\n")
+    # Keep a failed bake from replacing a usable embedded animation.
+    with tempfile.NamedTemporaryFile(mode="w", dir=args.output.parent, delete=False) as temporary:
+        temporary.write(json.dumps(data, separators=(",", ":")) + "\n")
+        temporary_path = Path(temporary.name)
+    temporary_path.replace(args.output)
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True, exist_ok=True)
         for index, preview in enumerate(previews):
+            cv2.circle(preview, tuple(np.rint(targets[index]).astype(int)),
+                       8, (0, 0, 255), -1, cv2.LINE_AA)
             cv2.imwrite(str(args.preview_dir / f"{index:03}.png"), preview)
         indices = np.linspace(0, len(previews) - 1, 8, dtype=int)
         tiles = [np.hstack([image, previews[index]])

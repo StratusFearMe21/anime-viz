@@ -18,35 +18,62 @@ use crate::{
 
 pub struct DancerPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DancerPoseSystems;
+
+/// The target in the displayed pose, normalized in the same space as its lines.
+#[derive(Resource, Clone, Copy)]
+pub(crate) struct DancerBeatTarget {
+    pub point: Vec2,
+    pub aspect_ratio: f32,
+}
+
+impl DancerBeatTarget {
+    pub fn position(&self, size: Vec2, settings: &DancerVisualSettings) -> Vec2 {
+        self.point * dancer_height(size, self.aspect_ratio, settings)
+    }
+}
+
+fn dancer_height(size: Vec2, aspect_ratio: f32, settings: &DancerVisualSettings) -> f32 {
+    (size.y * settings.height_fraction)
+        .min(size.x * settings.width_fraction / aspect_ratio)
+        .max(settings.min_height)
+}
+
 impl Plugin for DancerPlugin {
     fn build(&self, app: &mut App) {
-        let clip = OutlineClip::from_json(include_str!("../assets/animations/anime-dancing.json"))
-            .expect("embedded dancer keyframes must be valid");
+        let clip = OutlineClip::embedded();
         info!(
             "Loaded {} vector dance poses ({:.2}s at {:.0} BPM)",
             clip.frames.len(),
             clip.duration_seconds,
             clip.source_bpm
         );
-        app.insert_resource(clip)
-            .init_resource::<ScenePalette>()
-            .init_resource::<VisualSettings>()
-            .init_resource::<BassFlash>()
-            .init_gizmo_group::<DancerGizmos>()
-            .add_systems(Startup, spawn_dancer)
-            .add_systems(
-                Update,
-                (
-                    apply_stroke_settings,
-                    reset_on_seek,
-                    advance_dancer,
-                    update_bass_flash,
-                    draw_dancer,
-                )
-                    .chain()
-                    .after(MidiPlaybackSystems)
-                    .after(SceneThemeSystems),
-            );
+        app.insert_resource(DancerBeatTarget {
+            point: clip.beat_target_at(0.0),
+            aspect_ratio: clip.aspect_ratio,
+        })
+        .insert_resource(clip)
+        .init_resource::<ScenePalette>()
+        .init_resource::<VisualSettings>()
+        .init_resource::<BassFlash>()
+        .init_gizmo_group::<DancerGizmos>()
+        .add_systems(Startup, spawn_dancer)
+        .add_systems(
+            Update,
+            (
+                apply_stroke_settings,
+                reset_on_seek,
+                advance_dancer,
+                update_beat_target,
+                update_bass_flash,
+                draw_dancer,
+            )
+                .chain()
+                .in_set(DancerPoseSystems)
+                .after(MidiPlaybackSystems)
+                .after(SceneThemeSystems),
+        );
     }
 }
 
@@ -115,7 +142,7 @@ impl BassFlash {
 }
 
 #[derive(Deserialize, Resource)]
-struct OutlineClip {
+pub(crate) struct OutlineClip {
     version: u32,
     source_bpm: f64,
     duration_seconds: f64,
@@ -127,6 +154,7 @@ struct OutlineClip {
 #[derive(Deserialize)]
 struct OutlineFrame {
     seconds: f64,
+    beat_target: [f32; 2],
     outline: Vec<[f32; 2]>,
     details: Vec<Vec<[f32; 2]>>,
     outline_from: Vec<[f32; 2]>,
@@ -136,9 +164,21 @@ struct OutlineFrame {
 }
 
 impl OutlineClip {
+    pub(crate) fn embedded() -> Self {
+        Self::from_json(include_str!("../assets/animations/anime-dancing.json"))
+            .expect("embedded dancer keyframes must be valid")
+    }
+
+    pub(crate) fn target_at_beats(&self, beats: f64) -> DancerBeatTarget {
+        DancerBeatTarget {
+            point: self.beat_target_at(beats.max(0.0) * 60.0 / self.source_bpm),
+            aspect_ratio: self.aspect_ratio,
+        }
+    }
+
     fn from_json(json: &str) -> Result<Self, String> {
         let clip: Self = serde_json::from_str(json).map_err(|error| error.to_string())?;
-        if clip.version != 2 || clip.interpolation != "motion_guided_linear" {
+        if clip.version != 3 || clip.interpolation != "motion_guided_linear" {
             return Err("unsupported outline animation format".into());
         }
         if !clip.source_bpm.is_finite()
@@ -156,6 +196,9 @@ impl OutlineClip {
             return Err("animation must begin with a keyframe at zero".into());
         }
         for (index, frame) in clip.frames.iter().enumerate() {
+            if frame.beat_target.iter().any(|value| !value.is_finite()) {
+                return Err("beat targets must contain finite points".into());
+            }
             if !frame.seconds.is_finite()
                 || frame.seconds >= clip.duration_seconds
                 || (index > 0 && frame.seconds <= clip.frames[index - 1].seconds)
@@ -213,6 +256,11 @@ impl OutlineClip {
         };
         let alpha = ((phase - current.seconds) / (end - current.seconds)) as f32;
         (current, next, alpha)
+    }
+
+    fn beat_target_at(&self, seconds: f64) -> Vec2 {
+        let (current, next, alpha) = self.frame_at(seconds);
+        Vec2::from_array(current.beat_target).lerp(Vec2::from_array(next.beat_target), alpha)
     }
 }
 
@@ -386,6 +434,16 @@ fn advance_dancer(
     }
 }
 
+fn update_beat_target(
+    clip: Res<OutlineClip>,
+    dancers: Query<&OutlineDancer>,
+    mut target: ResMut<DancerBeatTarget>,
+) {
+    if let Ok(dancer) = dancers.single() {
+        target.point = clip.beat_target_at(dancer.source_seconds(clip.source_bpm));
+    }
+}
+
 fn update_bass_flash(
     player: Res<MusicPlayer>,
     mut hits: MessageReader<MidiNoteEvent>,
@@ -426,9 +484,11 @@ fn draw_dancer(
     let Ok(window) = windows.single() else {
         return;
     };
-    let height = (window.height() * settings.dancer.height_fraction)
-        .min(window.width() * settings.dancer.width_fraction / clip.aspect_ratio)
-        .max(settings.dancer.min_height);
+    let height = dancer_height(
+        Vec2::new(window.width(), window.height()),
+        clip.aspect_ratio,
+        &settings.dancer,
+    );
     for dancer in &dancers {
         let (pose, next, alpha) = clip.frame_at(dancer.source_seconds(clip.source_bpm));
         // Reuse the linear conversion across all of the interior strokes too.
@@ -461,6 +521,352 @@ fn draw_dancer(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    #[ignore = "opens a native window and requires a working display/GPU"]
+    fn native_rings_spawn_at_interpolated_dancer_targets() {
+        use crate::{
+            bloom::SceneBloomPlugin,
+            midi_playback::MidiNoteApproachEvent,
+            note_outline::{NoteOutline, OutlineShape},
+            visualizer::VisualizerPlugin,
+        };
+        use bevy::{
+            render::view::screenshot::{Screenshot, ScreenshotCaptured},
+            winit::WinitPlugin,
+        };
+        use std::time::{Duration, Instant};
+
+        const PHASES: [f64; 8] = [0.045, 0.9, 3.645, 7.695, 0.0, 1.8, 4.5, 1.35];
+        #[derive(Resource)]
+        struct Smoke {
+            song: Entity,
+            phase: usize,
+            frames: usize,
+            pending: bool,
+            started: Instant,
+            changed: Instant,
+            directory: std::path::PathBuf,
+        }
+        #[derive(bevy::ecs::system::SystemParam)]
+        struct NoteMessages<'w> {
+            hits: MessageWriter<'w, MidiNoteEvent>,
+            approaches: MessageWriter<'w, MidiNoteApproachEvent>,
+        }
+        fn configure_smoke_settings(
+            smoke: Res<Smoke>,
+            mut settings: ResMut<VisualSettings>,
+            mut clocks: Query<&mut MidiPlayback>,
+        ) {
+            settings.shapes.bass_spawn_fraction =
+                [0.25, 1.0, 0.0, 0.75, 0.5, 0.5, 0.5, 0.75][smoke.phase.min(PHASES.len() - 1)];
+            settings.shapes.bass_spawn_circle_enabled = (3..=5).contains(&smoke.phase);
+            settings.shapes.bass_spawn_circle_radius = if smoke.phase >= 5 {
+                80.0
+            } else if smoke.phase == 4 {
+                180.0
+            } else {
+                150.0
+            };
+            settings.shapes.show_bass_spawn_point = !matches!(smoke.phase, 1 | 3);
+            settings.dancer.enabled = smoke.phase != 3;
+            // The foot target is close to the bottom edge. Keep its ring alive
+            // beyond a 300px radius, as a centered ring would be at this age.
+            clocks.single_mut().unwrap().set_test_position(
+                PHASES[smoke.phase.min(PHASES.len() - 1)]
+                    + if smoke.phase == 1 { 0.3 } else { 0.0 },
+            );
+        }
+        fn drive(
+            mut commands: Commands,
+            mut smoke: ResMut<Smoke>,
+            mut dancers: Query<&mut OutlineDancer>,
+            outlines: Query<Entity, With<NoteOutline>>,
+            mut notes: NoteMessages,
+            mut window: Single<&mut Window>,
+            mut exit: MessageWriter<AppExit>,
+        ) {
+            assert!(
+                smoke.started.elapsed() < Duration::from_secs(45),
+                "target capture timed out"
+            );
+            if smoke.phase == PHASES.len() {
+                exit.write(AppExit::Success);
+                return;
+            }
+            for mut dancer in &mut dancers {
+                dancer.beats = PHASES[smoke.phase] * 2.0;
+            }
+            if smoke.frames == 0 {
+                if smoke.phase == 4 {
+                    window.resize_constraints = bevy::window::WindowResizeConstraints {
+                        min_width: 600.0,
+                        max_width: 600.0,
+                        min_height: 900.0,
+                        max_height: 900.0,
+                    };
+                    window.resolution.set(600.0, 900.0);
+                }
+                for entity in &outlines {
+                    commands.entity(entity).despawn();
+                }
+            }
+            // Let native DPI/window-size acknowledgements settle before capturing
+            // a fixed origin; active rings intentionally do not follow later resizes.
+            if smoke.frames == 60 {
+                for (key, channel) in [(36, 0), (42, crate::midi::DRUM_CHANNEL)] {
+                    notes.hits.write(MidiNoteEvent {
+                        song: smoke.song,
+                        seconds: PHASES[smoke.phase],
+                        approach_seconds: PHASES[smoke.phase] - 0.5,
+                        end_seconds: None,
+                        track: 0,
+                        channel,
+                        key,
+                        velocity: 127,
+                        kind: NoteKind::On,
+                    });
+                }
+                let triangle_onset =
+                    PHASES[smoke.phase] + if smoke.phase == 7 { 0.25 } else { 0.0 };
+                notes.approaches.write(MidiNoteApproachEvent(MidiNoteEvent {
+                    song: smoke.song,
+                    seconds: triangle_onset,
+                    approach_seconds: triangle_onset - 0.5,
+                    end_seconds: None,
+                    track: 0,
+                    channel: 0,
+                    key: 72,
+                    velocity: 127,
+                    kind: NoteKind::On,
+                }));
+            }
+            smoke.frames += 1;
+            let delay = if smoke.phase == 0 { 3.0 } else { 0.6 };
+            if smoke.frames >= 90 && !smoke.pending && smoke.changed.elapsed().as_secs_f32() > delay
+            {
+                smoke.pending = true;
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(capture);
+            }
+        }
+        fn capture(
+            event: On<ScreenshotCaptured>,
+            mut smoke: ResMut<Smoke>,
+            target: Res<DancerBeatTarget>,
+            settings: Res<VisualSettings>,
+            window: Single<&Window>,
+            outlines: Query<(&NoteOutline, &Transform)>,
+            clip: Res<OutlineClip>,
+        ) {
+            let size = Vec2::new(window.width(), window.height());
+            let endpoint = target.position(size, &settings.dancer);
+            let expected = if settings.shapes.bass_spawn_circle_enabled {
+                endpoint.normalize_or(Vec2::X) * settings.shapes.bass_spawn_circle_radius
+            } else {
+                endpoint * settings.shapes.bass_spawn_fraction
+            };
+            let rings: Vec<_> = outlines
+                .iter()
+                .filter(|(outline, _)| matches!(outline.shape, OutlineShape::Bass(_)))
+                .collect();
+            assert_eq!(rings.len(), 2);
+            let radius = rings[0].1.scale.x;
+            if smoke.phase == 1 {
+                assert!(
+                    radius > 300.0,
+                    "off-center ring should expand past the nearby edge"
+                );
+            }
+            for (_, transform) in rings {
+                assert!(
+                    transform.translation.truncate().abs_diff_eq(expected, 1e-4),
+                    "phase {}: ring {:?}, target {expected:?}, window {size:?}",
+                    smoke.phase,
+                    transform.translation
+                );
+            }
+            if smoke.phase == 7 {
+                let future = clip
+                    .target_at_beats((PHASES[smoke.phase] + 0.25) * 2.0)
+                    .position(size, &settings.dancer)
+                    * settings.shapes.bass_spawn_fraction;
+                let edge = Vec2::new(size.x * 0.5, 0.0);
+                let position =
+                    edge.lerp(future, settings.shapes.incoming_movement_curve.sample(0.5));
+                let triangles: Vec<_> = outlines
+                    .iter()
+                    .filter(|(outline, _)| outline.shape == OutlineShape::ApproachTriangle)
+                    .collect();
+                assert_eq!(triangles.len(), 1);
+                assert!(
+                    triangles[0]
+                        .1
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(position, 1e-3),
+                    "incoming triangle must follow its predicted destination"
+                );
+                assert!(
+                    (triangles[0].1.rotation * Vec3::X)
+                        .truncate()
+                        .dot((future - edge).normalize())
+                        > 0.9999
+                );
+            } else if smoke.phase != 1 {
+                let triangles: Vec<_> = outlines
+                    .iter()
+                    .filter(|(outline, _)| outline.shape == OutlineShape::OutgoingTriangle)
+                    .collect();
+                assert_eq!(triangles.len(), 1);
+                assert!(
+                    triangles[0]
+                        .1
+                        .translation
+                        .truncate()
+                        .abs_diff_eq(expected, 1e-4),
+                    "triangle and rings must meet at the predicted hit point"
+                );
+            }
+            let image = event.image.clone().try_into_dynamic().unwrap().to_rgb8();
+            let scale = Vec2::new(image.width() as f32, image.height() as f32) / size;
+            if settings.shapes.show_bass_spawn_point {
+                let pixel = Vec2::new(size.x * 0.5 + expected.x, size.y * 0.5 - expected.y) * scale;
+                let [r, g, b] = image
+                    .get_pixel(pixel.x.round() as u32, pixel.y.round() as u32)
+                    .0;
+                assert!(
+                    r > 200 && g < 30 && b < 30,
+                    "spawn dot must be red: {r},{g},{b}"
+                );
+            }
+            // The full guide remains visible even at 0% or 100%; sample both
+            // ends away from the dot, including phases where the guide is off.
+            for fraction in [0.1, 0.9] {
+                let world = target.position(size, &settings.dancer) * fraction;
+                let pixel = Vec2::new(size.x * 0.5 + world.x, size.y * 0.5 - world.y) * scale;
+                let [r, g, b] = image
+                    .get_pixel(pixel.x.round() as u32, pixel.y.round() as u32)
+                    .0;
+                assert_eq!(
+                    r > 160 && g < 60 && b < 60,
+                    settings.shapes.show_bass_spawn_point,
+                    "interpolation line visibility at phase {}, fraction {fraction}: {r},{g},{b}",
+                    smoke.phase
+                );
+            }
+            // Equal logical radii along both axes verify a circular guide in
+            // landscape and portrait, including live radius/visibility changes.
+            for direction in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+                let world = direction * settings.shapes.bass_spawn_circle_radius;
+                let pixel = Vec2::new(size.x * 0.5 + world.x, size.y * 0.5 - world.y) * scale;
+                let [r, g, b] = image
+                    .get_pixel(pixel.x.round() as u32, pixel.y.round() as u32)
+                    .0;
+                assert_eq!(
+                    r > 160 && g < 60 && b < 60,
+                    settings.shapes.show_bass_spawn_point
+                        && settings.shapes.bass_spawn_circle_enabled,
+                    "circle guide at phase {}, direction {direction:?}: {r},{g},{b}",
+                    smoke.phase
+                );
+            }
+            // Probe the actual rendered bass circle at all four cardinal points.
+            let mut probes = 0;
+            for direction in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+                let world = expected + direction * radius;
+                let pixel = Vec2::new(size.x * 0.5 + world.x, size.y * 0.5 - world.y) * scale;
+                if pixel.x < 0.0
+                    || pixel.y < 0.0
+                    || pixel.x >= image.width() as f32 - 1.0
+                    || pixel.y >= image.height() as f32 - 1.0
+                {
+                    continue;
+                }
+                probes += 1;
+                let [r, g, b] = image
+                    .get_pixel(pixel.x.round() as u32, pixel.y.round() as u32)
+                    .0;
+                assert!(
+                    r > 100 && u16::from(r) + u16::from(g) + u16::from(b) > 250,
+                    "missing ring at {pixel:?}, phase {}: {r},{g},{b}",
+                    smoke.phase
+                );
+            }
+            assert!(
+                probes >= 2,
+                "the offscreen portion must leave a visible expanding ring"
+            );
+            image
+                .save(smoke.directory.join(format!("target-{}.png", smoke.phase)))
+                .unwrap();
+            smoke.phase += 1;
+            smoke.frames = 0;
+            smoke.pending = false;
+            smoke.changed = Instant::now();
+        }
+        let mut app = App::new();
+        app.add_plugins((
+            DefaultPlugins
+                .build()
+                .disable::<bevy::pbr::PbrPlugin>()
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Oscili dancer target verification".into(),
+                        resolution: (1000, 720).into(),
+                        resize_constraints: bevy::window::WindowResizeConstraints {
+                            min_width: 1000.0,
+                            max_width: 1000.0,
+                            min_height: 720.0,
+                            max_height: 720.0,
+                        },
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(WinitPlugin {
+                    run_on_any_thread: true,
+                }),
+            bevy_egui::EguiPlugin::default(),
+        ))
+        .insert_resource(ClearColor(Color::BLACK))
+        .insert_resource(bevy::winit::WinitSettings::continuous())
+        .init_resource::<MusicPlayer>()
+        .init_resource::<VisualSettings>()
+        .add_message::<MidiSeekEvent>()
+        .add_message::<MidiNoteEvent>()
+        .add_message::<MidiNoteApproachEvent>()
+        .add_plugins((SceneBloomPlugin, VisualizerPlugin, DancerPlugin))
+        .add_systems(bevy_egui::EguiPrimaryContextPass, || {})
+        .add_systems(
+            Update,
+            (configure_smoke_settings, drive)
+                .chain()
+                .before(DancerPoseSystems),
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .bloom_amount = 0.0;
+        let mut playback = MidiPlayback::new(default());
+        playback.set_test_position(0.0);
+        let song = app.world_mut().spawn(playback).id();
+        let directory =
+            std::env::temp_dir().join(format!("oscili-dancer-targets-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        app.insert_resource(Smoke {
+            song,
+            phase: 0,
+            frames: 0,
+            pending: false,
+            started: Instant::now(),
+            changed: Instant::now(),
+            directory: directory.clone(),
+        });
+        assert_eq!(app.run(), AppExit::Success);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), PHASES.len());
+        println!("Dancer/ring captures: {}", directory.display());
+    }
 
     #[test]
     fn seeking_restores_absolute_dance_phase_across_tempos_in_both_directions() {
@@ -560,6 +966,106 @@ mod tests {
 
     fn clip() -> OutlineClip {
         OutlineClip::from_json(include_str!("../assets/animations/anime-dancing.json")).unwrap()
+    }
+
+    #[test]
+    fn beat_target_interpolates_all_frames_and_the_loop_with_the_drawn_pose_scale() {
+        let clip = clip();
+        for (index, frame) in clip.frames.iter().enumerate() {
+            let next = &clip.frames[(index + 1) % clip.frames.len()];
+            let end = if index + 1 == clip.frames.len() {
+                clip.duration_seconds
+            } else {
+                next.seconds
+            };
+            let from = Vec2::from_array(frame.beat_target);
+            let to = Vec2::from_array(next.beat_target);
+            assert!(clip.beat_target_at(frame.seconds).abs_diff_eq(from, 1e-5));
+            let point = clip.beat_target_at((frame.seconds + end) * 0.5);
+            assert!(point.abs_diff_eq((from + to) * 0.5, 1e-5));
+            let target = DancerBeatTarget {
+                point,
+                aspect_ratio: clip.aspect_ratio,
+            };
+            for (size, expected_height) in [
+                (Vec2::new(1280.0, 720.0), 720.0 * 0.72),
+                (Vec2::new(500.0, 1000.0), 500.0 * 0.86 / clip.aspect_ratio),
+                (Vec2::splat(200.0), 400.0),
+            ] {
+                assert!(
+                    target
+                        .position(size, &DancerVisualSettings::default())
+                        .abs_diff_eq(point * expected_height, 1e-4)
+                );
+            }
+        }
+        assert_eq!(
+            clip.beat_target_at(clip.duration_seconds),
+            clip.beat_target_at(0.0)
+        );
+    }
+
+    #[test]
+    fn beat_target_follows_hidden_paused_seeked_and_completed_dance_poses() {
+        let clip = clip();
+        let first = clip.beat_target_at(0.0);
+        let destination = clip.beat_target_at(1.35);
+        let mut app = App::new();
+        app.insert_resource(DancerBeatTarget {
+            point: first,
+            aspect_ratio: clip.aspect_ratio,
+        })
+        .insert_resource(clip)
+        .init_resource::<VisualSettings>();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .dancer
+            .enabled = false;
+        let song = Entity::from_bits(1);
+        let mut dancer = OutlineDancer::default();
+        dancer.seek_to(song, 1.35, None);
+        let entity = app.world_mut().spawn(dancer).id();
+        app.world_mut().run_system_once(update_beat_target).unwrap();
+        assert!(
+            app.world()
+                .resource::<DancerBeatTarget>()
+                .point
+                .abs_diff_eq(destination, 1e-5)
+        );
+        for current_song in [Some(song), None] {
+            app.world_mut()
+                .get_mut::<OutlineDancer>(entity)
+                .unwrap()
+                .advance(current_song, Some(2.0), 120.0, 0.1, false);
+            app.world_mut().run_system_once(update_beat_target).unwrap();
+            assert!(
+                app.world()
+                    .resource::<DancerBeatTarget>()
+                    .point
+                    .abs_diff_eq(destination, 1e-5)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_beat_targets_are_rejected() {
+        let original: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/animations/anime-dancing.json")).unwrap();
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!([0.0]),
+            serde_json::json!([0.0, "bad"]),
+        ] {
+            let mut invalid = original.clone();
+            invalid["frames"][0]["beat_target"] = value;
+            assert!(OutlineClip::from_json(&invalid.to_string()).is_err());
+        }
+        let mut missing = original;
+        missing["frames"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("beat_target");
+        assert!(OutlineClip::from_json(&missing.to_string()).is_err());
     }
 
     #[test]

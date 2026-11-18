@@ -471,7 +471,29 @@ foreground shapes and share scene bloom. MIDI without `loudest` markers and
 audio-only songs leave the background at its selected idle color.
 
 With the default bass cutoff, each melodic note below MIDI key 48 / C3 launches a circle from
-the center. Percussion hits on MIDI channel 10 select expanding regular polygons
+a point along the line from screen center toward the dancer's interpolated beat target. Drum outlines
+use that same point. Each shape captures its spawn position and expands around that fixed
+origin while the dancer continues moving. The target follows the dancer's scale,
+tempo, playback speed, pauses and seeks, including while the dancer is hidden.
+Note effects sample the target at each note's original onset through the full
+MIDI tempo map, so ring bursts and triangle arrivals share the same hit position,
+including notes caught up after a delayed frame. The red guide shows the current
+displayed dance target.
+In **Settings → Note shapes**, **Ring spawn distance** controls the position along
+that line: **0%** is screen center, **100%** is the dancer's point, and the default
+**50%** is halfway between them. It applies live to new bass/drum rings.
+This percentage applies when the circle lock is off.
+Enable **Lock spawn point to circle** to place the origin at the intersection of
+the line toward the dancer and a circle centered on screen. **Spawn circle radius**
+sets its radius in logical pixels, from **0–2048 px**, default **100 px**.
+The lock defaults to on. While locked, the radius controls the distance; the
+percentage slider is disabled and its value is retained for unlocking.
+**Show ring spawn point** draws a red dot at the current origin and the full
+red line toward the dancer's point. With the circle lock enabled, it also shows
+the circle and extends the line when needed to reach the intersection. The line
+remains visible at 0% and 100%. This defaults to off. These session settings reset with Note shapes
+or the global reset.
+Percussion hits on MIDI channel 10 select expanding regular polygons
 with 3–9 sides, assigned in ascending MIDI-pitch order:
 
 | MIDI key | Drum | Shape |
@@ -496,14 +518,17 @@ independent of velocity: the starting radius is 9.5% of the shorter window
 dimension, and the target defaults to half the window diagonal.
 **Settings → Note shapes → Bass end fraction of diagonal** controls that target.
 The target is at least the **Minimum bass retirement radius** (default **300 logical
-pixels**), the distance to the nearest window edge, and the starting radius.
+pixels**), half the shorter window dimension, and the starting radius.
 Sizing controls and resizing update active shapes without restarting their timing.
+Expansion, stroke taper and fading use the same window-size distances as rings
+spawned at screen center. Off-center rings continue expanding past nearby edges
+with the same lifetime as centered rings.
 
 Bass and drum rings start with a thick stroke and thin linearly as they expand.
 **Settings → Note shapes → Bass / drum maximum stroke** sets the starting width
 (default **18 logical pixels**), and **Bass / drum minimum stroke** sets the final
 width (default **4 logical pixels**). **Minimum stroke reached by** selects
-1%–100% of the travel from the ring's starting radius to the nearest screen edge.
+1%–100% of the travel from the ring's starting radius to half the shorter window dimension.
 The default **100%** reaches the minimum at that edge; **50%** reaches it halfway
 through that travel. The width stays at the minimum afterward, including during
 the rest of expansion and fading. Width controls and resizing apply live.
@@ -520,7 +545,7 @@ Settings → Note shapes has independent **Outgoing growth easing** and **Outgoi
 movement easing** controls, both defaulting to Bevy's `CircularOut`. Growth drives
 both changes together: the base corners spread apart, while the nose retracts
 toward their base plane. The base stays perpendicular to the original heading.
-Movement continues along that heading past the center toward the opposite edge.
+Movement continues along that heading past the captured hit point toward the opposite edge.
 
 **Push nose past base** is off by default, so the nose flattens toward the base.
 Enable it to continue through the base into an inward point. **Nose depth past
@@ -530,7 +555,7 @@ follows the same growth curve as the widening base.
 
 **Outgoing travel duration** defaults to **3.4 visual beats**, independent of the
 triangle's one-beat approach. The outgoing phase captures that duration, its
-heading and its initial size at the center. Duration edits apply to new phases;
+hit position, heading and its initial size. Duration edits apply to new phases;
 curve and nose edits apply live. **Outgoing base span / window diagonal** defaults
 to 1; the base never shrinks below its original width. The travel endpoint accounts
 for the retracted nose, stroke joins and **Outgoing exit margin** (24 logical pixels),
@@ -550,8 +575,8 @@ travel. Incoming triangles and diamonds share the **Triangle / diamond stroke** 
 Active effects retain a shared copy of the song's tempo map, so final effects
 continue correctly after completion using real-time advancement and the map's
 final tempo. Pausing freezes their sampler position and musical progress.
-**Fade begins** and **Fade gone by** use fractions of the distance from the center
-to the nearest window edge, defaulting to **75%/95%**. Both thresholds account for
+**Fade begins** and **Fade gone by** use fractions of the distance from screen center
+to the nearest window edge, defaulting to **75%/95%**, at every spawn distance. Both thresholds account for
 half the current stroke width plus **Additional fade stroke margin** (default
 **2 logical pixels**). The fade end extends as needed so a ring reaches both the
 window edge and its minimum retirement radius before disappearing. Fade depends
@@ -590,15 +615,20 @@ Each starts **one musical beat before its note**, with the launch
 timestamp calculated through the tempo map. **Settings → Note shapes → Incoming
 movement easing** controls its approach progress and defaults to **Linear**.
 Edits apply live, while the one-beat approach keeps its original note-onset
-arrival deadline. It then continues
-past the center while its base expands and its nose retracts, keeping its connected
-triangle outline. Its heading and initial size remain fixed through resizing,
+arrival deadline. Before launch, the animation calculates where the ring spawn
+point will be at that note's onset, including tempo changes and the dance loop.
+The triangle aims at that predicted point, using the selected percentage distance
+or circle intersection. Resizing and spawn-setting edits update its incoming
+destination while preserving the note's deadline.
+It then continues past the captured hit position while its base expands and its
+nose retracts, keeping its connected triangle outline. Its hit position, heading
+and initial size remain fixed through later resizing,
 while the target base span and exit distance follow the viewport.
 Note-offs do not interrupt the outgoing animation.
 
 **Settings → Note shapes → Enable diamonds** restores the expanding center-hit
 diamonds and is **off by default**. Each non-bass, non-drum note spawns a centered,
-axis-aligned diamond when its incoming triangle reaches the center, independently
+axis-aligned diamond at note onset, independently
 of the incoming/outgoing triangle toggles. Diamonds expand from **16 px** to
 **(window width + height) / 2 + 24 px**, using **CircularOut** easing over
 **3.4 musical beats**. Their duration, easing, starting radius, end fraction and
@@ -754,8 +784,9 @@ expanding shapes, dancer flashes and active wipes retain their
 captured beat counts or second-based timings. Active beat-based effects continue
 to follow MIDI tempo changes. Bass classification applies to new notes. Bass/drum
 sizing controls apply live, independently of velocity. Fade start/end default to
-75%/95% of the nearest window-edge distance, accounting for the stroke margin,
-with edge contact and the minimum retirement radius extending the fade end.
+75%/95% of half the shorter window dimension, accounting for the stroke margin,
+with that centered reference distance and the minimum retirement radius extending
+the fade end at every spawn distance.
 Circle / heart resolution edits rebuild active curved geometry while
 preserving its color and opacity.
 
@@ -839,11 +870,15 @@ using the same GPU, display backend and scale.
 
 ## Outline dancer
 
-The centered dancer is a vector animation derived from `anime-dancing.mp4`. The baked
+The centered dancer is a vector animation baked from
+[`anime-dancing.gif`](assets/animations/anime-dancing.gif). The baked
 [`assets/animations/anime-dancing.json`](assets/animations/anime-dancing.json) contains all
 86 source frames at their original timestamps (one every 90 ms, 7.74 seconds total).
-Each keyframe stores a closed silhouette plus open interior strokes for hair, face,
-clothes and hands. A fixed coordinate system preserves the original movement; the
+Each version-3 keyframe stores a closed silhouette, open interior strokes for hair,
+face, clothes and hands, and a normalized `beat_target` point. The target is linearly
+interpolated with the same frame pair and fraction as the dancer, including the loop
+seam, and determines the origin of new bass/drum shapes.
+A fixed coordinate system preserves the original movement; the
 cream background and disconnected corner watermark are excluded.
 
 Turn off **Settings → Dancer → Enable dancer** to hide it. This defaults to enabled;
@@ -888,15 +923,25 @@ To regenerate the vector asset, install the offline authoring dependencies and r
 
 ```sh
 uv sync --project tools --locked
-uv run --project tools python tools/extract_dance.py anime-dancing.mp4 \
-  assets/animations/anime-dancing.json --source-bpm 120 --preview-dir /tmp/dance-preview
+uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing.gif \
+  assets/animations/anime-dancing.json --source-bpm 120 \
+  --beat-targets-dir assets/animations/anime-dancing --preview-dir /tmp/dance-preview
 ```
 
 The extraction tool also requires FFmpeg's `ffprobe` on `PATH`. It traces the silhouette,
 walks the interior edge graph into simplified vector strokes, bakes motion and contour
-correspondence for interpolation, and records the source video's SHA-256 in the JSON.
+correspondence for interpolation, and records the source media's SHA-256 in the JSON.
+It accepts videos and GIFs at their original timestamps. Reviewed SVG circles with
+`id="beat-target"` are imported from `--beat-targets-dir`, or automatically from
+the directory beside the output with the same basename. Require one annotated SVG
+per source frame and matching canvas dimensions; incomplete annotations fail the bake.
+Without annotations, the tool estimates targets from body motion over the coming
+beat and tracks the selected point between beats. That fallback is a motion heuristic;
+the reviewed dots retain the visual choices made for this dance. `beat_target_source`
+records which method was used. Output is replaced only after a successful bake.
 The optional preview directory contains every traced frame
-and a source/outline contact sheet for inspection. Python, NumPy and OpenCV are only
+with red target dots and a source/outline contact sheet for inspection.
+Python, NumPy and OpenCV are only
 needed for regeneration, not for `cargo run`.
 
 ## Checks
