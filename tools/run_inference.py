@@ -24,13 +24,17 @@ def worker_command(stage, backend, arguments):
     """Use each tool's own dependencies; do not modify the pinned submodule."""
     environment = dict(os.environ)
     if stage in {"separate", "piano", "drums"}:
-        packages = {"separate": "audio-separator[gpu]", "piano": "transkun",
+        # onnxruntime-gpu has no macOS wheels; with [gpu] uv silently falls back
+        # to the incompatible audio-separator 0.8. Torch models still use MPS.
+        separator = "audio-separator[cpu]" if sys.platform == "darwin" else "audio-separator[gpu]"
+        packages = {"separate": separator, "piano": "transkun",
                     "drums": "git+https://github.com/xavriley/adtof_plus_drum_transcription"}
         command = ["uvx", "--python", "3.11", "--torch-backend",
                    "auto" if backend == "cuda" else "xpu" if backend == "xpu" else "cpu"]
         if stage == "separate":
             command += ["--with", "audioread"]
-        if stage == "piano":
+        if stage in {"separate", "piano"}:
+            # librosa 0.9 and Transkun import pkg_resources, removed in setuptools 82.
             command += ["--with", "setuptools==81.0.0"]
         if stage == "drums":
             command += ["--prerelease", "allow"]
