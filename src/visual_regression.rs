@@ -38,6 +38,8 @@ struct CaptureState {
     song: Entity,
     temporarily_unmarked_window: Option<Entity>,
     images: Arc<Mutex<Vec<Image>>>,
+    gpu_stats: Arc<Mutex<super::render::RenderStats>>,
+    settled_stats: Option<super::render::RenderStats>,
 }
 
 fn sequence() -> MidiSequence {
@@ -121,7 +123,10 @@ fn apply_phase(world: &mut World, phase: usize) {
                 .background
                 .edge_coverage = 100.0
         }
-        6 => world.resource_mut::<VisualSettings>().background.enabled = false,
+        6 => {
+            world.resource_mut::<VisualSettings>().background.enabled = false;
+            hit(world, 64, 0.0, 73);
+        }
         7 => {
             world.resource_mut::<VisualSettings>().background.enabled = true;
             resize(world, 480.0, 640.0);
@@ -144,9 +149,12 @@ fn apply_phase(world: &mut World, phase: usize) {
                 .get_mut::<MidiPlayback>(song)
                 .unwrap()
                 .set_test_position(1.05);
-            let mut settings = world.resource_mut::<VisualSettings>();
-            settings.background.enabled = false;
-            settings.shapes.diamonds_enabled = true;
+            {
+                let mut settings = world.resource_mut::<VisualSettings>();
+                settings.background.enabled = false;
+                settings.shapes.diamonds_enabled = true;
+            }
+            hit(world, 67, 0.8, 73);
         }
         12 => {
             let mut settings = world.resource_mut::<VisualSettings>();
@@ -159,9 +167,12 @@ fn apply_phase(world: &mut World, phase: usize) {
             settings.palettes.note_brightness_gain = 0.55;
         }
         14 => {
-            let mut settings = world.resource_mut::<VisualSettings>();
-            settings.shapes.diamonds_enabled = false;
-            settings.palettes.note_brightness_gain = 1.2;
+            {
+                let mut settings = world.resource_mut::<VisualSettings>();
+                settings.shapes.diamonds_enabled = false;
+                settings.palettes.note_brightness_gain = 1.2;
+            }
+            hit(world, 71, 0.8, 73);
         }
         15 => *world.resource_mut::<ScenePalette>() = ScenePalette::Sunset,
         16 => {
@@ -243,9 +254,43 @@ fn drive(world: &mut World) {
         apply_phase(world, phase);
     }
     let mut state = world.resource_mut::<CaptureState>();
+    if frames == 8 && phase != 18 {
+        let stats = *state.gpu_stats.lock().unwrap();
+        state.settled_stats = Some(stats);
+    }
     state.frames += 1;
     if state.frames >= 16 && state.changed.elapsed() > Duration::from_millis(250) {
         state.pending = true;
+        let stats = *state.gpu_stats.lock().unwrap();
+        if let Some(settled) = state.settled_stats {
+            assert_eq!(
+                (stats.uploads, stats.uniform_uploads),
+                (settled.uploads, settled.uniform_uploads),
+                "frozen frames must reuse span and uniform buffers in phase {phase}"
+            );
+        }
+        assert!(stats.draws <= 1, "background spans must share one draw");
+        if [0, 9, 19, 24].contains(&phase) {
+            assert_eq!(stats.instances, 0);
+            assert_eq!(stats.draws, 0);
+        } else {
+            assert!(stats.instances > 0);
+            assert_eq!(stats.draws, 1);
+        }
+        if phase == 6 {
+            assert_eq!(
+                world.query::<&MovingPitchNote>().iter(world).count(),
+                1,
+                "disabling background spawning must retain the original region and skip the new hit"
+            );
+        }
+        if (11..=18).contains(&phase) {
+            assert_eq!(
+                world.query::<&NoteOutline>().iter(world).count(),
+                1,
+                "the enabled diamond must finish without spawning disabled hits"
+            );
+        }
         world.spawn(Screenshot::primary_window()).observe(capture);
     }
 }
@@ -271,6 +316,7 @@ fn capture(
     state.phase += 1;
     state.frames = 0;
     state.pending = false;
+    state.settled_stats = None;
     state.changed = Instant::now();
     if state.phase == PHASES {
         exit.write(AppExit::Success);
@@ -337,6 +383,7 @@ fn native_pool_and_color_cache_reference_frames() {
     playback.set_test_position(0.25);
     let song = app.world_mut().spawn(playback).id();
     app.world_mut().resource_mut::<BackgroundSong>().0 = Some(song);
+    let gpu_stats = super::render::observe_statistics(&mut app);
     app.insert_resource(CaptureState {
         directory: directory.clone(),
         phase: 0,
@@ -347,6 +394,8 @@ fn native_pool_and_color_cache_reference_frames() {
         song,
         temporarily_unmarked_window: None,
         images: images.clone(),
+        gpu_stats,
+        settled_stats: None,
     })
     .add_systems(First, drive);
     crate::configure_frame_schedules(&mut app);
@@ -364,14 +413,14 @@ fn native_pool_and_color_cache_reference_frames() {
             .filter(|pixel| pixel[..3].iter().any(|&channel| channel > 0))
             .count()
     };
-    for phase in [0, 6, 9, 14, 15, 19, 24] {
+    for phase in [0, 9, 19, 24] {
         assert_eq!(
             lit_pixels(phase),
             0,
             "stale visible geometry in phase {phase}"
         );
     }
-    for phase in [1, 2, 7, 10, 11, 12, 13, 16, 17, 18, 20, 22, 23] {
+    for phase in [1, 2, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23] {
         assert!(
             lit_pixels(phase) > 100,
             "missing visible geometry in phase {phase}"
@@ -381,4 +430,207 @@ fn native_pool_and_color_cache_reference_frames() {
         "Captured {PHASES} fixed-phase frames: {}",
         directory.display()
     );
+}
+
+#[derive(Resource)]
+struct CostProfile {
+    case: usize,
+    began: Instant,
+    frame_began: Instant,
+    compositor_began: Instant,
+    frame_ms: Vec<f64>,
+    main_ms: Vec<f64>,
+    compositor_ms: Vec<f64>,
+}
+
+const COST_CASES: [(usize, bool, f32, f32, &str); 8] = [
+    (0, true, 10.0, 0.5, "empty"),
+    (1, true, 10.0, 0.5, "one note, edges"),
+    (5, true, 10.0, 0.5, "five overlapping, edges"),
+    (5, true, 0.0, 0.5, "five overlapping, no edges"),
+    (5, false, 10.0, 0.5, "five separate, edges"),
+    (10, true, 10.0, 0.5, "ten overlapping, edges"),
+    (0, true, 10.0, 0.5, "empty after peak buffer"),
+    (5, true, 10.0, 0.0, "five overlapping, edges, no bloom"),
+];
+
+fn profile_mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len().max(1) as f64
+}
+
+fn profile_sources(world: &mut World) {
+    let case = world.resource::<CostProfile>().case;
+    if case == COST_CASES.len() {
+        return;
+    }
+    let elapsed = world.resource::<CostProfile>().began.elapsed();
+    if elapsed >= Duration::from_secs(3) {
+        let instances = world.resource::<super::BackgroundFrame>().instances.len();
+        let window = world
+            .query_filtered::<&Window, With<PrimaryWindow>>()
+            .single(world)
+            .unwrap();
+        println!(
+            "SIZE {}x{} logical {}x{} physical",
+            window.width(),
+            window.height(),
+            window.physical_width(),
+            window.physical_height()
+        );
+        let profile = world.resource::<CostProfile>();
+        println!(
+            "COST {} | instances={} | FPS={:.1} | frame={:.3} ms | main={:.3} ms | compositor={:.3} ms",
+            COST_CASES[case].4,
+            instances,
+            1000.0 / profile_mean(&profile.frame_ms),
+            profile_mean(&profile.frame_ms),
+            profile_mean(&profile.main_ms),
+            profile_mean(&profile.compositor_ms)
+        );
+        let entities: Vec<_> = world
+            .query_filtered::<Entity, With<MovingPitchNote>>()
+            .iter(world)
+            .collect();
+        for entity in entities {
+            world.despawn(entity);
+        }
+        let mut profile = world.resource_mut::<CostProfile>();
+        profile.case += 1;
+        profile.began = Instant::now();
+        profile.frame_ms.clear();
+        profile.main_ms.clear();
+        profile.compositor_ms.clear();
+        if profile.case == COST_CASES.len() {
+            world.write_message(AppExit::Success);
+            return;
+        }
+    }
+    let case = world.resource::<CostProfile>().case;
+    let (count, overlap, edges, bloom, _) = COST_CASES[case];
+    if world
+        .query_filtered::<Entity, With<MovingPitchNote>>()
+        .iter(world)
+        .count()
+        != count
+    {
+        for index in 0..count {
+            world.spawn((
+                MovingPitchNote {
+                    pitch: index,
+                    song: Entity::PLACEHOLDER,
+                    onset: 0.0,
+                    clock: 0.0,
+                    duration_seconds: 10.0,
+                    fade_beats: 4.0,
+                    beat_clock: Default::default(),
+                },
+                Sprite::from_color(Color::BLACK, Vec2::ONE),
+                bevy::camera::visibility::RenderLayers::none(),
+            ));
+        }
+    }
+    {
+        let mut settings = world.resource_mut::<VisualSettings>();
+        settings.background.layout = crate::settings::LayoutMode::Landscape;
+        settings.background.edge_lightness = edges;
+        settings.bloom_amount = bloom;
+    }
+    let elapsed = world
+        .resource::<CostProfile>()
+        .began
+        .elapsed()
+        .as_secs_f32();
+    for (note, mut transform, mut sprite) in world
+        .query::<(&MovingPitchNote, &mut Transform, &mut Sprite)>()
+        .iter_mut(world)
+    {
+        let i = note.pitch as f32;
+        let spacing = if overlap { 15.0 } else { 130.0 };
+        transform.translation.x =
+            (i - (count as f32 - 1.0) * 0.5) * spacing + 5.0 * (elapsed * 3.0 + i * 0.2).sin();
+        sprite.color = Color::linear_rgba(
+            0.0,
+            0.0,
+            0.0,
+            0.65 + i * 0.02 + 0.02 * (elapsed * 2.0 + i).sin(),
+        );
+    }
+    world.resource_mut::<CostProfile>().frame_began = Instant::now();
+}
+
+fn profile_compositor_start(mut profile: ResMut<CostProfile>) {
+    profile.compositor_began = Instant::now();
+}
+fn profile_compositor_end(mut profile: ResMut<CostProfile>) {
+    if profile.began.elapsed() >= Duration::from_secs(1) && profile.case < COST_CASES.len() {
+        let ms = profile.compositor_began.elapsed().as_secs_f64() * 1000.0;
+        profile.compositor_ms.push(ms);
+    }
+}
+fn profile_finish_frame(time: Res<Time<Real>>, mut profile: ResMut<CostProfile>) {
+    if profile.began.elapsed() >= Duration::from_secs(1) && profile.case < COST_CASES.len() {
+        let ms = profile.frame_began.elapsed().as_secs_f64() * 1000.0;
+        profile.main_ms.push(ms);
+        profile.frame_ms.push(time.delta_secs_f64() * 1000.0);
+    }
+}
+
+#[test]
+#[ignore = "isolates native background cost; requires display/GPU"]
+fn native_background_cost_profile() {
+    let now = Instant::now();
+    let mut app = App::new();
+    app.insert_resource(ClearColor(Color::BLACK))
+        .insert_resource(WinitSettings::continuous())
+        .insert_resource(CostProfile {
+            case: 0,
+            began: now,
+            frame_began: now,
+            compositor_began: now,
+            frame_ms: Vec::new(),
+            main_ms: Vec::new(),
+            compositor_ms: Vec::new(),
+        })
+        .add_plugins((
+            DefaultPlugins
+                .build()
+                .disable::<bevy::pbr::PbrPlugin>()
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Oscili background performance".into(),
+                        resolution: (1280, 720).into(),
+                        resize_constraints: WindowResizeConstraints {
+                            min_width: 1280.0,
+                            max_width: 1280.0,
+                            min_height: 720.0,
+                            max_height: 720.0,
+                        },
+                        present_mode: PresentMode::AutoNoVsync,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(WinitPlugin {
+                    run_on_any_thread: true,
+                }),
+            EguiPlugin::default(),
+            VisualSettingsPlugin,
+            SceneBloomPlugin,
+            super::BackgroundRenderPlugin,
+        ))
+        .init_resource::<ScenePalette>()
+        .init_schedule(EguiPrimaryContextPass)
+        .add_systems(First, profile_sources)
+        .add_systems(
+            Update,
+            (
+                profile_compositor_start,
+                super::composite_moving_notes,
+                profile_compositor_end,
+            )
+                .chain(),
+        )
+        .add_systems(Last, profile_finish_frame);
+    crate::configure_frame_schedules(&mut app);
+    assert!(app.run().is_success());
 }

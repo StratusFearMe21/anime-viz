@@ -489,8 +489,8 @@ uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_s
 The default idle scene shows the dancer against a black background.
 
 Background notes are moving pitch regions. Turn off **Settings → Background →
-Enable background note segments** to hide them; their travel clocks continue while
-hidden, so re-enabling reveals active notes at their current positions.
+Enable background note segments** to stop spawning new regions. Existing regions
+finish their travel and fade normally; re-enabling applies to future notes.
 
 The 12 source regions are ordered **C, C♯, D, D♯, E, F, F♯, G, G♯, A, A♯, B**.
 Landscape and square windows use vertical strips ordered left to right. Automatic
@@ -722,20 +722,20 @@ of the incoming/outgoing triangle toggles. Diamonds expand from **16 px** to
 **(window width + height) / 2 + 24 px**, using **CircularOut** easing over
 **3.4 musical beats**. Their duration, easing, starting radius, end fraction and
 edge margin are editable. They share the **Triangle / diamond stroke** control
-and the note's track color and velocity brightness. Hiding diamonds preserves
-their timing; re-enabling reveals active diamonds at their current expansion.
+and the note's track color and velocity brightness. Disabled diamonds do not spawn.
+Existing diamonds finish normally; re-enabling applies to future note onsets.
 They freeze on pause, finish after audio completion and clear on seek or song replacement.
 
 **Settings → Note shapes → Enable triangles** and **Enable outgoing triangles**
-control the two phases independently; both default to enabled. Turning off
-triangles hides their incoming flight while outgoing animations still start at
-each note's onset. Turning off outgoing triangles hides the phase after onset.
-Hidden phases keep their timing, so re-enabling shows any still-active shapes at
-their current progress. Bass circles
+control spawning for the two phases independently; both default to enabled.
+Turning off triangles skips new incoming flights while enabled outgoing animations
+still start at each note's onset, without an invisible incoming entity. Turning off
+outgoing triangles skips new outgoing phases at onset. Existing phases finish normally,
+and re-enabling applies to future launches or onsets. Bass circles
 and all drum shapes have a separate **Enable bass rings** toggle in the same
-category, including triangular drum outlines. It defaults to enabled; hidden
-bass/drum outlines keep expanding and expire normally. Re-enabling reveals any
-still-active outlines at their current progress. Dancer bass flashes continue independently.
+category, including triangular drum outlines. It defaults to enabled; turning it off
+skips new bass/drum outlines while existing ones finish normally. Re-enabling applies
+to future hits. Dancer bass flashes continue independently.
 
 During `process`, [`tools/track_beats.py`](tools/track_beats.py) runs Beat This!'s
 `final0` model on the full, untrimmed audio. Its DBN postprocessor decodes a beat
@@ -938,12 +938,14 @@ resolution changes. Tapering bass/drum widths, colors and absolute fade opacity
 update material uniforms. Outline synchronization skips unchanged notes, and
 diamonds retain their RGB until the palette, track blend or settings change.
 
-The background compositor reuses scratch buffers, caches its short-edge bands
-until the viewport or edge coverage changes, and converts the shared source color
-to Oklab once per update. Region sprites are pooled: surplus sprites stay hidden
-for reuse, retaining the session's peak region count instead of repeatedly
-spawning and despawning them. Seeking, hiding the background and finishing notes
-still remove their visible regions immediately.
+The background compositor sweeps note overlaps on the CPU and renders the resulting
+spans in one instanced draw. Each span uses one procedural quad and a 16-byte
+instance record. A vertex/fragment shader calculates the existing stepped short-end
+brightness profile and Oklab color, replacing up to 129 band sprites per span.
+Scratch vectors and GPU buffers retain their capacity; unchanged frames reuse the
+uploaded spans and uniforms. Seeking and finished notes clear the active instance
+count, so retained buffer capacity cannot leave stale artwork. Disabling background
+spawning lets existing notes finish.
 
 Before the camera passes, a shader-free window clear keeps Vulkan presentation
 valid while Bevy 0.20's output pipelines compile at startup or after resizing.
@@ -981,15 +983,23 @@ through expansion and width edits, verifies widening triangles, nose inversion a
 checks tessellation reuse, and captures bloom
 and portrait resizing under a temporary `oscili-note-meshes-*` directory.
 
-For deterministic background-pool and diamond-color captures, run
+For deterministic background shader and diamond color captures, run
 `background::visual_regression::native_pool_and_color_cache_reference_frames`
 with the same nightly flags and `-- --ignored --exact --nocapture`.
 Set `OSCILI_VISUAL_CAPTURE_DIR` to choose the output directory. Its 25 frames
 freeze the source clock and omit the toolbar while exercising dense/sparse note
-reuse, clearing, live palette and edge edits, portrait resizing, hidden/revealed
-diamonds, completion, a temporary primary-window gap, and 0%/50%/100% bloom.
+reuse, clearing, live palette and edge edits, portrait resizing, note-spawn toggles,
+diamond colors, completion, a temporary primary-window gap, and 0%/50%/100% bloom.
+It also checks that spans share one draw and frozen frames do not upload buffers again.
 The same harness can capture the original source for a full pixel comparison
 using the same GPU, display backend and scale.
+
+`background::visual_regression::native_background_cost_profile` isolates background
+cost at 1280×720 with empty, single-note, overlapping and separate-note scenes,
+edge brightness on/off, and bloom on/off. Run it with the same nightly flags and
+`-- --ignored --exact --nocapture`. It reports active instances, average FPS,
+frame time, main schedule time and compositor time. Compare runs on the same GPU
+and display backend; the test excludes a one-second warmup for each scene.
 
 ## Outline dancer
 

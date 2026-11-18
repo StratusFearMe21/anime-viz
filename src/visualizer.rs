@@ -1,5 +1,7 @@
 //! Geometric note visuals, animated against the same clock as audio playback.
 
+use std::collections::VecDeque;
+
 use bevy::{
     camera::visibility::RenderLayers, ecs::system::SystemParam, gizmos::config::GizmoConfigGroup,
     prelude::*, window::PrimaryWindow,
@@ -502,11 +504,16 @@ fn sync_scene(
 struct TriangleLaunchSequence {
     song: Option<Entity>,
     from_right: bool,
+    // Outgoing-only notes wait for their onset without creating render entities.
+    pending: VecDeque<(MidiNoteEvent, bool)>,
 }
 
 fn spawn_geometry(
     mut commands: Commands,
-    mut approaches: MessageReader<MidiNoteApproachEvent>,
+    messages: (
+        MessageReader<MidiNoteApproachEvent>,
+        MessageReader<MidiSeekEvent>,
+    ),
     players: Query<&MidiPlayback>,
     palette: Res<ScenePalette>,
     settings: Option<Res<VisualSettings>>,
@@ -514,24 +521,14 @@ fn spawn_geometry(
     targets: NoteTargets,
 ) {
     let settings = settings.as_deref().cloned().unwrap_or_default();
-    for approach in approaches.read() {
-        let note = approach.0;
-        if is_bass_with(&note, settings.shapes.bass_cutoff) {
-            continue;
+    let (mut approaches, mut seeks) = messages;
+    for seek in seeks.read() {
+        if launches.song == Some(seek.song) {
+            launches.pending.clear();
         }
-        let Ok(player) = players.get(note.song) else {
-            continue;
-        };
-        let Some(clock) = player.position_seconds() else {
-            continue;
-        };
+    }
+    let mut spawn = |note: MidiNoteEvent, from_right, phase, player: &MidiPlayback, clock| {
         let blend = TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN));
-        if launches.song != Some(note.song) {
-            launches.song = Some(note.song);
-            launches.from_right = false;
-        }
-        let from_right = launches.from_right;
-        launches.from_right = !from_right;
         let beat_clock = player.visual_beat_clock();
         let target = TriangleTarget(targets.at(note.seconds, &beat_clock));
         commands.spawn((
@@ -549,12 +546,55 @@ fn spawn_geometry(
                     note.velocity,
                     &settings.palettes,
                 ),
-                phase: GeometryPhase::Triangle,
+                phase,
             },
             blend,
             beat_clock,
             target,
         ));
+    };
+    for approach in approaches.read() {
+        let note = approach.0;
+        if is_bass_with(&note, settings.shapes.bass_cutoff) {
+            continue;
+        }
+        let Ok(player) = players.get(note.song) else {
+            continue;
+        };
+        let Some(clock) = player.position_seconds() else {
+            continue;
+        };
+        if launches.song != Some(note.song) {
+            launches.song = Some(note.song);
+            launches.from_right = false;
+            launches.pending.clear();
+        }
+        let from_right = launches.from_right;
+        launches.from_right = !from_right;
+        if clock >= note.seconds {
+            if settings.shapes.outgoing_enabled {
+                spawn(note, from_right, GeometryPhase::Outgoing, player, clock);
+            }
+        } else if settings.shapes.triangles_enabled {
+            spawn(note, from_right, GeometryPhase::Triangle, player, clock);
+        } else {
+            launches.pending.push_back((note, from_right));
+        }
+    }
+    for _ in 0..launches.pending.len() {
+        let (note, from_right) = launches.pending.pop_front().unwrap();
+        let Ok(player) = players.get(note.song) else {
+            continue;
+        };
+        if let Some(clock) = player.position_seconds()
+            && clock >= note.seconds
+        {
+            if settings.shapes.outgoing_enabled {
+                spawn(note, from_right, GeometryPhase::Outgoing, player, clock);
+            }
+        } else {
+            launches.pending.push_back((note, from_right));
+        }
     }
 }
 
@@ -567,6 +607,10 @@ fn spawn_bass_rings(
     targets: NoteTargets,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
+    if !settings.shapes.bass_rings_enabled {
+        hits.clear();
+        return;
+    }
     for note in hits.read() {
         if note.kind != NoteKind::On || !is_bass_with(note, settings.shapes.bass_cutoff) {
             continue;
@@ -584,11 +628,6 @@ fn spawn_bass_rings(
         let blend = TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN));
         let color =
             palette.note_color_with(blend.value(&settings), note.velocity, &settings.palettes);
-        let color = color.with_alpha(if settings.shapes.bass_rings_enabled {
-            1.0
-        } else {
-            0.0
-        });
         let shape = BassShape::for_note(note);
         let (kind, rotation) = if note.channel == DRUM_CHANNEL {
             (
@@ -633,6 +672,10 @@ fn spawn_diamonds(
     settings: Res<VisualSettings>,
     palette: Res<ScenePalette>,
 ) {
+    if !settings.shapes.diamonds_enabled {
+        hits.clear();
+        return;
+    }
     for note in hits.read() {
         if note.kind != NoteKind::On || is_bass_with(note, settings.shapes.bass_cutoff) {
             continue;
@@ -640,8 +683,6 @@ fn spawn_diamonds(
         let Ok(player) = players.get(note.song) else {
             continue;
         };
-        // Hidden diamonds retain their musical phase so enabling them mid-note
-        // reveals the current expansion, just like the triangle visibility controls.
         let blend = TrackBlend(player.track_blend_option(note.track).unwrap_or(f32::NAN));
         commands.spawn((
             Name::new(format!(
@@ -835,11 +876,7 @@ fn animate_diamonds(
             resolution: 0,
             width: settings.triangle_stroke_width,
             tessellation_width: None,
-            color: pulse.color.with_alpha(if settings.shapes.diamonds_enabled {
-                1.0
-            } else {
-                0.0
-            }),
+            color: pulse.color,
         };
         if *outline != next {
             *outline = next;
@@ -887,6 +924,10 @@ fn animate_geometry(
             transform.rotation = Quat::from_rotation_z((destination - edge).to_angle());
             transform.scale = Vec3::splat(triangle_size(&shape.note, &settings.shapes));
         } else {
+            if shape.phase == GeometryPhase::Triangle && !settings.shapes.outgoing_enabled {
+                commands.entity(entity).try_despawn();
+                continue;
+            }
             shape.phase = GeometryPhase::Outgoing;
             let age = beat_clock.elapsed_beats(shape.note.seconds, shape.clock);
             let flight = timing.0.get_or_insert_with(|| OutgoingFlight {
@@ -947,12 +988,6 @@ fn animate_bass(
             commands.entity(entity).try_despawn();
             continue;
         }
-        // Visibility must not affect the lifetime: hidden rings still expand and expire.
-        let opacity = if settings.shapes.bass_rings_enabled {
-            opacity
-        } else {
-            0.0
-        };
         transform.scale = Vec3::new(radius, radius, 1.0);
         geometry.resolution = settings.shapes.circle_resolution;
         let next = NoteOutline {
@@ -1023,10 +1058,9 @@ fn update_note_outlines(
     settings: Res<VisualSettings>,
 ) {
     for (shape, mut outline, timing, beat_clock) in &mut shapes {
-        let (geometry, visible, width, tessellation_width) = match shape.phase {
+        let (geometry, width, tessellation_width) = match shape.phase {
             GeometryPhase::Triangle => (
                 OutlineShape::ApproachTriangle,
-                settings.shapes.triangles_enabled,
                 settings.triangle_stroke_width,
                 None,
             ),
@@ -1038,7 +1072,6 @@ fn update_note_outlines(
                 let travel = settings.shapes.outgoing_movement_curve.sample(progress);
                 (
                     OutlineShape::OutgoingTriangle,
-                    settings.shapes.outgoing_enabled,
                     settings
                         .shapes
                         .outgoing_start_stroke_width
@@ -1052,10 +1085,7 @@ fn update_note_outlines(
             resolution: 0,
             width,
             tessellation_width,
-            color: shape
-                .color
-                .to_linear()
-                .with_alpha(if visible { 1.0 } else { 0.0 }),
+            color: shape.color.to_linear(),
         };
         if *outline != next {
             *outline = next;
@@ -1083,6 +1113,10 @@ mod tests {
         let mut playback = MidiPlayback::new(default());
         playback.set_test_position(0.25);
         let song = app.world_mut().spawn(playback).id();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = true;
         app.world_mut().write_message(MidiNoteEvent {
             song,
             velocity: 73,
@@ -1109,17 +1143,12 @@ mod tests {
                 pulse.note.velocity,
                 &settings.palettes,
             )
-            .to_linear()
-            .with_alpha(if settings.shapes.diamonds_enabled {
-                1.0
-            } else {
-                0.0
-            });
+            .to_linear();
         assert_eq!(world.get::<NoteOutline>(diamond).unwrap().color, expected);
     }
 
     #[test]
-    fn diamond_color_edits_apply_while_hidden_paused_and_after_completion() {
+    fn diamond_color_edits_apply_with_spawning_disabled_paused_and_after_completion() {
         let (mut app, song, _, diamond) = cached_diamond_app();
         app.world_mut()
             .get_mut::<MidiPlayback>(song)
@@ -1196,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn diamonds_default_hidden_follow_the_note_clock_and_toggle_without_restarting() {
+    fn diamonds_skip_disabled_onsets_and_existing_diamonds_finish_after_disabling() {
         use crate::midi::MidiSequence;
 
         let mut app = App::new();
@@ -1253,6 +1282,28 @@ mod tests {
             app.world_mut().write_message(event);
         }
         app.update();
+        assert!(
+            app.world_mut()
+                .query::<&DiamondPulse>()
+                .iter(app.world())
+                .next()
+                .is_none()
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .diamonds_enabled = true;
+        app.update();
+        assert!(
+            app.world_mut()
+                .query::<&DiamondPulse>()
+                .iter(app.world())
+                .next()
+                .is_none(),
+            "enabling does not replay skipped onsets"
+        );
+        app.world_mut().write_message(hit);
+        app.update();
         let diamond = app
             .world_mut()
             .query_filtered::<Entity, With<DiamondPulse>>()
@@ -1264,7 +1315,7 @@ mod tests {
         assert_eq!(transform.scale, Vec3::splat(16.0));
         let outline = app.world().get::<NoteOutline>(diamond).unwrap();
         assert_eq!(outline.shape, OutlineShape::NoteDiamond);
-        assert_eq!(outline.color.alpha, 0.0);
+        assert_eq!(outline.color.alpha, 1.0);
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
@@ -1299,7 +1350,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().get::<NoteOutline>(diamond).unwrap().color.alpha,
-            0.0
+            1.0
         );
         // Appearance edits apply live while the captured 3.4-beat lifetime stays fixed.
         {
@@ -1334,7 +1385,7 @@ mod tests {
             3.4
         );
 
-        // Hidden diamonds expire after completion through the retained 90 BPM tail.
+        // Existing diamonds finish through the retained 90 BPM tail while spawning is disabled.
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
@@ -1360,6 +1411,7 @@ mod tests {
             .init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
             .add_message::<MidiNoteApproachEvent>()
+            .add_message::<MidiSeekEvent>()
             .add_message::<MidiNoteEvent>()
             .add_systems(
                 Update,
@@ -1668,122 +1720,251 @@ mod tests {
     }
 
     #[test]
-    fn incoming_and_outgoing_visibility_are_independent_and_preserve_note_lifetimes() {
+    fn disabled_shapes_skip_spawning_and_triangle_phases_remain_independent() {
+        for incoming in [false, true] {
+            for outgoing in [false, true] {
+                let mut app = App::new();
+                app.init_resource::<Time<Real>>()
+                    .init_resource::<VisualSettings>()
+                    .init_resource::<ScenePalette>()
+                    .add_message::<MidiNoteApproachEvent>()
+                    .add_message::<MidiSeekEvent>()
+                    .add_message::<MidiNoteEvent>()
+                    .add_systems(
+                        Update,
+                        (
+                            spawn_geometry,
+                            spawn_bass_rings,
+                            spawn_diamonds,
+                            animate_geometry,
+                            animate_bass,
+                            animate_diamonds,
+                            update_note_outlines,
+                        )
+                            .chain(),
+                    );
+                app.world_mut().spawn((Window::default(), PrimaryWindow));
+                let mut playback = MidiPlayback::new(default());
+                playback.set_test_position(0.0);
+                let song = app.world_mut().spawn(playback).id();
+                let hit = MidiNoteEvent {
+                    song,
+                    seconds: 0.5,
+                    approach_seconds: 0.0,
+                    ..note(60, 0)
+                };
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.shapes.triangles_enabled = incoming;
+                    settings.shapes.outgoing_enabled = outgoing;
+                    settings.shapes.bass_rings_enabled = false;
+                    settings.shapes.diamonds_enabled = false;
+                }
+                app.world_mut().write_message(MidiNoteApproachEvent(hit));
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteOutline>()
+                        .iter(app.world())
+                        .count(),
+                    usize::from(incoming),
+                    "disabled approaches must not create render entities"
+                );
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(0.5);
+                for event in [
+                    hit,
+                    MidiNoteEvent { key: 36, ..hit },
+                    MidiNoteEvent {
+                        channel: DRUM_CHANNEL,
+                        ..hit
+                    },
+                ] {
+                    app.world_mut().write_message(event);
+                }
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteOutline>()
+                        .iter(app.world())
+                        .count(),
+                    usize::from(outgoing),
+                    "only the enabled outgoing phase may spawn at onset"
+                );
+                for shape in app.world_mut().query::<&NoteGeometry>().iter(app.world()) {
+                    assert_eq!(shape.phase, GeometryPhase::Outgoing);
+                }
+                // Re-enabling does not recreate old notes. Only new onsets spawn.
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.shapes.triangles_enabled = true;
+                    settings.shapes.outgoing_enabled = true;
+                    settings.shapes.bass_rings_enabled = true;
+                    settings.shapes.diamonds_enabled = true;
+                }
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteOutline>()
+                        .iter(app.world())
+                        .count(),
+                    usize::from(outgoing)
+                );
+                let next = MidiNoteEvent {
+                    seconds: 1.0,
+                    approach_seconds: 0.5,
+                    ..hit
+                };
+                app.world_mut().write_message(MidiNoteApproachEvent(next));
+                for event in [
+                    hit,
+                    MidiNoteEvent { key: 36, ..hit },
+                    MidiNoteEvent {
+                        channel: DRUM_CHANNEL,
+                        ..hit
+                    },
+                ] {
+                    app.world_mut().write_message(event);
+                }
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteGeometry>()
+                        .iter(app.world())
+                        .count(),
+                    usize::from(outgoing) + 1
+                );
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&BassPulse>()
+                        .iter(app.world())
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&DiamondPulse>()
+                        .iter(app.world())
+                        .count(),
+                    1
+                );
+                // Disabling leaves existing artwork visible, with its original lifetime.
+                {
+                    let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+                    settings.shapes.triangles_enabled = false;
+                    settings.shapes.outgoing_enabled = false;
+                    settings.shapes.bass_rings_enabled = false;
+                    settings.shapes.diamonds_enabled = false;
+                }
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteGeometry>()
+                        .iter(app.world())
+                        .count(),
+                    usize::from(outgoing) + 1
+                );
+                assert!(
+                    app.world_mut()
+                        .query::<&NoteOutline>()
+                        .iter(app.world())
+                        .all(|outline| outline.color.alpha > 0.0)
+                );
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(1.0);
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteGeometry>()
+                        .iter(app.world())
+                        .count(),
+                    usize::from(outgoing),
+                    "the existing approach finishes without starting a disabled outgoing phase"
+                );
+                app.world_mut()
+                    .get_mut::<MidiPlayback>(song)
+                    .unwrap()
+                    .set_test_position(10.0);
+                app.update();
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&NoteOutline>()
+                        .iter(app.world())
+                        .count(),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outgoing_only_launches_follow_onset_toggles_and_clear_pending_notes_on_seek() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
             .add_message::<MidiNoteApproachEvent>()
-            .add_message::<MidiNoteEvent>()
-            .add_systems(
-                Update,
-                (
-                    spawn_geometry,
-                    spawn_bass_rings,
-                    animate_geometry,
-                    update_note_outlines,
-                )
-                    .chain(),
-            );
+            .add_message::<MidiSeekEvent>()
+            .add_systems(Update, (spawn_geometry, animate_geometry).chain());
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         let mut playback = MidiPlayback::new(default());
-        playback.schedule_start(0.0);
+        playback.set_test_position(0.0);
         let song = app.world_mut().spawn(playback).id();
-        let triangle = MidiNoteEvent {
+        {
+            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
+            settings.shapes.triangles_enabled = false;
+            settings.shapes.outgoing_enabled = false;
+        }
+        let hit = MidiNoteEvent {
             song,
             seconds: 0.5,
             approach_seconds: 0.0,
             ..note(60, 0)
         };
-        let line = MidiNoteEvent {
-            seconds: 0.0,
-            approach_seconds: -0.5,
-            ..triangle
-        };
-        let counts = |app: &mut App| {
-            let world = app.world_mut();
-            (
-                world.query::<&NoteGeometry>().iter(world).count(),
-                world.query::<&BassPulse>().iter(world).count(),
-            )
-        };
-        let drawn_vertices = |app: &mut App| {
-            let world = app.world_mut();
-            let mut query = world.query_filtered::<&NoteOutline, With<NoteGeometry>>();
-            query
-                .iter(world)
-                .filter(|outline| outline.color.alpha > 0.0)
-                .map(|outline| match outline.shape {
-                    OutlineShape::ApproachTriangle => 4,
-                    OutlineShape::OutgoingTriangle => 4,
-                    _ => panic!("unexpected melodic shape"),
-                })
-                .sum::<usize>()
-        };
-
-        for note in [triangle, line] {
-            app.world_mut().write_message(MidiNoteApproachEvent(note));
-        }
+        app.world_mut().write_message(MidiNoteApproachEvent(hit));
         app.update();
-        assert_eq!(counts(&mut app), (2, 0));
-        assert_eq!(drawn_vertices(&mut app), 8); // Two closed triangle outlines.
-
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
-            .triangles_enabled = false;
-        app.update();
-        assert_eq!(counts(&mut app), (2, 0));
-        assert_eq!(drawn_vertices(&mut app), 4);
-
-        // Approaches received while triangles are hidden still produce lines.
-        for note in [triangle, line] {
-            app.world_mut().write_message(MidiNoteApproachEvent(note));
-        }
-        for (key, channel) in [(36, 0), (60, DRUM_CHANNEL)] {
-            app.world_mut().write_message(MidiNoteEvent {
-                song,
-                ..note(key, channel)
-            });
-        }
-        app.update();
-        assert_eq!(counts(&mut app), (4, 2));
-        assert_eq!(drawn_vertices(&mut app), 8);
-
-        {
-            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
-            settings.shapes.triangles_enabled = true;
-            settings.shapes.outgoing_enabled = false;
-        }
-        app.update();
-        assert_eq!(drawn_vertices(&mut app), 8);
+            .outgoing_enabled = true;
         app.world_mut()
-            .resource_mut::<VisualSettings>()
-            .shapes
-            .triangles_enabled = false;
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(0.5);
         app.update();
-        assert_eq!(drawn_vertices(&mut app), 0);
-        assert_eq!(counts(&mut app), (4, 2));
-        {
-            let mut settings = app.world_mut().resource_mut::<VisualSettings>();
-            settings.shapes.triangles_enabled = true;
-            settings.shapes.outgoing_enabled = true;
-        }
-        app.update();
-        assert_eq!(drawn_vertices(&mut app), 16);
-
-        // Hidden phases still expire rather than accumulating invisible entities.
+        let first = app
+            .world_mut()
+            .query::<&NoteGeometry>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(first.phase, GeometryPhase::Outgoing);
+        assert!(!first.from_right);
         app.world_mut()
-            .resource_mut::<VisualSettings>()
-            .shapes
-            .outgoing_enabled = false;
-        app.world_mut().despawn(song);
-        app.world_mut()
-            .resource_mut::<Time<Real>>()
-            .advance_by(Duration::from_secs_f64(2.0));
+            .write_message(MidiNoteApproachEvent(MidiNoteEvent {
+                seconds: 1.0,
+                approach_seconds: 0.5,
+                ..hit
+            }));
         app.update();
-        assert_eq!(counts(&mut app), (0, 2));
-        assert_eq!(drawn_vertices(&mut app), 0);
+        app.world_mut()
+            .write_message(MidiSeekEvent { song, seconds: 2.0 });
+        app.world_mut()
+            .get_mut::<MidiPlayback>(song)
+            .unwrap()
+            .set_test_position(2.0);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&NoteGeometry>()
+                .iter(app.world())
+                .count(),
+            1,
+            "seeking drops queued outgoing-only notes instead of spawning skipped notes"
+        );
     }
 
     #[test]
@@ -2032,6 +2213,7 @@ mod tests {
             .init_resource::<VisualSettings>()
             .init_resource::<ScenePalette>()
             .add_message::<MidiNoteApproachEvent>()
+            .add_message::<MidiSeekEvent>()
             .add_systems(Update, (spawn_geometry, animate_geometry).chain());
         app.world_mut()
             .resource_mut::<VisualSettings>()
@@ -2189,6 +2371,7 @@ mod tests {
                 .insert_resource(palette)
                 .init_resource::<VisualSettings>()
                 .add_message::<MidiNoteApproachEvent>()
+                .add_message::<MidiSeekEvent>()
                 .add_message::<MidiNoteEvent>()
                 .add_systems(Update, (spawn_geometry, spawn_bass_rings).chain());
             let sequence = MidiSequence {
@@ -2458,6 +2641,7 @@ mod tests {
                     .insert_resource(clip)
                     .insert_resource(displayed)
                     .add_message::<MidiNoteApproachEvent>()
+                    .add_message::<MidiSeekEvent>()
                     .add_message::<MidiNoteEvent>()
                     .add_systems(
                         Update,

@@ -89,6 +89,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Beat This!/SongFormer analysis and merge orchestration |
 | `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
+| `src/background/render.rs`, `src/background/background.wesl` | Shared span instance buffers, one background draw, procedural quad expansion and stepped Oklab edge shading |
 | `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
 | `src/playback_clock.rs` | Shared source-song clock: audio-corrected Bevy elapsed time for playback, exact frame time for export |
 | `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
@@ -549,9 +550,10 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   bands covering `background.edge_coverage` percent of the note in total,
   divided evenly between both short ends (default 50, UI 0–100;
   Edge brightness coverage). Apply coverage live; zero disables the effect and
-  100 makes the falloffs meet at the center. Use up to 64 equal bands per end,
-  reducing the count for bands narrower than 64 logical pixels. Reuse colors
-  across the symmetric ends. Add the edge boost to the overlap boost before Oklab conversion
+  100 makes the falloffs meet at the center. The fragment shader reproduces up to
+  64 equal constant-color bands per end, reducing the count when an entire end
+  band is narrower than 64 logical pixels. No per-band geometry is created.
+  Add the edge boost to the overlap boost before Oklab conversion
   and clipping; preserve each span's combined fade opacity. Do not brighten the
   long sides or create bright edges at pitch-axis overlap/viewport cuts.
   Overlap source colors are independent of the actual background (default
@@ -562,17 +564,20 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   Since all notes share a color and fill the cross axis, sweep their clipped
   pitch-axis interval edges for alpha coverage. Maintain an active alpha multiset
   and sum log transmissions to avoid product underflow. Compute each span's
-  composite color and opacity, subdivide each span across the common short-end
-  profile, and reuse non-overlapping `BackgroundRegion` sprites on
-  layer 2. Preserve the existing HDR cameras, MSAA, foreground and bloom wiring.
-  Retain compositor vector capacity between updates and cache short-edge bands
-  by cross-viewport size and effective edge coverage. Convert the shared source
-  color to Oklab once per compositor update. Keep surplus region sprites hidden
-  in a pool at the session's peak count; reveal and overwrite them when reused.
-  Track pooled entity IDs so updates visit active and newly retired tiles rather
-  than scanning the entire hidden reserve. Replace stale IDs if needed.
-  Hide all unused regions on seek, completion or background disablement, without
-  leaving stale artwork. Source moving-note entities retain their own lifetimes.
+  overlap and opacity on the CPU, then publish one 16-byte Vec4 instance per
+  non-overlapping span (start, end, layers, opacity) in `BackgroundFrame`.
+  `BackgroundRenderPlugin` queues one procedural instanced triangle-strip draw in
+  the existing `Transparent2d` phase, only for views including layer 2. Preserve
+  the existing HDR cameras, MSAA, foreground and bloom wiring. Do not create
+  per-band sprite entities, meshes, materials or draw calls. The vertex shader
+  projects each span and the fragment shader evaluates the common short-end
+  profile, retaining linear RGB output, gamut clipping and white saturation.
+  Retain scratch and instance vector capacity. Cache source Oklab until its color
+  changes, grow the GPU instance buffer geometrically, and upload instance/uniform
+  data only when changed. Empty frames queue no background draw, regardless of
+  retained buffer capacity. Clear active instances on seek or when source notes
+  finish, including through missing primary windows and live layout edits.
+  Source moving-note entities retain their own lifetimes.
   Each region spans the full cross-viewport dimension and one-twelfth of the
   pitch-axis dimension. It starts at its pitch region and reaches a fully
   offscreen position after its original MIDI duration multiplied by
@@ -584,8 +589,9 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   portrait, and F♯–B move left/down. Resizing or changing layout preserves phase.
   Follow the audio source, freeze during pauses, finish after completion using the
   retained playback speed, and clear on replacement or seek. The Background
-  visibility toggle hides notes while their clocks keep running; re-enabling
-  reveals notes at their current positions and fade phases.
+  enable toggle prevents new moving notes from spawning. Consume skipped messages;
+  re-enabling applies to future notes. Existing regions finish their travel and fade
+  normally, including while spawning is disabled.
 - `ScenePalette` identifies the ten editable trios in `VisualSettings.palettes`: Neon, Aurora,
   Electric, Sunset, Arcade, Tropical, Jewel, Candy, Cosmic, and Flame & ice.
   Each newly loaded song entity shuffles all ten once, starts at the shuffled
@@ -683,7 +689,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   including simultaneous and repeated pitches. `TriangleLaunchSequence` starts
   left on each new song entity and preserves its next side across segments,
   pause/resume, speed changes and seeks. Skipped bass/drum or invalid-song
-  approaches do not advance it; hidden triangle phases still consume turns.
+  approaches do not advance it; disabled triangle phases still consume turns.
   Capture `NoteGeometry.from_right` and `edge_percentile` at spawn. Position uses the
   full SongFormer region's note-on pitch percentile, shared by both halves and
   including bass and drums. Precompute one 128-key percentile table per region
@@ -720,8 +726,12 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   Retain the captured heading and initial size through resizing. Arrival is
   resolved on render frames. NoteOff does not cancel outgoing animation.
   `VisualSettings.shapes.triangles_enabled` and `outgoing_enabled` both default
-  true and control the incoming/outgoing drawings independently. Hidden phases
-  keep animating and expiring; re-enabling reveals their current progress.
+  true and control incoming/outgoing spawning independently. Disabled incoming
+  phases create no render entities. Queue only note/side data until onset so an
+  enabled outgoing phase can spawn independently; clear this queue on seek,
+  replacement or song removal. Check the outgoing toggle at onset, including
+  incoming-to-outgoing transitions. Existing phases finish normally after disabling;
+  re-enabling applies to future launches/onsets, without replaying skipped notes.
   Bass circles and all drum outlines continue independently.
 - Outgoing triangles use independent `shapes.outgoing_growth_curve` and
   `outgoing_movement_curve`, both defaulting to `CircularOut`. The same growth
@@ -753,7 +763,8 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 - Non-bass, non-drum NoteOn messages also spawn independent centered diamonds
   (`DiamondPulse`, `OutlineShape::NoteDiamond`), restoring the center-hit effect
   from commit `8fd968b`. `shapes.diamonds_enabled` defaults false and is controlled
-  by Settings → Note shapes → Enable diamonds. Incoming/outgoing visibility
+  by Settings → Note shapes → Enable diamonds. Disabled diamonds do not spawn;
+  consume skipped note messages. Incoming/outgoing spawning
   does not affect diamonds. Retain `TrackBlend` and `VisualBeatClock`; use the
   current palette and original velocity, and share `triangle_stroke_width`.
   Restore the closed unit outline `[Y, X, -Y, -X]`, identity rotation and radius
@@ -761,11 +772,12 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   `max(start, (width + height) * diamond_end_factor + diamond_margin)` (0.5, 24px).
   Capture `diamond_expansion_beats` (3.4) at onset; apply
   `diamond_expansion_curve` (`CircularOut`) and sizing edits live. Retire by
-  elapsed musical beats, including while hidden. Follow the audio source, freeze on
-  pause, retain the tempo map and playback speed after completion, and clear as
+  elapsed musical beats, including after spawning is disabled. Follow the audio
+  source, freeze on pause, retain the tempo map and playback speed after completion, and clear as
   `TransientGeometry` on seek/replacement. Category/global reset disables diamonds.
   Cache diamond linear RGB at spawn and refresh it on palette, settings or
-  captured track-blend changes, including while hidden and after completion.
+  captured track-blend changes, including while spawning is disabled and after
+  completion.
   Refresh RGB before guarding on the primary window: change ticks must not be
   lost if the window is temporarily absent.
 - Incoming triangles, diamonds, bass circles and drum outlines use cached closed Lyon
@@ -972,12 +984,13 @@ rotation, color and alpha.
 
 `background.enabled`, `dancer.enabled` and `shapes.bass_rings_enabled` default to
 true, with Settings checkboxes in Background, Dancer and Note shapes respectively.
-These control drawing only: keep background travel clocks, dancer clocks/bass flashes
-and bass/drum expansion/lifetimes running while hidden. Re-enabling reveals active
-visuals at their current progress. Background visibility includes moving regions;
-the bass-ring toggle includes every drum outline and does not disable dancer flashes.
-Hide note outlines with zero material alpha while checking expiry using their
-natural opacity; retain the same cached mesh and musical lifetime while hidden.
+The background and bass-ring toggles prevent new note entities from spawning;
+consume skipped messages and allow existing visuals to finish normally. Re-enabling
+applies to future note onsets, without recreating skipped visuals. The bass-ring
+toggle includes every drum outline and does not disable dancer flashes. The dancer
+toggle skips drawing its gizmos while its clocks, bass flashes and beat target stay
+in sync, so re-enabling resumes at the current pose. Do not use zero material alpha
+to hide disabled note categories or create render assets for skipped notes.
 Category and global resets restore the corresponding flags.
 
 Settings → Dancer controls `VisualSettings.dancer.full_outline`. Resetting
@@ -1241,14 +1254,21 @@ unless `OSCILI_RENDER_SMOKE_DIR` is set.
 Unit tests alone do not submit GPU passes or validate audible synchronization.
 `background::visual_regression::native_pool_and_color_cache_reference_frames`
 captures 25 fixed-phase native frames with a frozen source clock and no toolbar.
-Set `OSCILI_VISUAL_CAPTURE_DIR` to retain them. It exercises dense-to-sparse pool
-reuse, clearing, palette/coverage edits, portrait resizing, hidden/revealed
-diamonds, gain/blend edits, completion, a temporary primary-window gap and bloom
+Set `OSCILI_VISUAL_CAPTURE_DIR` to retain them. It exercises dense-to-sparse span
+reuse, clearing, palette/coverage edits, portrait resizing, note-spawn toggles,
+diamond gain/blend edits, completion, a temporary primary-window gap and bloom
 at 0%/50%/100%. Compare captures from the same harness against the original source
 on the same adapter, backend and scale. The test rejects stale artwork in empty
-phases. CPU tests also compare a warmed compositor against a fresh compositor
-through live edits and check diamond color invalidation while paused/hidden,
+phases, verifies one background draw and checks buffer upload counts remain fixed
+on frozen frames. CPU tests also compare a warmed compositor against a fresh compositor
+through live edits and check diamond color invalidation while paused or spawning is disabled,
 after completion and across primary-window gaps.
+The ignored `background::visual_regression::native_background_cost_profile`
+isolates background rendering at a fixed 1280×720 with empty, single-note,
+overlapping/separate-note and edge/bloom on/off cases. Each case discards one
+second of warmup and measures two seconds, printing active instances, FPS and
+frame/main/compositor times. Compare on the same adapter/backend. Use the
+required nightly flags/features and `-- --ignored --exact --nocapture`.
 The ignored `note_outline::tests::native_closed_meshes_keep_sharp_uniform_corners_and_fixed_strokes_through_expansion`
 test draws all eleven note outline meshes through the actual HDR/toolbar pipeline,
 measures translucent corners (including path closure) against straight strokes,

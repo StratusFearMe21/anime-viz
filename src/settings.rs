@@ -337,7 +337,7 @@ fn number<N: egui::emath::Numeric>(
 
 fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
     ui.checkbox(&mut s.enabled, "Enable background note segments")
-        .on_hover_text("Show moving pitch-class regions from the dominant melodic tracks.");
+        .on_hover_text("Spawn moving pitch-class regions from dominant melodic tracks. Existing regions finish when disabled.");
     ui.small("Appearance updates live. Minimum, travel and fade durations apply to new notes.");
     number(
         ui,
@@ -423,19 +423,19 @@ fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
 fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
     ui.checkbox(&mut s.triangles_enabled, "Enable triangles")
         .on_hover_text(
-            "Show incoming triangles. The outgoing animation still starts at each note's onset.",
+            "Spawn incoming triangles. Existing flights finish when disabled; enabled outgoing phases still start at note onset.",
         );
     ui.checkbox(&mut s.outgoing_enabled, "Enable outgoing triangles")
         .on_hover_text(
-            "Show triangles widening and retracting their nose as they travel past the hit point.",
+            "Spawn outgoing triangles at note onset. Existing outgoing phases finish when disabled.",
         );
     ui.checkbox(&mut s.diamonds_enabled, "Enable diamonds")
         .on_hover_text(
-            "Show expanding diamonds at the center on note onset, independently of triangles.",
+            "Spawn expanding diamonds at note onset, independently of triangles. Existing diamonds finish when disabled.",
         );
     ui.checkbox(&mut s.bass_rings_enabled, "Enable bass rings")
         .on_hover_text(
-            "Show expanding bass circles and drum outlines. Dancer flashes continue independently.",
+            "Spawn bass circles and drum outlines. Existing outlines finish when disabled; dancer flashes continue independently.",
         );
     ui.add_enabled(
         !s.bass_spawn_circle_enabled,
