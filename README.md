@@ -81,14 +81,12 @@ Use the explicit command above so the required compiler flags are applied.
 Development builds optimize project code at level 1 and dependencies at level 3, as recommended by the setup guide. `Cargo.lock` records the resolved dependencies and should be committed.
 
 By default, Oscili renders continuously, including when another window has focus, and uses
-`AutoNoVsync` to allow frame rates above the display refresh rate (with a
-platform fallback when unsupported). Immediate presentation can tear. A 180 Hz
-display still shows at most 180 complete refreshes per second; 180 FPS requires
-frames below 5.56 ms, and 360 FPS requires 2.78 ms. Actual performance depends
-on GPU, physical window resolution and compositor. All artwork retains HDR,
-4× MSAA and the existing bloom settings by default. Rendering settings expose
-supported MSAA levels, tone mapping, presentation and redraw policies. The unused 3D PBR renderer is disabled
-at runtime; the requested Bevy Cargo features remain enabled.
+`AutoVsync` to synchronize presentation with the display refresh rate, retaining
+the platform fallback when unsupported. Presentation mode is fixed. Actual
+performance depends on GPU, physical window resolution and compositor. All artwork
+retains HDR, 4× MSAA and the existing bloom settings by default. Rendering settings
+expose supported MSAA levels, tone mapping and redraw policies. The unused 3D PBR
+renderer is disabled at runtime; the requested Bevy Cargo features remain enabled.
 
 By default, the short systems in `PreUpdate`, `Update`, `PostUpdate`, and render preparation
 run sequentially to reduce worker scheduling overhead for this small scene.
@@ -122,11 +120,9 @@ OSCILI_BENCHMARK_SONG="/absolute/path/to/song.flac" RUSTFLAGS="-Z threads=22" ca
 
 Use the same song, GPU, window size and display backend for comparisons.
 `OSCILI_BENCHMARK_FULL_OUTLINE=1` enables interior strokes,
-`OSCILI_BENCHMARK_PRESENT_MODE=fifo` measures VSync,
 `OSCILI_BENCHMARK_BLOOM=0` disables bloom, and
 `OSCILI_BENCHMARK_GPU_TIMINGS=1` adds GPU pass diagnostics (with profiling
-overhead). `OSCILI_BENCHMARK_MSAA_WRITEBACK=1` restores the former redundant
-camera copies for comparison. `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1` restores
+overhead). `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1` restores
 the previous parallel system scheduling for comparison. CPU performance
 counters are not required. `OSCILI_BENCHMARK_STAR=1` injects stage changes during
 playback to visually check continuously animated star transitions; omit it for
@@ -583,8 +579,10 @@ The lock defaults to on. While locked, the radius controls the distance; the
 percentage slider is disabled and its value is retained for unlocking.
 **Show ring spawn point** draws a red dot at the current origin and the full
 red line toward the dancer's point. With the circle lock enabled, it also shows
-the circle and extends the line when needed to reach the intersection. The line
-remains visible at 0% and 100%. This defaults to off. These settings reset with Note shapes
+the circle and extends the line when needed to reach the intersection. The circle
+shares the cached Lyon mesh renderer used by bass rings and drum polygons;
+radius edits scale the mesh while its red stroke stays 2 logical pixels wide.
+The line remains visible at 0% and 100%. This defaults to off. These settings reset with Note shapes
 or the global reset.
 Percussion hits on MIDI channel 10 select expanding regular polygons
 with 3–9 sides, assigned in ascending MIDI-pitch order:
@@ -922,21 +920,20 @@ executable from a directory without an override file. Keep the repository's
 **Settings → Rendering → Bloom amount** adjusts the glow across the entire scene: the
 background and pitch regions, every note shape, star wipe and the
 animated dancer. The default is 50%; 0% disables the glow, and values up to 100%
-give a stronger effect. Background/dancer, note and star passes share one HDR image,
-which is bloomed once after all three have drawn. The toolbar is drawn afterward
+give a stronger effect. One HDR camera draws the background, dancer, notes, guides
+and star wipe in order, then applies bloom once. The toolbar is drawn afterward
 and stays crisp; the dancer stays behind the note geometry. HDR stays enabled at
 0%, and the configured background color is included in the scene bloom. Moving
 notes add Oklab lightness where they overlap, while uncovered areas retain the
 real background. Bloom amount zero also suppresses
-low-frequency boost. Supported MSAA choices are applied to all three cameras
-together. Tone mapping runs only on the final scene camera. `None` keeps the
-default full passthrough; `Linear` applies color grading and dithering without a
-tone curve. Uncapped/VSync presentation retains platform fallback; redraw modes
-can be continuous or reactive.
+low-frequency boost. Supported MSAA choices and tone mapping apply to the scene
+camera. `None` keeps the default full passthrough; `Linear` applies color grading and dithering without a
+tone curve. Presentation uses `AutoVsync` with platform fallback; redraw modes can
+be continuous or reactive.
 
-The note and star cameras reuse the shared multisampled attachment directly,
-avoiding two full-screen MSAA writeback copies. This depends on having no
-post-processing between those cameras; bloom remains on the final camera.
+All artwork shares one view and depth attachment. Drawing order places pitch
+regions at Z = -2, the dancer at -1, note shapes at 0, spawn guides at 8–10,
+and the star wipe at 100. Render layers remain available for visibility filtering.
 Note geometry only uploads again when its tessellation width or circle/heart
 resolution changes. Tapering bass/drum widths, colors and absolute fade opacity
 update material uniforms. Outline synchronization skips unchanged notes, and
@@ -951,7 +948,7 @@ uploaded spans and uniforms. Seeking and finished notes clear the active instanc
 count, so retained buffer capacity cannot leave stale artwork. Disabling background
 spawning lets existing notes finish.
 
-Before the camera passes, a shader-free window clear keeps Vulkan presentation
+Before the scene camera, a shader-free window clear keeps Vulkan presentation
 valid while Bevy 0.20's output pipelines compile at startup or after resizing.
 The clear is explicitly ordered before camera rendering, including with parallel schedules.
 This avoids undefined-image-layout and already-signaled acquire-semaphore errors.
@@ -1008,10 +1005,10 @@ and display backend; the test excludes a one-second warmup for each scene.
 ## Outline dancer
 
 The centered dancer is a vector animation baked from
-[`anime-dancing.gif`](assets/animations/anime-dancing.gif). The baked
-[`assets/animations/anime-dancing.json`](assets/animations/anime-dancing.json) contains all
+[`anime-dancing.gif`](assets/animations/anime-dancing/anime-dancing.gif). The baked
+[`assets/animations/anime-dancer.json`](assets/animations/anime-dancer.json) contains all
 86 source frames at their original timestamps (one every 90 ms, 7.74 seconds total).
-Each version-3 keyframe stores a closed silhouette, open interior strokes for hair,
+Each version-4 keyframe stores a closed silhouette, open interior strokes for hair,
 face, clothes and hands, and a normalized `beat_target` point. The target is linearly
 interpolated with the same frame pair and fraction as the dancer, including the loop
 seam, and determines the origin of new bass/drum shapes.
@@ -1039,11 +1036,20 @@ The animation is interpolated on every application frame. The authoring tool use
 optical flow and ordered contour matching to pair neighboring silhouettes, including
 the last pose back to the first. Interior strokes follow the video motion and blend
 across occlusions. This permits smooth movement between all 86 original poses without
-requiring matching vertex counts in the source drawings. A separate artwork camera
-draws the dancer behind the circle, triangles and toolbar.
+requiring matching vertex counts in the source drawings. Each transition also stores
+fixed ribbon vertices, neighboring-point references, and triangle indices. The app
+uploads the matched points and cached meshes once; a vertex shader interpolates
+the centerlines and expands them into strokes with a fixed logical-pixel width.
+Open strokes have flat caps, closed strokes join across their seam, and sharp
+corners use bounded miters. Coincident points at transition endpoints are skipped
+when calculating stroke directions. Interior strokes retain their incoming/outgoing
+fades. Full outline selects a cached detailed mesh; the default silhouette skips
+interior geometry. Animation, width, sizing and color changes do not retessellate
+or rewrite vertex/index/point buffers. The dancer's depth keeps it behind note
+shapes and the toolbar within the single scene camera.
 
 No video decoder or image-processing library runs in the engine; the baked asset is
-embedded into the executable. Interpolation evaluates directly from the baked vector
+embedded into the executable. Interpolation evaluates on the GPU from the baked vector
 correspondence on each frame. The dancer has no separate clock smoothing: its
 musical phase follows the same playback clock as note shapes, moving regions and
 scene wipes. Native playback smooths the clock once for all consumers; export
@@ -1060,14 +1066,15 @@ To regenerate the vector asset, install the offline authoring dependencies and r
 
 ```sh
 uv sync --project tools --locked
-uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing.gif \
-  assets/animations/anime-dancing.json --source-bpm 120 \
+uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing/anime-dancing.gif \
+  assets/animations/anime-dancer.json --source-bpm 120 \
   --beat-targets-dir assets/animations/anime-dancing --preview-dir /tmp/dance-preview
 ```
 
 The extraction tool also requires FFmpeg's `ffprobe` on `PATH`. It traces the silhouette,
 walks the interior edge graph into simplified vector strokes, bakes motion and contour
-correspondence for interpolation, and records the source media's SHA-256 in the JSON.
+correspondence and fixed stroke connectivity for interpolation, and records the
+source media's SHA-256 in the JSON.
 It accepts videos and GIFs at their original timestamps. Reviewed SVG circles with
 `id="beat-target"` are imported from `--beat-targets-dir`, or automatically from
 the directory beside the output with the same basename. Require one annotated SVG

@@ -324,7 +324,6 @@ mod tests {
         settings.rendering.bloom_mode = BloomCompositeMode::EnergyConserving;
         settings.rendering.msaa = Msaa::Sample8;
         settings.rendering.tonemapping = Tonemapping::AgX;
-        settings.rendering.present_mode = PresentMode::AutoVsync;
         settings.rendering.unfocused_updates = RedrawPolicy::Reactive;
         let original = settings.clone();
         let context = egui::Context::default();

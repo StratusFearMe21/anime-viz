@@ -96,7 +96,7 @@ pub(super) fn render_song(
     app.finish();
     app.cleanup();
     let capture = capture::FrameCapture::new(&mut app, options.resolution)?;
-    // Startup constructs the normal scene cameras. The virtual primary window
+    // Startup constructs the scene camera. The virtual primary window
     // supplies logical sizing; only the shared offscreen image is rendered.
     app.update();
     for mut target in app
@@ -441,6 +441,10 @@ mod tests {
         app.cleanup();
         let capture = capture::FrameCapture::new(&mut app, size).unwrap();
         app.update();
+        assert_eq!(
+            app.world_mut().query::<&Camera>().iter(app.world()).count(),
+            1
+        );
         for mut target in app
             .world_mut()
             .query::<&mut RenderTarget>()

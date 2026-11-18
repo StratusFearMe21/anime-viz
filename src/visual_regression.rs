@@ -8,7 +8,7 @@ use crate::{
     note_outline::NoteOutline,
     scene_theme::ScenePalette,
     settings::{VisualSettings, VisualSettingsPlugin},
-    visualizer::VisualizerPlugin,
+    visualizer::{BassSpawnGuide, VisualizerPlugin},
 };
 use bevy::{
     app::AppExit,
@@ -54,7 +54,10 @@ fn sequence() -> MidiSequence {
 
 fn clear_notes(world: &mut World) {
     let entities: Vec<_> = world
-        .query_filtered::<Entity, Or<(With<MovingPitchNote>, With<NoteOutline>)>>()
+        .query_filtered::<Entity, (
+            Or<(With<MovingPitchNote>, With<NoteOutline>)>,
+            Without<BassSpawnGuide>,
+        )>()
         .iter(world)
         .collect();
     for entity in entities {
@@ -286,7 +289,10 @@ fn drive(world: &mut World) {
         }
         if (11..=18).contains(&phase) {
             assert_eq!(
-                world.query::<&NoteOutline>().iter(world).count(),
+                world
+                    .query_filtered::<&NoteOutline, Without<BassSpawnGuide>>()
+                    .iter(world)
+                    .count(),
                 1,
                 "the enabled diamond must finish without spawning disabled hits"
             );

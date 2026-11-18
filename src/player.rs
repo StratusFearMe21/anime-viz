@@ -1151,9 +1151,7 @@ mod tests {
     #[test]
     #[ignore = "opens a native window, plays OSCILI_BENCHMARK_SONG and requires a display/GPU/audio device"]
     fn native_playback_frame_times() {
-        use bevy::{
-            app::AppExit, diagnostic::DiagnosticsStore, window::PresentMode, winit::WinitSettings,
-        };
+        use bevy::{app::AppExit, diagnostic::DiagnosticsStore, winit::WinitSettings};
 
         #[derive(Resource)]
         struct Measurement {
@@ -1321,29 +1319,12 @@ mod tests {
                 main_seconds: 0.0,
                 finished: false,
             })
-            .add_systems(
-                PostStartup,
-                move |mut player: ResMut<MusicPlayer>,
-                      mut windows: Query<&mut Window>,
-                      mut cameras: Query<&mut Camera>| {
-                    player.dialog = Some(IoTaskPool::get().spawn({
-                        let path = path.clone();
-                        async move { Some(path) }
-                    }));
-                    if let Some(mode) = std::env::var_os("OSCILI_BENCHMARK_PRESENT_MODE") {
-                        windows.single_mut().unwrap().present_mode = match mode.to_str().unwrap() {
-                            "fifo" => PresentMode::Fifo,
-                            "uncapped" => PresentMode::AutoNoVsync,
-                            _ => panic!("OSCILI_BENCHMARK_PRESENT_MODE must be fifo or uncapped"),
-                        };
-                    }
-                    if std::env::var_os("OSCILI_BENCHMARK_MSAA_WRITEBACK").is_some() {
-                        for mut camera in &mut cameras {
-                            camera.msaa_writeback = bevy::camera::MsaaWriteback::Auto;
-                        }
-                    }
-                },
-            )
+            .add_systems(PostStartup, move |mut player: ResMut<MusicPlayer>| {
+                player.dialog = Some(IoTaskPool::get().spawn({
+                    let path = path.clone();
+                    async move { Some(path) }
+                }));
+            })
             .add_systems(First, |mut measurement: ResMut<Measurement>| {
                 measurement.frame_started = Instant::now()
             })

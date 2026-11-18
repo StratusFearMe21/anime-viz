@@ -39,11 +39,11 @@ user-facing documentation. Keep both documents aligned when changing behavior.
 - Development code uses optimization level 1; dependencies use level 3. Initial
   Bevy builds are slow and disk-heavy. Do not routinely clean `target`; the prior
   request to clean it was part of initial environment setup.
-- The native app defaults to `WinitSettings::continuous()` and `AutoNoVsync`, including
+- The native app defaults to `WinitSettings::continuous()` and fixed `AutoVsync`, including
   when unfocused. Preserve the platform presentation fallback. All visuals are
   2D, so `PbrPlugin` is disabled at runtime to skip unused 3D rendering systems;
   retain the explicitly required Cargo features. Rendering settings can change
-  presentation and focused/unfocused redraw policies.
+  focused/unfocused redraw policies; presentation mode is not configurable.
   The startup adapter log is the
   source of truth for GPU selection. On hybrid Linux machines, an inherited
   `MESA_VK_DEVICE_SELECT` can force integrated graphics.
@@ -101,7 +101,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/note_outline.rs` | Cached Lyon outlines/analytic outgoing triangles and per-note material uniforms |
 | `src/note_outline.wesl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
 | `src/dancer.rs` | Embedded clip validation, interpolated animation/beat target, musical clock and bass lightness response |
-| `src/bloom.rs` | All three HDR cameras, whole-scene bloom, compositing and live bloom amount |
+| `src/dancer/render.rs`, `src/dancer/dancer.wesl` | Cached baked stroke meshes, shared immutable point buffer, GPU interpolation and logical-pixel stroke expansion |
+| `src/bloom.rs` | Single HDR scene camera, whole-scene bloom, compositing and live bloom amount |
 | `src/settings.rs` | Playback/visual settings resource and panel |
 | `src/settings/model.rs` | Shared settings fields/enums, rendering adapters and validation, included by build.rs |
 | `src/settings/persistence.rs` | Working-directory TOML loading and background atomic saves |
@@ -114,7 +115,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `tools/inference_device.py` | NVIDIA memory discovery, SongFormer VRAM gate and runtime device checks |
 | `tools/render_loudest_stems.py` | Offline audio mix of the melodic stems selected by processed MIDI loudest markers |
 | `tools/tsumugi/` | Pinned upstream uv project for specialized transcription and velocity prediction |
-| `assets/animations/anime-dancing.json` | Baked animation embedded in the executable with `include_str!` |
+| `assets/animations/anime-dancer.json` | Baked animation and fixed stroke connectivity embedded in the executable with `include_str!` |
 
 ## Loading and playback
 
@@ -140,8 +141,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
   2–16384 within GPU limits and integer FPS 1–240. Reuse the native scene plugins
   and saved appearance settings without Winit, AudioPlugin, egui toolbars or an
   audio device. A virtual primary window at scale 1 supplies logical dimensions;
-  all three HDR cameras share one Rgba8UnormSrgb output target. Preserve bloom,
-  layers and compositing. Clear the offscreen target before cameras each frame.
+  the single HDR scene camera renders to one Rgba8UnormSrgb output target. Preserve bloom,
+  layers and compositing. Clear the offscreen target before the camera each frame.
   Disable pipelined rendering only for export; keep frame pixels on the GPU.
   `ExportClock` feeds the shared `PlaybackClock` at exact `frame / fps` source seconds,
   with fixed real-time deltas. Native playback reads Bevy AudioSink positions and completes
@@ -570,7 +571,10 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   non-overlapping span (start, end, layers, opacity) in `BackgroundFrame`.
   `BackgroundRenderPlugin` queues one procedural instanced triangle-strip draw in
   the existing `Transparent2d` phase, only for views including layer 2. Preserve
-  the existing HDR cameras, MSAA, foreground and bloom wiring. Do not create
+  the single HDR camera, MSAA, foreground and bloom wiring. Queue background
+  spans at sort Z = -2, matching the vertex shader's world Z, below the dancer
+  at -1 and notes at 0. Retain the depth test for opaque foreground meshes.
+  Do not create
   per-band sprite entities, meshes, materials or draw calls. The vertex shader
   projects each span and the fragment shader evaluates the common short-end
   profile, retaining linear RGB output, gamut clipping and white saturation.
@@ -670,8 +674,13 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   Extend the line beyond the dancer point when needed to reach the circle.
   Draw the circle only when both its lock and Show ring spawn point are enabled:
   red, 2 logical pixels wide, centered, with equal radii in all viewport shapes.
-  `BassSpawnGizmos` uses layer 0 and 512 circle segments; zero radius hides the
-  degenerate circle. Radius/lock edits update guides and new rings immediately;
+  The circle uses the same cached Lyon `NoteOutline` meshes, material and stroke
+  shader as bass circles and drum polygons, on layer 0 with 512 segments. Its
+  `OutlineShape::SpawnCircle` cache entry keeps fixed guide geometry independent
+  of note-circle width/resolution edits. Scale its transform for radius edits
+  without retessellation; retain the fixed 2px stroke. Draw it above note shapes
+  and behind the red line/dot. Zero radius hides the degenerate circle.
+  Radius/lock edits update guides and new rings immediately;
   existing rings retain their captured origins and centered growth/fade behavior.
   Circle settings reset with Note shapes and the global reset.
   Use one shared origin function for the dot and new rings. Drum notes choose
@@ -803,7 +812,7 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
   `NoFrustumCulling`, since shader strokes/deformation exceed CPU mesh bounds.
   Per-note uniforms carry color, alpha, width and the analytic-triangle flag.
   Bevy's `AsBindGroup` uses encase for uniform layout. Keep notes on render layer 0, above
-  the dancer/background and below the separate star camera. Bass/drum rings start
+  the dancer/background and below the star wipe at Z = 100. Bass/drum rings start
   at `VisualSettings.circle_max_stroke_width` (18 logical pixels, at least the
   minimum) and taper linearly in radius to `circle_stroke_width` (minimum 4 logical
   pixels by default). `circle_stroke_min_edge_fraction` (1.0, UI 1%–100%) sets
@@ -847,9 +856,9 @@ refactoring. Buffered note notifications use Bevy **Messages** (`MessageReader`,
 
 ## Dancer animation
 
-The baked source is `assets/animations/anime-dancing.gif`, dancing at **120 BPM**. Its **86 frames
+The baked source is `assets/animations/anime-dancing/anime-dancing.gif`, dancing at **120 BPM**. Its **86 frames
 are all source frames**, not an arbitrary downsample: timestamps are 90 ms apart,
-with a 7.74-second loop. The version-3 baked clip uses
+with a 7.74-second loop. The version-4 baked clip uses
 `motion_guided_linear` interpolation with closed silhouettes, interior strokes,
 and forward/backward optical-flow correspondences including the loop seam.
 Every frame also requires a finite normalized `beat_target: [x, y]` in the same
@@ -864,8 +873,20 @@ dancer's musical phase from the shared playback clock, including pause, seek and
   clamp its height to `dancer.min_height` in `VisualSettings` (400 logical pixels
   by default). These three sizing parameters are editable.
   Preserve proportions; the minimum takes priority over fitting small windows.
-- The dancer stays behind every note shape. Rendering uses the `DancerGizmos`
-  group on layer 1.
+- The dancer stays behind every note shape. Rendering uses `Mesh2d` on layer 1
+  at Z = -1 in the shared scene camera.
+  Each transition's `stroke_layout` stores canonical point neighbors, paired
+  side vertices and triangle indices. Validate those connections against the
+  matched paths before GPU upload; strokes must never connect to other paths.
+  Upload one immutable shared point buffer and cache silhouette/full-outline
+  meshes per transition at startup. The shader interpolates matched centerlines,
+  skips coincident neighbors, expands fixed logical-pixel strokes with bounded
+  miters and flat open caps, and applies incoming/outgoing detail fades. Closed
+  paths wrap across the seam. Full outline selects the detailed cached mesh.
+  Keep `NoFrustumCulling`: mesh positions encode point references, not bounds.
+  Pose, width, sizing, flash, palette and visibility edits must not retessellate
+  or rewrite geometry/point buffers. Update only mesh selection, transform,
+  visibility and changed material uniforms. Retain the current camera layers.
 - Bass/drum hits briefly increase only OKHSL lightness, retaining the current
   palette hue and base saturation. Add `0.8 * strength * (1 - baseline_lightness)`
   to OKHSL lightness so even bright baseline colors have headroom and never dim
@@ -881,29 +902,26 @@ dancer's musical phase from the shared playback clock, including pause, seek and
 
 ## Bloom and camera compositing
 
-`SceneBloomPlugin` in `src/bloom.rs` owns **all three cameras**. Bloom affects the
+`SceneBloomPlugin` in `src/bloom.rs` owns **one HDR scene camera**. Bloom affects the
 entire scene, including the global background color, moving pitch regions, note
 shapes, dancer and star wipe. Draw the toolbar after bloom so it stays crisp.
 
-| Order | Layer | Render path |
+| World/sort Z | Layer | Artwork |
 | --- | --- | --- |
-| -2 | 1, 2 | Background, moving pitch regions and dancer: HDR, linear compositing, global `ClearColor`, output `Skip` |
-| -1 | 0 | Notes: same HDR intermediate, linear compositing, no clear, output `Skip` |
-| 0 | 3 | Star wipe: same HDR intermediate, linear compositing, no clear, bloom the complete scene once, premultiplied-alpha output; primary egui/UI camera |
+| -2 | 2 | Moving pitch regions |
+| -1 | 1 | Dancer |
+| 0 | 0 | Notes, bass circles and drum polygons |
+| 8, 9, 10 | 0 | Spawn circle, line and dot |
+| 100 | 3 | Star wipe above all artwork |
 
-All three use `Hdr` and `CompositingSpace::Linear`, with `Tonemapping::None` and
-**`Msaa::Sample4` by default**. They share the intermediate color texture by
-target/format/usage/MSAA. Only the first pass clears the scene; later passes must
-retain the background and previous artwork. Bloom is attached only to the final
-scene camera. Bevy's 2D gizmos always draw above meshes in the same pass; the
-separate final star pass makes the wipe cover note meshes as well as the dancer.
+The camera includes layers 0–3 and uses `Hdr`, `CompositingSpace::Linear`,
+`Tonemapping::None` and **`Msaa::Sample4` by default**. Clear the scene once with
+global `ClearColor`, draw all artwork in depth order, bloom once, then composite
+with premultiplied alpha before drawing UI. `msaa_writeback` is Off; no earlier
+camera output needs restoring. The background's phase sort key and shader world
+Z must match, and its depth test must respect opaque foreground meshes.
+Artwork and guides use meshes, without gizmo drawing or stacked camera passes.
 No offscreen-image resize plumbing is needed for this setup.
-
-The note and star cameras set `msaa_writeback: MsaaWriteback::Off`: their
-multisampled color attachment is shared and stored across passes, and nothing
-post-processes it before the final camera. This avoids two redundant fullscreen
-resolve/copy passes and preserves the original samples. Reassess writeback if
-post-processing is ever inserted between cameras. Default all three to Sample4 and keep their selected sample counts equal.
 Note mesh assets change only when tessellation width or curved-path resolution changes.
 Run outline mesh/material synchronization only for changed `NoteOutline` components;
 new components count as changed. Writers must keep comparing before assigning.
@@ -912,7 +930,7 @@ avoiding vertex/index buffer recreation during expansion, palette changes, fadin
 UI settings use an edit copy and `set_if_neq`, so merely drawing egui controls
 does not dirty `VisualSettings` or rerun stroke/bloom updates.
 
-Before the cameras, `clear_window_surfaces` runs in `RenderGraphSystems::Begin`
+Before the scene camera, `clear_window_surfaces` runs in `RenderGraphSystems::Begin`
 and clears each acquired window surface using the global `ClearColor`, without a
 shader pipeline. Retain this Bevy 0.20/wgpu 30 workaround: upscaling can mark a
 surface for presentation while its pipeline is still compiling without actually
@@ -922,26 +940,23 @@ the transition to PRESENT, preventing `pImageIndices-01430` and
 commit. Explicitly order it before `RenderGraphSystems::Render`: Bevy 0.20 weakly
 orders render sets. It must precede all camera and UI rendering and stay outside bloom.
 
-**Known GPU failure:** mixing `Msaa::Off` and `Sample4` crashes WGPU/Metal
-validation because Bevy's 2D cameras share a depth attachment. This happened when
-the background used a separate LDR pass; headless ECS tests missed the failure.
-Keep sample counts consistent: apply supported MSAA settings to all three cameras
-together. Tone mapping is configurable only on the final camera. Launch native GPU
-passes for render changes.
+Apply supported MSAA and tone mapping settings to the single scene camera.
+Launch native GPU passes for render changes; ECS tests alone do not validate
+render-pass attachments, depth ordering or shader output.
 
 The final output must use `BlendState::PREMULTIPLIED_ALPHA_BLENDING` to preserve
 glow when compositing, including if the global clear is transparent. Keep HDR
-even when bloom amount is zero. Do not clear between the background, dancer and
-notes, and do not bloom the three cameras independently.
+even when bloom amount is zero. Do not clear or post-process between artwork
+groups; bloom the complete scene once.
 
 Bloom defaults to additive, with `low_frequency_boost = 0` and prefilter
 threshold `0.0001` to suppress Bevy's black sampling floor while including dark
 strokes. Intensity zero suppresses boost too so it always disables glow.
 Tone mapping defaults to disabled to preserve the palette; configurable tone
-mapping applies only on the final scene camera. Keep `Tonemapping::None` for full
+mapping applies to the scene camera. Keep `Tonemapping::None` for full
 passthrough; Bevy 0.20's `Linear` option applies grading/dither without a tone curve.
 Expose both in the settings UI and shared serialization/build-time model.
-`EguiGlobalSettings::auto_create_primary_context` is disabled and the final camera
+`EguiGlobalSettings::auto_create_primary_context` is disabled and the scene camera
 is explicitly primary; the toolbar is drawn after bloom. The final UI amount
 range is **0–100%**, not the excessive 200% used during an early experiment.
 
@@ -990,7 +1005,7 @@ The background and bass-ring toggles prevent new note entities from spawning;
 consume skipped messages and allow existing visuals to finish normally. Re-enabling
 applies to future note onsets, without recreating skipped visuals. The bass-ring
 toggle includes every drum outline and does not disable dancer flashes. The dancer
-toggle skips drawing its gizmos while its clocks, bass flashes and beat target stay
+toggle hides its mesh while its clocks, bass flashes and beat target stay
 in sync, so re-enabling resumes at the current pose. Do not use zero material alpha
 to hide disabled note categories or create render assets for skipped notes.
 Category and global resets restore the corresponding flags.
@@ -1020,7 +1035,7 @@ Only single-track songs and missing track mappings use the configurable fallback
 track blend.
 
 Rendering controls include bloom threshold/boost/compositing, supported MSAA,
-tone mapping, background color, presentation, redraw policy and frame scheduling.
+tone mapping, background color, redraw policy and frame scheduling.
 Keep the shared HDR/linear pipeline, layer/camera wiring, premultiplied final
 output, surface-clear workaround, asset path policy and disabled PBR plugin fixed.
 Bloom amount zero disables glow even with nonzero low-frequency boost. Global
@@ -1128,20 +1143,21 @@ RNGs for lifecycle/order tests; native GPU previews keep a deterministic cycle.
 
 ## Regenerating the dance
 
-The JSON is roughly 9 MB. Inspect metadata or selected frames rather than dumping
+The JSON is roughly 27 MB. Inspect metadata or selected frames rather than dumping
 it into context. Regenerate it through the tool instead of hand-editing vectors.
 
 ```sh
 uv sync --project tools --locked
-uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing.gif \
-  assets/animations/anime-dancing.json --source-bpm 120 \
+uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing/anime-dancing.gif \
+  assets/animations/anime-dancer.json --source-bpm 120 \
   --beat-targets-dir assets/animations/anime-dancing --preview-dir /tmp/dance-preview
 ```
 
 Install FFmpeg's `ffprobe` on `PATH`. Python requirements are NumPy and headless
 OpenCV, used only offline. `tools/.venv/` is ignored. The tool excludes the cream
 background and disconnected watermark, simplifies silhouette/interior edge paths,
-bakes optical-flow/contour correspondence, and records the source SHA-256.
+bakes optical-flow/contour correspondence and fixed ribbon connectivity, and
+records the source SHA-256.
 Videos and GIFs retain their source timestamps. Import reviewed `beat-target`
 SVG circles from `--beat-targets-dir` (default: output path without `.json`),
 requiring exactly one matching-canvas SVG per source frame. Normalize their pixels
@@ -1289,10 +1305,9 @@ native app with real audio, MIDI, bloom, dancer and toolbar. Set
 up for five seconds, measures fifteen seconds and prints physical resolution,
 average FPS, p50/p95/p99 milliseconds and 180/360 FPS budget coverage. Compare
 the same song, GPU, window size and backend. Optional environment controls are
-`OSCILI_BENCHMARK_FULL_OUTLINE=1`, `OSCILI_BENCHMARK_PRESENT_MODE=fifo|uncapped`,
+`OSCILI_BENCHMARK_FULL_OUTLINE=1`,
 `OSCILI_BENCHMARK_BLOOM=0..1`, and `OSCILI_BENCHMARK_GPU_TIMINGS=1` (profiling
-adds overhead). `OSCILI_BENCHMARK_MSAA_WRITEBACK=1` restores the former camera
-copies and `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1` restores the former parallel
+adds overhead). `OSCILI_BENCHMARK_PARALLEL_SCHEDULES=1` restores the former parallel
 system executors for comparison. `OSCILI_BENCHMARK_STAR=1` injects stage changes
 for visual checks of continuous star growth during real audio playback; omit it
 for performance comparisons of the unmodified song. Run with the required nightly flags/features and

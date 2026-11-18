@@ -1,9 +1,6 @@
 use crate::player::{MusicPlayer, PlaybackProgress};
 use bevy::{ecs::system::SystemParam, prelude::*};
-use bevy::{
-    post_process::bloom::BloomCompositeMode, render::view::Tonemapping, window::PresentMode,
-    winit::UpdateMode,
-};
+use bevy::{post_process::bloom::BloomCompositeMode, render::view::Tonemapping, winit::UpdateMode};
 use bevy_egui::egui;
 
 mod persistence;
@@ -897,16 +894,6 @@ fn rendering_controls(
             ] {
                 ui.selectable_value(&mut s.tonemapping, mode, format!("{mode:?}"));
             }
-        });
-    egui::ComboBox::from_label("Presentation")
-        .selected_text(if s.present_mode == PresentMode::AutoNoVsync {
-            "Uncapped"
-        } else {
-            "VSync"
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut s.present_mode, PresentMode::AutoNoVsync, "Uncapped");
-            ui.selectable_value(&mut s.present_mode, PresentMode::AutoVsync, "VSync");
         });
     for (label, mode) in [
         ("Focused redraw", &mut s.focused_updates),

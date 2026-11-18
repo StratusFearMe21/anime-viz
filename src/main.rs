@@ -118,7 +118,7 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Oscili".into(),
-                        present_mode: PresentMode::AutoNoVsync,
+                        present_mode: PresentMode::AutoVsync,
                         ..default()
                     }),
                     ..default()

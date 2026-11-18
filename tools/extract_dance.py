@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bake a dance video or GIF into vector keyframes and interpolated beat targets.
+"""Bake a dance video or GIF into vector keyframes, stroke meshes and beat targets.
 
 Run with Python, NumPy, OpenCV and ffprobe installed. This is an offline authoring
 tool: the engine only needs the resulting JSON, never the video or Python.
@@ -90,6 +90,46 @@ def bake_motion(frames, images, retain_flow=False):
         if index % 16 == 0:
             print(f"Matched transition {index + 1}/{len(frames)}", flush=True)
     return motion
+
+
+def transition_paths(frames, index):
+    """The shared point order used by the GPU: silhouette, outgoing, incoming."""
+    frame = frames[index]
+    following = frames[(index + 1) % len(frames)]
+    yield frame["outline_from"], frame["outline_to"]
+    yield from zip(frame["details"], frame["details_forward"], strict=True)
+    yield from zip(following["details_backward"], following["details"], strict=True)
+
+
+def bake_stroke_layout(frames, index):
+    """Bake a ribbon's connectivity, leaving interpolation/width to the GPU.
+
+    Each point has two vertices, one on either side of the centerline. Closed
+    paths wrap their neighbors; open endpoints refer to themselves for butt
+    caps. Keep points which coincide at only one endpoint of the transition:
+    optical-flow contour matching intentionally creates these correspondences.
+    The shader skips coincident neighbors when calculating stroke directions.
+    No triangle or neighbor reference ever crosses between separate strokes.
+    """
+    neighbors, vertices, indices = [], [], []
+    for source, target in transition_paths(frames, index):
+        if len(source) != len(target) or len(source) < 2:
+            raise ValueError("Stroke correspondence must preserve at least two points")
+        closed = source[0] == source[-1] and target[0] == target[-1]
+        count = len(source) - int(closed)
+        if count < 2:
+            raise ValueError("A stroke needs at least two distinct point slots")
+        offset = len(neighbors)
+        for point in range(count):
+            previous = (point - 1) % count if closed else max(0, point - 1)
+            following = (point + 1) % count if closed else min(count - 1, point + 1)
+            neighbors.append([offset + previous, offset + following])
+            vertices.extend(([offset + point, -1], [offset + point, 1]))
+        for point in range(count if closed else count - 1):
+            a = (offset + point) * 2
+            b = (offset + (point + 1) % count) * 2
+            indices.extend((a, a + 1, b, a + 1, b + 1, b))
+    return {"neighbors": neighbors, "vertices": vertices, "indices": indices}
 
 
 def read_beat_targets(directory, count, size):
@@ -323,7 +363,7 @@ def main():
         return [[round(float(x), 5), round(float(y), 5)] for x, y in points]
 
     data = {
-        "version": 3,
+        "version": 4,
         "source": args.video.name,
         "source_sha256": hashlib.sha256(args.video.read_bytes()).hexdigest(),
         "source_bpm": args.source_bpm,
@@ -343,6 +383,8 @@ def main():
             for seconds, (outline, details), tween, target in zip(timestamps, frames, motion, targets)
         ],
     }
+    for index, frame in enumerate(data["frames"]):
+        frame["stroke_layout"] = bake_stroke_layout(data["frames"], index)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     # Keep a failed bake from replacing a usable embedded animation.
     with tempfile.NamedTemporaryFile(mode="w", dir=args.output.parent, delete=False) as temporary:
@@ -362,7 +404,9 @@ def main():
         contact = np.vstack([np.hstack(tiles[index:index+2]) for index in range(0, 8, 2)])
         cv2.imwrite(str(args.preview_dir / "contact.png"), contact)
     print(f"Baked {len(frames)} poses, {duration:g}s at {args.source_bpm:g} BPM to {args.output}")
-    print(f"{sum(len(frame['outline']) + sum(map(len, frame['details'])) for frame in data['frames'])} vector points, {args.output.stat().st_size:,} bytes")
+    print(f"{sum(len(frame['outline']) + sum(map(len, frame['details'])) for frame in data['frames'])} vector points, "
+          f"{sum(len(frame['stroke_layout']['indices']) // 3 for frame in data['frames']):,} baked stroke triangles, "
+          f"{args.output.stat().st_size:,} bytes")
 
 
 def read_frame(video, index):

@@ -36,17 +36,6 @@ rendering_enum!(
         KhronosPbrNeutral,
     }
 );
-rendering_enum!(
-    "PresentMode", bevy::window,
-    enum PresentMode as PresentModeDef {
-        AutoVsync,
-        AutoNoVsync,
-        Fifo,
-        FifoRelaxed,
-        Immediate,
-        Mailbox,
-    }
-);
 
 settings_type! {
     resource
@@ -239,8 +228,6 @@ settings_type! {
         #[serde(with = "TonemappingDef")]
         pub tonemapping: Tonemapping,
         pub background_color: [u8; 3],
-        #[serde(with = "PresentModeDef")]
-        pub present_mode: PresentMode,
         pub focused_updates: RedrawPolicy,
         pub unfocused_updates: RedrawPolicy,
         pub reactive_interval_ms: f64,

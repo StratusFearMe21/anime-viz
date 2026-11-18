@@ -401,7 +401,7 @@ fn edge_bands_into(across: f32, coverage: f32, bands: &mut Vec<CrossBand>) {
 
 /// All notes share a color and fill the cross axis, so only overlap coverage
 /// along the pitch axis is needed. This avoids per-pixel scene sampling and
-/// preserves the existing HDR/MSAA cameras and foreground rendering.
+/// preserves the HDR/MSAA scene camera and foreground rendering.
 #[cfg(test)]
 fn coverage_spans(notes: impl Iterator<Item = (f32, f32)>, along: f32) -> Vec<CoverageSpan> {
     let mut edges = Vec::new();
@@ -2326,6 +2326,28 @@ mod tests {
 
         fn capture(event: On<ScreenshotCaptured>, mut smoke: ResMut<Smoke>) {
             let size = event.image.size();
+            if smoke.phase == 0 {
+                // Both rectangles overlap an opaque moving pitch region. The
+                // opaque note tests depth; the translucent note tests phase order.
+                let opaque = event
+                    .image
+                    .get_color_at(size.x / 24, size.y * 19 / 30)
+                    .unwrap()
+                    .to_srgba();
+                assert!(
+                    opaque.red > 0.95 && opaque.green < 0.02 && opaque.blue < 0.02,
+                    "background must stay behind opaque foreground meshes: {opaque:?}"
+                );
+                let translucent = event
+                    .image
+                    .get_color_at(size.x / 24, size.y * 7 / 10)
+                    .unwrap()
+                    .to_srgba();
+                assert!(
+                    translucent.blue > 0.7,
+                    "background must draw before translucent note meshes: {translucent:?}"
+                );
+            }
             // Probe just OUTSIDE the first region, far from any artwork.
             // Bloom must spread its color into this otherwise black pixel.
             let (edge_probe, primary_probe, last_probe) = if size.y > size.x {
@@ -2352,7 +2374,7 @@ mod tests {
             let edge_glow = edge.red.max(edge.green).max(edge.blue);
             let toolbar = event.image.get_color_at(3, 3).unwrap().to_srgba();
             // Sample an area around the center so a fully covering star must
-            // hide the dancer gizmos as well as the background meshes.
+            // hide the dancer strokes as well as the background meshes.
             let mut artwork_magenta_minimum = 1.0f32;
             for y in size.y / 2 - 64..size.y / 2 + 64 {
                 for x in size.x / 2 - 64..size.x / 2 + 64 {
@@ -2653,38 +2675,54 @@ mod tests {
                     crate::dancer::DancerPlugin,
                 ))
                 .init_asset::<AudioSource>()
-                .add_systems(Startup, |mut commands: Commands| {
-                    // Unison notes verify the Oklab lightness boost in the C-region probe.
-                    for _ in 0..2 {
+                .add_systems(
+                    Startup,
+                    |mut commands: Commands,
+                     mut meshes: ResMut<Assets<Mesh>>,
+                     mut materials: ResMut<Assets<ColorMaterial>>| {
+                        for (y, color) in [
+                            (-80.0, Color::srgb(1.0, 0.0, 0.0)),
+                            (-120.0, Color::srgba(0.0, 0.0, 1.0, 0.5)),
+                        ] {
+                            commands.spawn((
+                                Mesh2d(meshes.add(Rectangle::new(16.0, 16.0))),
+                                MeshMaterial2d(materials.add(color)),
+                                Transform::from_xyz(-440.0, y, 0.0),
+                                RenderLayers::layer(0),
+                            ));
+                        }
+                        // Unison notes verify the Oklab lightness boost in the C-region probe.
+                        for _ in 0..2 {
+                            commands.spawn((
+                                MovingPitchNote {
+                                    pitch: 0,
+                                    song: Entity::PLACEHOLDER,
+                                    onset: 0.0,
+                                    clock: 0.0,
+                                    duration_seconds: f64::MAX,
+                                    fade_beats: 0.0,
+                                    beat_clock: VisualBeatClock::default(),
+                                },
+                                Sprite::from_color(Color::BLACK, Vec2::ONE),
+                                RenderLayers::none(),
+                            ));
+                        }
                         commands.spawn((
+                            FadingProbe,
                             MovingPitchNote {
-                                pitch: 0,
+                                pitch: 8,
                                 song: Entity::PLACEHOLDER,
                                 onset: 0.0,
-                                clock: 0.0,
+                                clock: 1.0,
                                 duration_seconds: f64::MAX,
-                                fade_beats: 0.0,
+                                fade_beats: 4.0,
                                 beat_clock: VisualBeatClock::default(),
                             },
                             Sprite::from_color(Color::BLACK, Vec2::ONE),
                             RenderLayers::none(),
                         ));
-                    }
-                    commands.spawn((
-                        FadingProbe,
-                        MovingPitchNote {
-                            pitch: 8,
-                            song: Entity::PLACEHOLDER,
-                            onset: 0.0,
-                            clock: 1.0,
-                            duration_seconds: f64::MAX,
-                            fade_beats: 4.0,
-                            beat_clock: VisualBeatClock::default(),
-                        },
-                        Sprite::from_color(Color::BLACK, Vec2::ONE),
-                        RenderLayers::none(),
-                    ));
-                })
+                    },
+                )
                 .add_systems(PreUpdate, drive)
                 .add_systems(
                     bevy_egui::EguiPrimaryContextPass,

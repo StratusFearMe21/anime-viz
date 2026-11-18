@@ -284,7 +284,8 @@ fn queue_regions(
             entity: (pipeline.entity, Entity::PLACEHOLDER.into()),
             pipeline: specialized,
             draw_function: draw,
-            sort_key: FloatOrd(1.0),
+            // Match the shader's world Z, behind the dancer and all note meshes.
+            sort_key: FloatOrd(-2.0),
             batch_range: 0..1,
             extra_index: PhaseItemExtraIndex::None,
             extracted_index: usize::MAX,

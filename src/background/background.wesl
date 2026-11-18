@@ -47,7 +47,8 @@ fn vertex(@builtin(vertex_index) index: u32, @location(0) span: vec4<f32>) -> Ve
     let cross = (uv.y - 0.5) * region.viewport.x;
     let xy = select(vec2(along, cross), vec2(cross, along), region.viewport.y > 0.5);
     var output: VertexOutput;
-    output.position = view.clip_from_world * vec4(xy, 1.0, 1.0);
+    // Match the phase sort key: background -2, dancer -1, notes 0 and above.
+    output.position = view.clip_from_world * vec4(xy, -2.0, 1.0);
     output.cross = cross;
     output.lightness_boost = max(span.z - 1.0, 0.0) * region.boosts.x;
     output.opacity = span.w;

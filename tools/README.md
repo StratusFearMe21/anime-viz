@@ -8,7 +8,7 @@ uv run --project tools --extra xpu --locked python tools/track_beats.py song.fla
 uv run --project tools python tools/mark_song_segments.py song.flac song.mid
 uv run --project tools --extra xpu python tools/mark_song_segments.py song.flac --json
 uv run --project tools --extra xpu --locked python tools/render_loudest_stems.py songs/song/song.flac
-uv run --project tools python tools/extract_dance.py anime-dancing.mp4 assets/animations/anime-dancing.json --source-bpm 120
+uv run --project tools python tools/extract_dance.py assets/animations/anime-dancing/anime-dancing.gif assets/animations/anime-dancer.json --source-bpm 120 --beat-targets-dir assets/animations/anime-dancing
 uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_segments.py'
 ```
 

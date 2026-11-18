@@ -34,6 +34,9 @@ pub(crate) enum OutlineShape {
     OutgoingTriangle,
     NoteDiamond,
     Bass(BassShape),
+    /// Fixed-width guide geometry has its own cache entry, independent of live
+    /// note-circle resolution and maximum-width edits.
+    SpawnCircle,
 }
 
 impl OutlineShape {
@@ -51,11 +54,13 @@ impl OutlineShape {
                 vertices.pop();
                 vertices
             }
+            Self::SpawnCircle => Self::Bass(BassShape::Circle).vertices(resolution),
         }
     }
 
     fn resolution(self, requested: usize) -> usize {
         match self {
+            Self::SpawnCircle => requested,
             Self::Bass(shape) if shape.is_curved() => requested,
             _ => 0,
         }
@@ -353,6 +358,7 @@ mod tests {
     fn stroke_extrusion_stays_fixed_as_the_path_expands_and_curved_meshes_stay_finite() {
         for shape in [
             OutlineShape::Bass(BassShape::Circle),
+            OutlineShape::SpawnCircle,
             OutlineShape::Bass(BassShape::Heart),
             OutlineShape::Bass(BassShape::Polygon(4)),
         ] {
@@ -456,6 +462,8 @@ mod tests {
     fn tapering_strokes_share_tessellation_without_rebuilding_per_frame() {
         use bevy::asset::AssetEvent;
         for shape in [
+            OutlineShape::Bass(BassShape::Circle),
+            OutlineShape::SpawnCircle,
             OutlineShape::Bass(BassShape::Polygon(4)),
             OutlineShape::OutgoingTriangle,
         ] {

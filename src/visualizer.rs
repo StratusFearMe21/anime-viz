@@ -3,8 +3,7 @@
 use std::collections::VecDeque;
 
 use bevy::{
-    camera::visibility::RenderLayers, ecs::system::SystemParam, gizmos::config::GizmoConfigGroup,
-    prelude::*, window::PrimaryWindow,
+    camera::visibility::RenderLayers, ecs::system::SystemParam, prelude::*, window::PrimaryWindow,
 };
 
 use crate::{
@@ -27,7 +26,6 @@ impl Plugin for VisualizerPlugin {
         app.add_plugins(NoteOutlinePlugin)
             .init_resource::<ScenePalette>()
             .init_resource::<VisualScene>()
-            .init_gizmo_group::<BassSpawnGizmos>()
             .add_systems(Startup, spawn_bass_spawn_guide)
             .add_systems(
                 Update,
@@ -35,7 +33,6 @@ impl Plugin for VisualizerPlugin {
                     sync_scene,
                     apply_palette,
                     update_bass_spawn_guide,
-                    draw_bass_spawn_circle,
                     spawn_geometry,
                     spawn_bass_rings,
                     spawn_diamonds,
@@ -208,15 +205,13 @@ struct VisualScene {
 #[derive(Component, Default)]
 struct TransientGeometry;
 
-#[derive(Component)]
+#[derive(Component, PartialEq, Eq)]
 #[require(Transform, Visibility)]
-enum BassSpawnGuide {
+pub(crate) enum BassSpawnGuide {
     Point,
     Line,
+    Circle,
 }
-
-#[derive(Default, Reflect, GizmoConfigGroup)]
-struct BassSpawnGizmos;
 
 fn bass_spawn_circle_radius(settings: &ShapeSettings) -> f32 {
     if settings.bass_spawn_circle_radius.is_finite() {
@@ -260,11 +255,7 @@ fn spawn_bass_spawn_guide(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
-    mut configs: ResMut<GizmoConfigStore>,
 ) {
-    let (config, _) = configs.config_mut::<BassSpawnGizmos>();
-    config.render_layers = RenderLayers::layer(0);
-    config.line.width = 2.0;
     let material = materials.add(Color::srgb(1.0, 0.0, 0.0));
     commands.spawn((
         Name::new("Bass/drum spawn point"),
@@ -272,6 +263,20 @@ fn spawn_bass_spawn_guide(
         Mesh2d(meshes.add(Circle::new(6.0))),
         MeshMaterial2d(material.clone()),
         Transform::from_xyz(0.0, 0.0, 10.0),
+        Visibility::Hidden,
+        RenderLayers::layer(0),
+    ));
+    commands.spawn((
+        Name::new("Bass/drum spawn circle"),
+        BassSpawnGuide::Circle,
+        NoteOutline {
+            shape: OutlineShape::SpawnCircle,
+            resolution: 512,
+            width: 2.0,
+            tessellation_width: Some(2.0),
+            color: Color::srgb(1.0, 0.0, 0.0).to_linear(),
+        },
+        Transform::from_xyz(0.0, 0.0, 8.0),
         Visibility::Hidden,
         RenderLayers::layer(0),
     ));
@@ -319,30 +324,19 @@ fn update_bass_spawn_guide(
                 };
                 visible && endpoint.length_squared() > f32::EPSILON
             }
+            BassSpawnGuide::Circle => {
+                let radius = bass_spawn_circle_radius(&settings.shapes);
+                transform.set_if_neq(
+                    Transform::from_xyz(0.0, 0.0, 8.0).with_scale(Vec3::new(radius, radius, 1.0)),
+                );
+                visible && settings.shapes.bass_spawn_circle_enabled && radius > 0.0
+            }
         };
         *visibility = if visible {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
-    }
-}
-
-fn draw_bass_spawn_circle(
-    mut gizmos: Gizmos<BassSpawnGizmos>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    settings: Res<VisualSettings>,
-) {
-    if settings.shapes.show_bass_spawn_point
-        && settings.shapes.bass_spawn_circle_enabled
-        && windows.single().is_ok()
-    {
-        let radius = bass_spawn_circle_radius(&settings.shapes);
-        if radius > 0.0 {
-            gizmos
-                .circle_2d(Isometry2d::IDENTITY, radius, Color::srgb(1.0, 0.0, 0.0))
-                .resolution(512);
-        }
     }
 }
 
@@ -3494,8 +3488,14 @@ mod tests {
 
     #[test]
     fn spawn_guide_distance_and_visibility_apply_live_while_the_dancer_is_hidden() {
+        use crate::note_outline::{OutlineCache, OutlineMaterial};
+
         let mut app = App::new();
         app.init_resource::<VisualSettings>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
+            .init_resource::<Assets<OutlineMaterial>>()
+            .init_resource::<OutlineCache>()
             .insert_resource(DancerBeatTarget {
                 point: Vec2::new(0.25, -0.2),
                 aspect_ratio: 0.8576,
@@ -3509,9 +3509,45 @@ mod tests {
             Vec2::new(window.width(), window.height()),
             &app.world().resource::<VisualSettings>().dancer,
         );
-        app.world_mut().spawn((window, PrimaryWindow));
-        let dot = app.world_mut().spawn(BassSpawnGuide::Point).id();
-        let line = app.world_mut().spawn(BassSpawnGuide::Line).id();
+        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+        app.world_mut()
+            .run_system_once(spawn_bass_spawn_guide)
+            .unwrap();
+        app.world_mut().run_system_once(sync_meshes).unwrap();
+        let world = app.world_mut();
+        let mut guides = world.query::<(Entity, &BassSpawnGuide)>();
+        let mut find = |kind| {
+            guides
+                .iter(world)
+                .find(|(_, guide)| **guide == kind)
+                .unwrap()
+                .0
+        };
+        let (dot, line, circle) = (
+            find(BassSpawnGuide::Point),
+            find(BassSpawnGuide::Line),
+            find(BassSpawnGuide::Circle),
+        );
+        let circle_mesh = world.get::<Mesh2d>(circle).unwrap().0.clone();
+        let circle_outline = world.get::<NoteOutline>(circle).unwrap();
+        assert_eq!(circle_outline.shape, OutlineShape::SpawnCircle);
+        assert_eq!(circle_outline.resolution, 512);
+        assert_eq!(circle_outline.width, 2.0);
+        assert_eq!(circle_outline.color, Color::srgb(1.0, 0.0, 0.0).to_linear());
+        assert!(
+            world
+                .get::<MeshMaterial2d<OutlineMaterial>>(circle)
+                .is_some()
+        );
+        assert!(
+            !world
+                .resource::<Assets<Mesh>>()
+                .get(&circle_mesh)
+                .unwrap()
+                .indices()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             app.world()
                 .resource::<VisualSettings>()
@@ -3534,6 +3570,10 @@ mod tests {
         );
         assert_eq!(
             *app.world().get::<Visibility>(line).unwrap(),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(circle).unwrap(),
             Visibility::Hidden
         );
         {
@@ -3631,7 +3671,46 @@ mod tests {
                 1e-4
             ));
             assert!(position.normalize().perp_dot(endpoint.normalize()).abs() < 1e-6);
+            assert_eq!(
+                *app.world().get::<Visibility>(circle).unwrap(),
+                Visibility::Visible
+            );
+            let transform = app.world().get::<Transform>(circle).unwrap();
+            assert_eq!(transform.translation.truncate(), Vec2::ZERO);
+            assert_eq!(transform.scale, Vec3::new(radius, radius, 1.0));
+            app.world_mut().run_system_once(sync_meshes).unwrap();
+            assert_eq!(app.world().get::<Mesh2d>(circle).unwrap().0, circle_mesh);
         }
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_circle_radius = 0.0;
+        app.world_mut()
+            .run_system_once(update_bass_spawn_guide)
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Visibility>(circle).unwrap(),
+            Visibility::Hidden
+        );
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .shapes
+            .bass_spawn_circle_radius = 100.0;
+        app.world_mut()
+            .entity_mut(window_entity)
+            .remove::<PrimaryWindow>();
+        app.world_mut()
+            .run_system_once(update_bass_spawn_guide)
+            .unwrap();
+        for guide in [dot, line, circle] {
+            assert_eq!(
+                *app.world().get::<Visibility>(guide).unwrap(),
+                Visibility::Hidden
+            );
+        }
+        app.world_mut()
+            .entity_mut(window_entity)
+            .insert(PrimaryWindow);
         app.world_mut()
             .resource_mut::<VisualSettings>()
             .shapes
@@ -3647,6 +3726,10 @@ mod tests {
         assert_eq!(
             *app.world().get::<Visibility>(dot).unwrap(),
             Visibility::Visible
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(circle).unwrap(),
+            Visibility::Hidden
         );
         app.world_mut()
             .resource_mut::<VisualSettings>()

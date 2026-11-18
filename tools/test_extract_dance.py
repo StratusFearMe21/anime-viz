@@ -1,4 +1,4 @@
-"""Offline beat-target authoring checks; no models or downloads required."""
+"""Offline stroke-layout and beat-target checks; no models or downloads required."""
 
 from pathlib import Path
 import tempfile
@@ -7,6 +7,44 @@ import unittest
 import numpy as np
 
 import extract_dance as tool
+
+
+class StrokeLayoutTests(unittest.TestCase):
+    def frame(self, outline, details=()):
+        return {"outline_from": outline, "outline_to": outline,
+                "details": list(details), "details_forward": list(details),
+                "details_backward": list(details)}
+
+    def test_closed_outline_wraps_and_open_strokes_have_independent_butt_caps(self):
+        outline = [[0, 0], [1, 0], [1, 1], [0, 0]]
+        detail = [[.2, .2], [.7, .8]]
+        frame = self.frame(outline, [detail])
+        layout = tool.bake_stroke_layout([frame], 0)
+        self.assertEqual(layout["neighbors"],
+                         [[2, 1], [0, 2], [1, 0], [3, 4], [3, 4], [5, 6], [5, 6]])
+        self.assertEqual(layout["vertices"],
+                         [[point, side] for point in range(7) for side in (-1, 1)])
+        self.assertEqual(layout["indices"][:18],
+                         [0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 0, 5, 1, 0])
+        self.assertEqual(layout["indices"][18:], [6, 7, 8, 7, 9, 8, 10, 11, 12, 11, 13, 12])
+
+    def test_loop_transition_includes_the_next_poses_incoming_details(self):
+        first = self.frame([[0, 0], [1, 0], [0, 0]], [[[0, 0], [1, 1]]])
+        last = self.frame([[0, 0], [0, 1], [0, 0]])
+        paths = list(tool.transition_paths([first, last], 1))
+        self.assertEqual(paths[-1], (first["details_backward"][0], first["details"][0]))
+        layout = tool.bake_stroke_layout([first, last], 1)
+        self.assertEqual(len(layout["neighbors"]), 4)
+
+    def test_endpoint_collapses_keep_the_correspondence_and_fixed_connectivity(self):
+        frame = self.frame([[0, 0], [0, 0], [1, 0], [0, 0]])
+        frame["outline_to"] = [[0, 0], [0, 1], [1, 0], [0, 0]]
+        layout = tool.bake_stroke_layout([frame], 0)
+        self.assertEqual(len(layout["neighbors"]), 3)
+        self.assertEqual(len(layout["indices"]), 18)
+        frame["outline_to"].pop()
+        with self.assertRaisesRegex(ValueError, "correspondence"):
+            tool.bake_stroke_layout([frame], 0)
 
 
 class BeatTargetTests(unittest.TestCase):

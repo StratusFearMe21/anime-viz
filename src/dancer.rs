@@ -1,9 +1,6 @@
 //! Vector poses traced from the source video, played against the song's audio clock.
 
-use bevy::{
-    camera::visibility::RenderLayers, gizmos::config::GizmoConfigGroup, prelude::*,
-    window::PrimaryWindow,
-};
+use bevy::prelude::*;
 use palette::{FromColor, Okhsl, Srgb};
 use serde::Deserialize;
 
@@ -16,6 +13,8 @@ use crate::{
     settings::{DancerVisualSettings, VisualSettings},
     visualizer::is_bass_with,
 };
+
+mod render;
 
 pub struct DancerPlugin;
 
@@ -59,17 +58,15 @@ impl Plugin for DancerPlugin {
         .init_resource::<VisualSettings>()
         .init_resource::<PlaybackClock>()
         .init_resource::<BassFlash>()
-        .init_gizmo_group::<DancerGizmos>()
-        .add_systems(Startup, spawn_dancer)
+        .add_plugins(render::DancerRenderPlugin)
         .add_systems(
             Update,
             (
-                apply_stroke_settings,
                 reset_on_seek,
                 advance_dancer,
                 update_beat_target,
                 update_bass_flash,
-                draw_dancer,
+                render::draw_dancer,
             )
                 .chain()
                 .in_set(DancerPoseSystems)
@@ -78,9 +75,6 @@ impl Plugin for DancerPlugin {
         );
     }
 }
-
-#[derive(Default, Reflect, GizmoConfigGroup)]
-struct DancerGizmos;
 
 #[derive(Resource)]
 struct BassFlash {
@@ -163,11 +157,12 @@ struct OutlineFrame {
     outline_to: Vec<[f32; 2]>,
     details_forward: Vec<Vec<[f32; 2]>>,
     details_backward: Vec<Vec<[f32; 2]>>,
+    stroke_layout: render::StrokeLayout,
 }
 
 impl OutlineClip {
     pub(crate) fn embedded() -> Self {
-        Self::from_json(include_str!("../assets/animations/anime-dancing.json"))
+        Self::from_json(include_str!("../assets/animations/anime-dancer.json"))
             .expect("embedded dancer keyframes must be valid")
     }
 
@@ -180,7 +175,7 @@ impl OutlineClip {
 
     fn from_json(json: &str) -> Result<Self, String> {
         let clip: Self = serde_json::from_str(json).map_err(|error| error.to_string())?;
-        if clip.version != 3 || clip.interpolation != "motion_guided_linear" {
+        if clip.version != 4 || clip.interpolation != "motion_guided_linear" {
             return Err("unsupported outline animation format".into());
         }
         if !clip.source_bpm.is_finite()
@@ -240,10 +235,13 @@ impl OutlineClip {
                 }
             }
         }
+        for (index, frame) in clip.frames.iter().enumerate() {
+            frame.stroke_layout.validate(clip.stroke_paths(index))?;
+        }
         Ok(clip)
     }
 
-    fn frame_at(&self, seconds: f64) -> (&OutlineFrame, &OutlineFrame, f32) {
+    fn frame_index_at(&self, seconds: f64) -> (usize, f32) {
         let phase = seconds.rem_euclid(self.duration_seconds);
         let index = self
             .frames
@@ -257,7 +255,39 @@ impl OutlineClip {
             next.seconds
         };
         let alpha = ((phase - current.seconds) / (end - current.seconds)) as f32;
-        (current, next, alpha)
+        (index, alpha)
+    }
+
+    fn frame_at(&self, seconds: f64) -> (&OutlineFrame, &OutlineFrame, f32) {
+        let (index, alpha) = self.frame_index_at(seconds);
+        (
+            &self.frames[index],
+            &self.frames[(index + 1) % self.frames.len()],
+            alpha,
+        )
+    }
+
+    fn stroke_paths(&self, index: usize) -> impl Iterator<Item = render::StrokePath<'_>> {
+        let current = &self.frames[index];
+        let next = &self.frames[(index + 1) % self.frames.len()];
+        std::iter::once(render::StrokePath::new(
+            &current.outline_from,
+            &current.outline_to,
+            0,
+        ))
+        .chain(
+            current
+                .details
+                .iter()
+                .zip(&current.details_forward)
+                .map(|(from, to)| render::StrokePath::new(from, to, 1)),
+        )
+        .chain(
+            next.details_backward
+                .iter()
+                .zip(&next.details)
+                .map(|(from, to)| render::StrokePath::new(from, to, 2)),
+        )
     }
 
     fn beat_target_at(&self, seconds: f64) -> Vec2 {
@@ -266,6 +296,7 @@ impl OutlineClip {
     }
 }
 
+#[cfg(test)]
 fn interpolate_path<'a>(
     from: &'a [[f32; 2]],
     to: &'a [[f32; 2]],
@@ -335,25 +366,6 @@ impl OutlineDancer {
 
     fn source_seconds(&self, source_bpm: f64) -> f64 {
         self.beats * 60.0 / source_bpm
-    }
-}
-
-fn spawn_dancer(mut commands: Commands, mut configs: ResMut<GizmoConfigStore>) {
-    let (config, _) = configs.config_mut::<DancerGizmos>();
-    config.render_layers = RenderLayers::layer(1);
-    config.line.width = 2.5;
-    commands.spawn((
-        Name::new("BPM-synchronized outline dancer"),
-        OutlineDancer::default(),
-    ));
-}
-
-fn apply_stroke_settings(settings: Res<VisualSettings>, mut configs: ResMut<GizmoConfigStore>) {
-    if !settings.is_changed() {
-        return;
-    }
-    if configs.config::<DancerGizmos>().0.line.width != settings.dancer_stroke_width {
-        configs.config_mut::<DancerGizmos>().0.line.width = settings.dancer_stroke_width;
     }
 }
 
@@ -430,54 +442,6 @@ fn update_bass_flash(
     }
 }
 
-fn draw_dancer(
-    mut gizmos: Gizmos<DancerGizmos>,
-    clip: Res<OutlineClip>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    dancers: Query<&OutlineDancer>,
-    settings: Res<VisualSettings>,
-    flash: Res<BassFlash>,
-    palette: Res<ScenePalette>,
-) {
-    if !settings.dancer.enabled {
-        return;
-    }
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let height = dancer_height(
-        Vec2::new(window.width(), window.height()),
-        clip.aspect_ratio,
-        &settings.dancer,
-    );
-    for dancer in &dancers {
-        let (pose, next, alpha) = clip.frame_at(dancer.source_seconds(clip.source_bpm));
-        // Reuse the linear conversion across all of the interior strokes too.
-        let color = flash.color_with(*palette, &settings).to_linear();
-        gizmos.linestrip_2d(
-            interpolate_path(&pose.outline_from, &pose.outline_to, alpha)
-                .map(|point| point * height),
-            color,
-        );
-        if settings.dancer.full_outline {
-            // Advect both drawings with video motion and blend strokes that appear or
-            // disappear under occlusion, rather than switching the details abruptly.
-            for (path, forward) in pose.details.iter().zip(&pose.details_forward) {
-                gizmos.linestrip_2d(
-                    interpolate_path(path, forward, alpha).map(|point| point * height),
-                    color.with_alpha(1.0 - alpha),
-                );
-            }
-            for (backward, path) in next.details_backward.iter().zip(&next.details) {
-                gizmos.linestrip_2d(
-                    interpolate_path(backward, path, alpha).map(|point| point * height),
-                    color.with_alpha(alpha),
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,7 +454,7 @@ mod tests {
             bloom::SceneBloomPlugin,
             midi_playback::MidiNoteApproachEvent,
             note_outline::{NoteOutline, OutlineShape},
-            visualizer::VisualizerPlugin,
+            visualizer::{BassSpawnGuide, VisualizerPlugin},
         };
         use bevy::{
             render::view::screenshot::{Screenshot, ScreenshotCaptured},
@@ -530,7 +494,9 @@ mod tests {
                 150.0
             };
             settings.shapes.show_bass_spawn_point = !matches!(smoke.phase, 1 | 3);
-            settings.dancer.enabled = smoke.phase != 3;
+            settings.dancer.enabled = smoke.phase != 4;
+            settings.dancer.full_outline = matches!(smoke.phase, 2 | 3 | 5 | 6);
+            settings.dancer_stroke_width = if smoke.phase == 5 { 6.0 } else { 2.5 };
             // The foot target is close to the bottom edge. Keep its ring alive
             // beyond a 300px radius, as a centered ring would be at this age.
             clocks.single_mut().unwrap().set_test_position(
@@ -542,7 +508,7 @@ mod tests {
             mut commands: Commands,
             mut smoke: ResMut<Smoke>,
             mut dancers: Query<&mut OutlineDancer>,
-            outlines: Query<Entity, With<NoteOutline>>,
+            outlines: Query<Entity, (With<NoteOutline>, Without<BassSpawnGuide>)>,
             mut notes: NoteMessages,
             mut window: Single<&mut Window>,
             mut exit: MessageWriter<AppExit>,
@@ -691,6 +657,22 @@ mod tests {
                 );
             }
             let image = event.image.clone().try_into_dynamic().unwrap().to_rgb8();
+            // The dancer uses Neon's cyan; notes are salmon and guides red.
+            // Missing/failed dancer shaders must fail this test even when the
+            // note meshes and their target positions still render correctly.
+            let dancer_pixels = image
+                .pixels()
+                .filter(|pixel| {
+                    let [r, g, b] = pixel.0.map(u16::from);
+                    g > r + 32 && b > r + 32
+                })
+                .count();
+            assert_eq!(
+                dancer_pixels > 100,
+                settings.dancer.enabled,
+                "dancer visibility at phase {}: {dancer_pixels} cyan pixels",
+                smoke.phase
+            );
             let scale = Vec2::new(image.width() as f32, image.height() as f32) / size;
             if settings.shapes.show_bass_spawn_point {
                 let pixel = Vec2::new(size.x * 0.5 + expected.x, size.y * 0.5 - expected.y) * scale;
@@ -853,8 +835,7 @@ mod tests {
     #[test]
     fn dancer_settings_update_the_outline_without_restarting_the_pose_or_flash() {
         let mut app = App::new();
-        app.init_resource::<VisualSettings>()
-            .init_gizmo_group::<DancerGizmos>();
+        app.init_resource::<VisualSettings>();
         let entity = app
             .world_mut()
             .spawn(OutlineDancer {
@@ -868,18 +849,6 @@ mod tests {
             s.dancer.min_height = 500.0;
             s.dancer_stroke_width = 6.0;
         }
-        app.world_mut()
-            .run_system_once(apply_stroke_settings)
-            .unwrap();
-        assert_eq!(
-            app.world()
-                .resource::<GizmoConfigStore>()
-                .config::<DancerGizmos>()
-                .0
-                .line
-                .width,
-            6.0
-        );
         assert_eq!(app.world().get::<OutlineDancer>(entity).unwrap().beats, 3.0);
         let mut flash = BassFlash::default();
         flash.hit(127);
@@ -905,7 +874,7 @@ mod tests {
     }
 
     fn clip() -> OutlineClip {
-        OutlineClip::from_json(include_str!("../assets/animations/anime-dancing.json")).unwrap()
+        OutlineClip::from_json(include_str!("../assets/animations/anime-dancer.json")).unwrap()
     }
 
     #[test]
@@ -990,7 +959,7 @@ mod tests {
     #[test]
     fn missing_or_invalid_beat_targets_are_rejected() {
         let original: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/animations/anime-dancing.json")).unwrap();
+            serde_json::from_str(include_str!("../assets/animations/anime-dancer.json")).unwrap();
         for value in [
             serde_json::Value::Null,
             serde_json::json!([0.0]),
