@@ -158,6 +158,29 @@ or AAC sample-rate/channel/bitrate combinations report an error; lower the
 requested rate when needed. The specified defaults are 192,000 bits/s for audio
 and 5,000,000 bits/s for video.
 
+Use `--target-size 100MB` to calculate the H.264 bitrate from a desired total
+MP4 size and the song's duration:
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --target-size 100MB -o song.mp4
+```
+
+Sizes accept bytes, decimal `KB`/`MB`/`GB` (also `K`/`M`/`G`), or binary
+`KiB`/`MiB`/`GiB`, ignoring case. Fractions such as `2.5MiB` are accepted and
+rounded to whole bytes. The budget reserves 2% (at least 16 KiB) for MP4 metadata
+and encoder variation, subtracts CBR audio including AAC priming/padding, and
+uses the remainder for video. Audio defaults to 192K; `--audio-bitrate` can
+change that budget. Video uses VBR with the calculated average as its peak and
+a 100 ms buffer to limit bursts in short clips. Resolution, FPS, audio sample
+rate/channels, profile and preset keep their selected values.
+
+Target size is approximate: hardware encoding and content complexity can produce
+smaller or larger files. This is not a guaranteed upload-size limit. The command
+prints the calculated video bitrate and the actual completed size. A size too
+small for audio and overhead, or requiring an unsupported bitrate, reports an
+error. `--target-size` conflicts with explicit `--video-bitrate`,
+`--video-max-bitrate`, `--video-rate-control`, and `--audio-vbr` options.
+
 `render --help` lists the encoder controls. These options affect export only:
 
 | Argument | Values and behavior |
@@ -177,8 +200,8 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking be
 ```
 
 Device support still determines which video profiles and rate-control modes can
-be used. Presets are hints that a backend may ignore. VBR/CBR uses a fixed
-two-second buffer (VideoToolbox selects its own CBR window), with the default
+be used. Presets are hints that a backend may ignore. Without `--target-size`,
+VBR/CBR uses a fixed two-second buffer (VideoToolbox selects its own CBR window), with the default
 usage hint and encoder-selected keyframe interval and reference limit. The GPU
 converter supports only BT.709 limited-range NV12, so color space/range stay
 fixed. MP4 stores SPS/PPS separately and raw AAC packets, so inline stream headers

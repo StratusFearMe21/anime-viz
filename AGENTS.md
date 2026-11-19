@@ -97,6 +97,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
 | `src/export.rs`, `src/export/` | Offline CLI frame stepping, offscreen HDR capture, GPU H.264, FDK AAC and MP4 muxing |
 | `src/export/options.rs` | CLI encoder controls, supported AAC rates and video-option validation |
+| `src/export/size.rs` | Target file-size parsing and approximate video bitrate budgeting |
 | `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Beat This!/SongFormer analysis and merge orchestration |
 | `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
@@ -157,8 +158,9 @@ game's `text::tests` filter and Q/T controls do not apply here.
   and a two-second buffer. `--video-rate-control vbr|cbr|disabled|encoder-default`
   selects all gpu-video rate modes; bitrate is unused for the last two.
   `--video-max-bitrate` overrides the VBR peak (at least the average) and is valid
-  only for VBR. VBR/CBR windows stay fixed at two seconds; VideoToolbox selects
-  its own CBR window. Reject incompatible options before opening the input/GPU.
+  only for VBR. Without `--target-size`, VBR/CBR windows stay fixed at two seconds;
+  VideoToolbox selects its own CBR window. Reject incompatible options before
+  opening the input/GPU.
   Retain device rate validation. Expose `--video-profile baseline|main|high`
   (omission selects device max) and `--video-preset high-quality|balanced|low-latency`
   (default high-quality). Preset hints may be backend-dependent. Keep the default
@@ -168,6 +170,20 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Inline stream parameters remain false because MP4 stores SPS/PPS separately.
   Do not restore the former resolution/FPS-derived bitrate or per-channel AAC
   auto rate. These are CLI export settings, independent of playback appearance.
+  `--target-size SIZE` selects an approximate total MP4 size, calculating the VBR
+  average from the complete output-frame duration (`ceil(duration * fps) / fps`).
+  Parse positive byte counts or fractional decimal KB/MB/GB (also K/M/G) and
+  binary KiB/MiB/GiB, case-insensitively, rounded to whole bytes fitting u64.
+  Reserve 2% (at least 16 KiB) for MP4 overhead/encoder variation, then subtract
+  CBR AAC bytes including the actual encoder's priming/padded frame count.
+  Use the remaining bytes for video with VBR peak equal to the calculated
+  average and a 100 ms buffer, limiting burst-driven overshoot on short clips.
+  Keep 192K audio unless `--audio-bitrate` overrides it; retain selected
+  resolution, FPS, sample rate/channels, profile and preset. Reject conflicts
+  with explicit video bitrate/max-bitrate/rate-control and audio VBR at CLI parse
+  time. Reject insufficient budgets and bitrates outside u32 before GPU setup;
+  retain hardware validation too. Report the calculated bitrate and final file
+  size. This single-pass hardware target is approximate, never a hard size cap.
   Require even dimensions
   2–16384 within GPU limits and integer FPS 1–240. Reuse the native scene plugins
   and saved appearance settings without Winit, AudioPlugin, egui toolbars or an
@@ -1232,6 +1248,7 @@ lockfile remain independent. Do not reintroduce runtime tempo analysis.
 ## Validation and workspace care
 
 Export unit tests cover CLI bounds/defaults, encoder option conflicts/propagation,
+target-size units/conflicts/budget limits and AAC priming/padding size estimates,
 audio rate/channel conversion, all five FDK VBR qualities, bitrate parsing and propagation,
 AAC-LC rate limits, progressive MP4 box order, interleaved chunk offsets,
 unchanged samples/timing edits, 64-bit layout, offline note dispatch, H.264 AVC

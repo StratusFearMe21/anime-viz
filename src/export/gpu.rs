@@ -45,7 +45,7 @@ mod encoder;
 mod mux;
 
 pub(super) fn render_song(
-    options: RenderOptions,
+    mut options: RenderOptions,
     settings: Option<LoadedSettings>,
 ) -> Result<(), String> {
     options.video_encoder.validate(options.video_bitrate)?;
@@ -56,6 +56,18 @@ pub(super) fn render_song(
     let output = output_path(&options.output, &source)?;
     let audio = audio::SongAudio::load(&source, options.audio_bitrate, &options.audio_encoder)?;
     let duration = audio.duration();
+    let frames = frame_count(duration, options.fps);
+    if let Some(target) = options.target_size {
+        options.video_bitrate = target.video_bitrate(
+            frames as f64 / f64::from(options.fps),
+            audio.estimated_cbr_bytes()?,
+        )?;
+        eprintln!(
+            "Target MP4 size: {} bytes (approximate); calculated H.264 target: {} bits/s",
+            target.bytes(),
+            options.video_bitrate.bits_per_second()
+        );
+    }
     let sequence = match midi::load_companion(&source) {
         Ok(Some(companion)) => companion.sequence,
         Ok(None) => {
@@ -78,7 +90,6 @@ pub(super) fn render_song(
         &context.device,
         &context.queue,
     )?;
-    let frames = frame_count(duration, options.fps);
     eprintln!(
         "Rendering {frames} frames at {}x{}, {} FPS to {}",
         options.resolution.width,
@@ -154,6 +165,16 @@ pub(super) fn render_song(
     encoder.finish(frames, audio)?;
     let progressive = temporary.0.join("progressive.mp4");
     mux::make_progressive(&video, &progressive)?;
+    if let Some(target) = options.target_size {
+        let bytes = fs::metadata(&progressive)
+            .map_err(|error| format!("Read completed export size: {error}"))?
+            .len();
+        eprintln!(
+            "Final MP4 size: {bytes} bytes ({:.1}% of the {}-byte target)",
+            bytes as f64 / target.bytes() as f64 * 100.0,
+            target.bytes()
+        );
+    }
     fs::rename(&progressive, &output)
         .map_err(|error| format!("Save {}: {error}", output.display()))?;
     eprintln!("Saved {}", output.display());

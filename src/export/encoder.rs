@@ -36,13 +36,23 @@ fn encoder_parameters(
     let settings = &options.video_encoder;
     settings.validate(options.video_bitrate)?;
     let bitrate = u64::from(options.video_bitrate.bits_per_second());
-    let virtual_buffer_size = Duration::from_secs(2);
+    // File-size targets need a tight peak/window: the ordinary two-second
+    // VBR burst allowance can dominate the size of short clips.
+    let virtual_buffer_size = if options.target_size.is_some() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(2)
+    };
     let rate_control = match settings.video_rate_control {
         VideoRateControl::Vbr => RateControl::VariableBitrate {
             average_bitrate: bitrate,
-            max_bitrate: settings
-                .video_max_bitrate
-                .map_or(bitrate * 2, |rate| u64::from(rate.bits_per_second())),
+            max_bitrate: if options.target_size.is_some() {
+                bitrate
+            } else {
+                settings
+                    .video_max_bitrate
+                    .map_or(bitrate * 2, |rate| u64::from(rate.bits_per_second()))
+            },
             virtual_buffer_size,
         },
         VideoRateControl::Cbr => RateControl::ConstantBitrate {
@@ -470,6 +480,19 @@ mod tests {
                     | ("encoder-default", RateControl::EncoderDefault)
             ));
         }
+
+        let mut options = parse_render(&["--target-size", "100MB"]).unwrap();
+        options.video_bitrate = options
+            .target_size
+            .unwrap()
+            .video_bitrate(200.0, 4_800_000)
+            .unwrap();
+        let output = encoder_parameters(&options, ProfileH264::High)
+            .unwrap()
+            .output_parameters;
+        assert!(matches!(output.rate_control, RateControl::VariableBitrate {
+            average_bitrate: 3_728_000, max_bitrate: 3_728_000, virtual_buffer_size
+        } if virtual_buffer_size == Duration::from_millis(100)));
     }
 
     #[test]

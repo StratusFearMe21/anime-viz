@@ -141,6 +141,25 @@ impl SongAudio {
         self.frames() as f64 / f64::from(self.sample_rate())
     }
 
+    /// CBR budget including AAC frames needed for priming and the padded tail.
+    pub fn estimated_cbr_bytes(&self) -> Result<u64, String> {
+        let BitRate::Cbr(bitrate) = self.bit_rate else {
+            return Err("--target-size requires CBR audio; omit --audio-vbr".into());
+        };
+        let info = self
+            .encoder
+            .info()
+            .map_err(|error| format!("Read FDK AAC size budget: {error}"))?;
+        let hop = u64::from(info.frameLength);
+        if hop == 0 {
+            return Err("FDK returned a zero AAC frame length".into());
+        }
+        let samples = (self.frames() + u64::from(info.nDelay)).div_ceil(hop) * hop;
+        let bytes = (u128::from(samples) * u128::from(bitrate))
+            .div_ceil(u128::from(self.sample_rate()) * 8);
+        u64::try_from(bytes).map_err(|_| "AAC size budget exceeds u64".into())
+    }
+
     pub fn delay(&self) -> Result<u64, String> {
         self.encoder
             .info()
@@ -373,6 +392,14 @@ mod tests {
             )
             .unwrap();
             let info = song.encoder.info().unwrap();
+            let estimated_bytes = if quality.is_none() {
+                let bytes = song.estimated_cbr_bytes().unwrap();
+                assert!(bytes > (frames as u64 * u64::from(bitrate) / u64::from(rate.get()) / 8));
+                Some(bytes)
+            } else {
+                assert!(song.estimated_cbr_bytes().is_err());
+                None
+            };
             let delay = song.delay().unwrap();
             let temporary = super::super::TemporaryExport::new(&std::env::temp_dir()).unwrap();
             let path = temporary.0.join("audio.mp4");
@@ -427,13 +454,23 @@ mod tests {
             decoder.config_raw(&configuration).unwrap();
             let mut decoded = Vec::new();
             let mut last_packet = Vec::new();
+            let mut encoded_bytes = 0u64;
             for index in 1..=reader.sample_count(1).unwrap() {
                 let sample = reader.read_sample(1, index).unwrap().unwrap();
+                encoded_bytes += sample.bytes.len() as u64;
                 assert_eq!(decoder.fill(&sample.bytes).unwrap(), sample.bytes.len());
                 last_packet = sample.bytes.to_vec();
                 let mut pcm = vec![0; info.frameLength as usize * channels];
                 decoder.decode_frame(&mut pcm).unwrap();
                 decoded.extend(pcm);
+            }
+            if let Some(estimated_bytes) = estimated_bytes {
+                let frame_bytes = (u64::from(bitrate) * u64::from(info.frameLength))
+                    .div_ceil(u64::from(rate.get()) * 8);
+                assert!(
+                    estimated_bytes.abs_diff(encoded_bytes) <= frame_bytes,
+                    "AAC size budget {estimated_bytes} differs from encoded size {encoded_bytes}"
+                );
             }
             // FDK's decoder reports its own additional output buffering delay.
             // It is separate from the encoder priming in the container. Drain

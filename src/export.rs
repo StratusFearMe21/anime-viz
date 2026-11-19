@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 mod options;
 use options::{AudioEncoderOptions, VideoEncoderOptions};
+mod size;
+use size::TargetSize;
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod gpu;
@@ -20,6 +22,9 @@ pub struct RenderOptions {
     /// Output frames per second.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub fps: u32,
+    /// Approximate total MP4 size (e.g. 100MB or 100MiB); calculates the video bitrate.
+    #[arg(long, value_name = "SIZE", conflicts_with_all = ["video_bitrate", "video_rate_control", "video_max_bitrate", "audio_vbr"])]
+    pub target_size: Option<TargetSize>,
     /// AAC bitrate in bits/s; decimal K/M/G suffixes are accepted (e.g. 192K).
     #[arg(
         long,
