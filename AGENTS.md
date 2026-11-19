@@ -146,7 +146,9 @@ game's `text::tests` filter and Q/T controls do not apply here.
   instead and conflicts with an explicit `--audio-bitrate`; use zero (unspecified)
   for the MP4 VBR average bitrate, never the unused CBR default.
   `--audio-sample-rate HZ` explicitly resamples to any supported MPEG-4 AAC rate
-  from 8000 through 96000 Hz; without it retain the automatic <=48 kHz policy.
+  from 8000 through 96000 Hz; without it retain the source rate whenever AAC
+  supports it, including 64000, 88200 and 96000 Hz. Fall back to 48000 Hz only
+  for unsupported source rates.
   `--audio-channels mono|stereo` averages stereo channels or duplicates mono;
   omission preserves the source. Validate CBR against the final rate/channels.
   Keep raw AAC transport and MPEG-4 AAC-LC fixed: MP4 requires raw packets, the
@@ -155,15 +157,13 @@ game's `text::tests` filter and Q/T controls do not apply here.
   and a two-second buffer. `--video-rate-control vbr|cbr|disabled|encoder-default`
   selects all gpu-video rate modes; bitrate is unused for the last two.
   `--video-max-bitrate` overrides the VBR peak (at least the average) and is valid
-  only for VBR. `--video-buffer-seconds` overrides VBR/CBR windows, finite
-  0.001–4294967.295 seconds, fitting Vulkan's u32 milliseconds; VideoToolbox
-  selects its own CBR window. Reject incompatible options before opening the input/GPU.
-  Retain device rate validation. Expose positive `--video-idr-period` and
-  `--video-max-references` (omission retains device preferences; macOS ignores
-  references), `--video-profile baseline|main|high` (omission selects device max),
-  `--video-preset high-quality|balanced|low-latency` (default high-quality),
-  and `--video-usage default|transcoding|streaming|recording|conferencing` (default
-  default). These preset/usage hints may be backend-dependent. Color space/range
+  only for VBR. VBR/CBR windows stay fixed at two seconds; VideoToolbox selects
+  its own CBR window. Reject incompatible options before opening the input/GPU.
+  Retain device rate validation. Expose `--video-profile baseline|main|high`
+  (omission selects device max) and `--video-preset high-quality|balanced|low-latency`
+  (default high-quality). Preset hints may be backend-dependent. Keep the default
+  usage hint, encoder-preferred keyframe interval and reference limit fixed.
+  Color space/range
   remain BT.709 limited because the GPU converter supports only that combination.
   Inline stream parameters remain false because MP4 stores SPS/PPS separately.
   Do not restore the former resolution/FPS-derived bitrate or per-channel AAC
@@ -191,8 +191,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   conversion; do not linearize the source RGB a second time. Acquire a fresh
   `EncodeTexture` per output frame and write NV12 directly into its `VideoTexture`.
   Release render-world texture references before handing ownership to the encoder.
-  `--video-max-in-flight-submissions` selects 1–3 (default 3). Allow at most three
-  encode submissions in flight, drain callback chunks in
+  Allow at most three encode submissions in flight, drain callback chunks in
   timestamp order, and flush all pending frames before verifying counts and
   finalizing the MP4. No production pixel mapping, CPU RGB conversion or raw frame
   uploads are used. Do not describe this as literally free of all GPU copies.
@@ -207,8 +206,9 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Do not silently change inherited adapter policy. On Linux, run video encoding
   validation with `MESA_VK_DEVICE_SELECT=10de:28a0!`
   and `ANV_DEBUG=video-decode,video-encode` per the user's instruction.
-  Rodio decodes mono/stereo PCM, retaining supported sample rates <=48 kHz
-  and converting other rates to 48 kHz with `UniformSourceIterator`. Preserve
+  Rodio decodes mono/stereo PCM, retaining AAC-supported source sample rates
+  and converting unsupported rates to 48 kHz with `UniformSourceIterator` unless
+  `--audio-sample-rate` explicitly selects another supported rate. Preserve
   source alignment and rounded frame counts; convert each channel independently.
   This converter uses linear interpolation, replacing the former sinc filter.
   Encode AAC-LC with `fdk-aac`; its bundled

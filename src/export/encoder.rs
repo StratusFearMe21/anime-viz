@@ -18,15 +18,15 @@ use gpu_video::{
     EncodeTexture, EncodedOutputChunk, InputFrame, VideoAdapterExt, VideoDevice, VideoDeviceExt,
     WgpuTexturesEncoderH264,
     parameters::{
-        ColorRange, ColorSpace, EncoderParametersH264, EncoderPreset, EncoderUsage, ProfileH264,
-        RateControl, VideoDeviceDescriptor, VideoParameters,
+        ColorRange, ColorSpace, EncoderParametersH264, EncoderPreset, ProfileH264, RateControl,
+        VideoDeviceDescriptor, VideoParameters,
     },
 };
 use mp4::{AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
 
 use crate::export::{
     RenderOptions,
-    options::{VideoPreset, VideoProfile, VideoRateControl, VideoUsage},
+    options::{VideoPreset, VideoProfile, VideoRateControl},
 };
 
 fn encoder_parameters(
@@ -36,9 +36,7 @@ fn encoder_parameters(
     let settings = &options.video_encoder;
     settings.validate(options.video_bitrate)?;
     let bitrate = u64::from(options.video_bitrate.bits_per_second());
-    let virtual_buffer_size = settings
-        .video_buffer_seconds
-        .unwrap_or(Duration::from_secs(2));
+    let virtual_buffer_size = Duration::from_secs(2);
     let rate_control = match settings.video_rate_control {
         VideoRateControl::Vbr => RateControl::VariableBitrate {
             average_bitrate: bitrate,
@@ -62,20 +60,11 @@ fn encoder_parameters(
     };
     let mut output_parameters =
         VideoDevice::encoder_output_parameters_high_quality(profile, rate_control);
-    output_parameters.idr_period = settings.video_idr_period;
-    output_parameters.max_references = settings.video_max_references;
     output_parameters.preset = match settings.video_preset {
         VideoPreset::HighQuality => EncoderPreset::HighQuality,
         VideoPreset::Balanced => EncoderPreset::Balanced,
         VideoPreset::LowLatency => EncoderPreset::LowLatency,
     };
-    output_parameters.usage_flags = Some(match settings.video_usage {
-        VideoUsage::Default => EncoderUsage::Default,
-        VideoUsage::Transcoding => EncoderUsage::Transcoding,
-        VideoUsage::Streaming => EncoderUsage::Streaming,
-        VideoUsage::Recording => EncoderUsage::Recording,
-        VideoUsage::Conferencing => EncoderUsage::Conferencing,
-    });
     // MP4 stores SPS/PPS separately; these tags must match the GPU converter.
     output_parameters.inline_stream_params = Some(false);
     output_parameters.color_space = Some(ColorSpace::BT709);
@@ -87,7 +76,7 @@ fn encoder_parameters(
             target_framerate: options.fps.into(),
         },
         output_parameters,
-        max_in_flight_submissions: Some(settings.video_max_in_flight_submissions),
+        max_in_flight_submissions: Some(3),
     })
 }
 
@@ -365,6 +354,7 @@ fn annex_b_to_avcc(data: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use crate::export::tests::parse_render;
+    use gpu_video::parameters::EncoderUsage;
     use std::io::Cursor;
 
     #[test]
@@ -407,20 +397,10 @@ mod tests {
             "8M",
             "--video-max-bitrate",
             "12M",
-            "--video-buffer-seconds",
-            "1.25",
             "--video-profile",
             "baseline",
             "--video-preset",
             "balanced",
-            "--video-usage",
-            "recording",
-            "--video-idr-period",
-            "48",
-            "--video-max-references",
-            "2",
-            "--video-max-in-flight-submissions",
-            "1",
         ])
         .unwrap();
         let params = encoder_parameters(&options, ProfileH264::High).unwrap();
@@ -436,13 +416,13 @@ mod tests {
             params.input_parameters.target_framerate.denominator.get(),
             1
         );
-        assert_eq!(params.max_in_flight_submissions, Some(1));
+        assert_eq!(params.max_in_flight_submissions, Some(3));
         let output = params.output_parameters;
         assert!(matches!(output.profile, ProfileH264::Baseline));
         assert!(matches!(output.preset, EncoderPreset::Balanced));
-        assert!(matches!(output.usage_flags, Some(EncoderUsage::Recording)));
-        assert_eq!(output.idr_period.unwrap().get(), 48);
-        assert_eq!(output.max_references.unwrap().get(), 2);
+        assert!(matches!(output.usage_flags, Some(EncoderUsage::Default)));
+        assert!(output.idr_period.is_none());
+        assert!(output.max_references.is_none());
         let RateControl::VariableBitrate {
             average_bitrate,
             max_bitrate,
@@ -453,7 +433,7 @@ mod tests {
         };
         assert_eq!(
             (average_bitrate, max_bitrate, virtual_buffer_size),
-            (8_000_000, 12_000_000, Duration::from_millis(1250))
+            (8_000_000, 12_000_000, Duration::from_secs(2))
         );
         assert_eq!(output.inline_stream_params, Some(false));
         assert_eq!(output.color_space, Some(ColorSpace::BT709));
@@ -464,25 +444,21 @@ mod tests {
             "cbr",
             "--video-bitrate",
             "6M",
-            "--video-buffer-seconds",
-            "0.5",
             "--video-preset",
             "low-latency",
             "--video-profile",
             "main",
-            "--video-usage",
-            "streaming",
         ])
         .unwrap();
         let output = encoder_parameters(&options, ProfileH264::High)
             .unwrap()
             .output_parameters;
         assert!(
-            matches!(output.rate_control, RateControl::ConstantBitrate { bitrate: 6_000_000, virtual_buffer_size } if virtual_buffer_size == Duration::from_millis(500))
+            matches!(output.rate_control, RateControl::ConstantBitrate { bitrate: 6_000_000, virtual_buffer_size } if virtual_buffer_size == Duration::from_secs(2))
         );
         assert!(matches!(output.preset, EncoderPreset::LowLatency));
         assert!(matches!(output.profile, ProfileH264::Main));
-        assert!(matches!(output.usage_flags, Some(EncoderUsage::Streaming)));
+        assert!(matches!(output.usage_flags, Some(EncoderUsage::Default)));
         for mode in ["disabled", "encoder-default"] {
             let options = parse_render(&["--video-rate-control", mode]).unwrap();
             let output = encoder_parameters(&options, ProfileH264::High)

@@ -61,10 +61,10 @@ impl SongAudio {
             (1, Some(AudioChannels::Stereo)) => pcm.data.push(pcm.data[0].clone()),
             _ => {}
         }
-        // Keep the automatic <=48 kHz policy unless the user requests an AAC rate.
+        // Preserve the source rate whenever AAC supports it, unless explicitly overridden.
         let native_rate = pcm.sample_rate.get();
         let rate = options.audio_sample_rate.unwrap_or_else(|| {
-            if native_rate <= 48_000 && AAC_RATES.contains(&native_rate) {
+            if AAC_RATES.contains(&native_rate) {
                 pcm.sample_rate
             } else {
                 NonZeroU32::new(48_000).unwrap()
@@ -289,9 +289,10 @@ mod tests {
             (44100, 44100),
             (48000, 48000),
             (50000, 48000),
-            (64000, 48000),
-            (88200, 48000),
-            (96000, 48000),
+            (64000, 64000),
+            (88200, 88200),
+            (96000, 96000),
+            (192000, 48000),
         ] {
             let frames = 100003usize;
             let samples: Vec<u8> = (0..frames)
@@ -363,7 +364,6 @@ mod tests {
             let rate = NonZeroU32::new(rate).unwrap();
             let options = AudioEncoderOptions {
                 audio_vbr: quality,
-                audio_sample_rate: Some(rate),
                 ..Default::default()
             };
             let song = SongAudio::from_pcm(

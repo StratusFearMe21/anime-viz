@@ -1,7 +1,7 @@
 //! Encoder controls compatible with the GPU NV12 conversion and MP4 container.
 
 use clap::{Args, ValueEnum};
-use std::{num::NonZeroU32, time::Duration};
+use std::num::NonZeroU32;
 
 #[derive(Args, Debug)]
 pub struct VideoEncoderOptions {
@@ -17,15 +17,6 @@ pub struct VideoEncoderOptions {
     /// VBR peak bitrate; defaults to twice --video-bitrate. Accepts K/M/G.
     #[arg(long, value_name = "BITRATE", help_heading = "Video encoding")]
     pub video_max_bitrate: Option<super::Bitrate>,
-    /// VBR/CBR buffer duration in seconds (default: 2; minimum: 0.001).
-    #[arg(long, value_parser = parse_buffer_seconds, value_name = "SECONDS", help_heading = "Video encoding")]
-    pub video_buffer_seconds: Option<Duration>,
-    /// Frames between IDR keyframes; omitted uses the encoder's preferred period.
-    #[arg(long, value_name = "FRAMES", help_heading = "Video encoding")]
-    pub video_idr_period: Option<NonZeroU32>,
-    /// P-frame reference limit; omitted uses the device maximum. Ignored on macOS.
-    #[arg(long, value_name = "COUNT", help_heading = "Video encoding")]
-    pub video_max_references: Option<NonZeroU32>,
     /// H.264 profile; omitted selects the highest profile supported by the device.
     #[arg(
         long,
@@ -43,18 +34,6 @@ pub struct VideoEncoderOptions {
         help_heading = "Video encoding"
     )]
     pub video_preset: VideoPreset,
-    /// Encoder content/usage hint.
-    #[arg(
-        long,
-        value_enum,
-        default_value = "default",
-        value_name = "USAGE",
-        help_heading = "Video encoding"
-    )]
-    pub video_usage: VideoUsage,
-    /// Maximum video submissions in flight (1-3).
-    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=3), value_name = "COUNT", help_heading = "Video encoding")]
-    pub video_max_in_flight_submissions: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -79,15 +58,6 @@ pub enum VideoPreset {
     LowLatency,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum VideoUsage {
-    Default,
-    Transcoding,
-    Streaming,
-    Recording,
-    Conferencing,
-}
-
 impl VideoEncoderOptions {
     pub fn validate(&self, bitrate: super::Bitrate) -> Result<(), String> {
         match self.video_rate_control {
@@ -102,30 +72,10 @@ impl VideoEncoderOptions {
             _ if self.video_max_bitrate.is_some() => {
                 return Err("--video-max-bitrate requires --video-rate-control vbr".into());
             }
-            VideoRateControl::Disabled | VideoRateControl::EncoderDefault
-                if self.video_buffer_seconds.is_some() =>
-            {
-                return Err(
-                    "--video-buffer-seconds requires --video-rate-control vbr or cbr".into(),
-                );
-            }
             _ => {}
         }
         Ok(())
     }
-}
-
-fn parse_buffer_seconds(value: &str) -> Result<Duration, String> {
-    let seconds = value
-        .parse::<f64>()
-        .map_err(|_| "Buffer duration must be a number of seconds")?;
-    let duration = Duration::try_from_secs_f64(seconds)
-        .map_err(|_| "Buffer duration must be finite and positive")?;
-    // Vulkan represents this duration as an unsigned 32-bit millisecond count.
-    if !(1..=u128::from(u32::MAX)).contains(&duration.as_millis()) {
-        return Err("Buffer duration must be between 0.001 and 4294967.295 seconds".into());
-    }
-    Ok(duration)
 }
 
 #[derive(Args, Debug, Default)]
@@ -133,7 +83,7 @@ pub struct AudioEncoderOptions {
     /// AAC VBR quality, 1 (very low) to 5 (very high); omitted uses CBR.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5), conflicts_with = "audio_bitrate", value_name = "QUALITY", help_heading = "Audio encoding")]
     pub audio_vbr: Option<u8>,
-    /// Resample audio to this AAC rate in Hz; omitted preserves supported rates <=48 kHz.
+    /// Resample audio to this AAC rate in Hz; omitted keeps the source rate if supported, else 48 kHz.
     #[arg(long, value_parser = parse_sample_rate, value_name = "HZ", help_heading = "Audio encoding")]
     pub audio_sample_rate: Option<NonZeroU32>,
     /// Convert audio to mono or stereo; omitted preserves the source channels.
@@ -170,13 +120,6 @@ mod tests {
     #[test]
     fn cli_rejects_invalid_encoder_values_and_conflicting_aac_rates() {
         for (flag, values) in [
-            ("--video-idr-period", &["0", "-1", "4294967296"][..]),
-            ("--video-max-references", &["0", "-1"][..]),
-            ("--video-max-in-flight-submissions", &["0", "4"][..]),
-            (
-                "--video-buffer-seconds",
-                &["0", "0.0009", "-1", "NaN", "inf", "4294968", "1e100"][..],
-            ),
             ("--video-max-bitrate", &["0", "5G", "bad"][..]),
             ("--audio-vbr", &["0", "6", "medium"][..]),
             ("--audio-sample-rate", &["0", "12345", "48000.0"][..]),
@@ -184,7 +127,6 @@ mod tests {
             ("--video-profile", &["auto", "invalid"][..]),
             ("--video-rate-control", &["invalid"][..]),
             ("--video-preset", &["invalid"][..]),
-            ("--video-usage", &["invalid"][..]),
         ] {
             for value in values {
                 assert!(
@@ -192,6 +134,18 @@ mod tests {
                     "accepted {flag} {value}"
                 );
             }
+        }
+        for (flag, value) in [
+            ("--video-usage", "recording"),
+            ("--video-max-in-flight-submissions", "1"),
+            ("--video-max-references", "2"),
+            ("--video-idr-period", "60"),
+            ("--video-buffer-seconds", "1"),
+        ] {
+            assert_eq!(
+                parse_render(&[flag, value]).unwrap_err().kind(),
+                clap::error::ErrorKind::UnknownArgument
+            );
         }
         assert!(parse_render(&["--audio-vbr", "3", "--audio-bitrate", "128K"]).is_err());
         for quality in 1..=5 {
@@ -220,14 +174,14 @@ mod tests {
             vec![
                 "--video-rate-control",
                 "disabled",
-                "--video-buffer-seconds",
-                "1",
+                "--video-max-bitrate",
+                "8M",
             ],
             vec![
                 "--video-rate-control",
                 "encoder-default",
-                "--video-buffer-seconds",
-                "1",
+                "--video-max-bitrate",
+                "8M",
             ],
         ] {
             let options = parse_render(&args).unwrap();

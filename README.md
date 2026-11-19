@@ -164,26 +164,22 @@ and 5,000,000 bits/s for video.
 | --- | --- |
 | `--video-rate-control MODE` | `vbr` (default), `cbr`, `disabled`, `encoder-default`. `--video-bitrate` supplies the VBR average or CBR rate; it is unused in the last two modes. |
 | `--video-max-bitrate RATE` | VBR peak, at least `--video-bitrate`; defaults to twice that rate. Uses the same bitrate units. Only valid with VBR. |
-| `--video-buffer-seconds SECONDS` | VBR/CBR buffer duration, default 2 seconds. Finite values from 0.001 through 4294967.295; fractional seconds are accepted. VideoToolbox chooses its own CBR window. |
-| `--video-idr-period FRAMES` | Positive number of frames between IDR keyframes. Omit for the encoder's preferred interval (or 30 frames if unavailable). |
-| `--video-max-references COUNT` | Positive P-frame reference limit, clamped by the device. Omit for the device maximum. VideoToolbox manages references internally and ignores this option. |
 | `--video-profile PROFILE` | `baseline`, `main`, `high`. Omit for the highest device-supported profile. |
 | `--video-preset PRESET` | `high-quality` (default), `balanced`, `low-latency`. Quality/latency hint. |
-| `--video-usage USAGE` | `default` (default), `transcoding`, `streaming`, `recording`, `conferencing`. Content/usage hint. |
-| `--video-max-in-flight-submissions COUNT` | 1–3, default 3; limits concurrent video submissions and GPU memory use. |
 | `--audio-vbr QUALITY` | FDK VBR quality 1–5: very low, low, medium, high, very high. Replaces CBR and conflicts with an explicit `--audio-bitrate`. VBR MP4 bitrate metadata is unspecified rather than a CBR target. |
 | `--audio-sample-rate HZ` | Resample to 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200 or 96000 Hz. Omit for the automatic rate policy below. |
 | `--audio-channels CHANNELS` | `mono` or `stereo`. Omit to preserve the source. Stereo-to-mono averages the two channels; mono-to-stereo duplicates the channel. |
 
-For example, use CBR video with a one-second buffer, keyframes every 60 frames,
-and VBR audio resampled to 44.1 kHz mono:
+For example, use CBR video and VBR audio resampled to 44.1 kHz mono:
 
 ```sh
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --video-rate-control cbr --video-bitrate 8M --video-buffer-seconds 1 --video-idr-period 60 --video-profile high --audio-vbr 4 --audio-sample-rate 44100 --audio-channels mono -o song.mp4
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --video-rate-control cbr --video-bitrate 8M --video-profile high --audio-vbr 4 --audio-sample-rate 44100 --audio-channels mono -o song.mp4
 ```
 
 Device support still determines which video profiles and rate-control modes can
-be used. Presets and usage values are hints that a backend may ignore. The GPU
+be used. Presets are hints that a backend may ignore. VBR/CBR uses a fixed
+two-second buffer (VideoToolbox selects its own CBR window), with the default
+usage hint and encoder-selected keyframe interval and reference limit. The GPU
 converter supports only BT.709 limited-range NV12, so color space/range stay
 fixed. MP4 stores SPS/PPS separately and raw AAC packets, so inline stream headers
 and AAC transport stay fixed too. AAC's audio object type remains MPEG-4 AAC-LC;
@@ -208,8 +204,7 @@ textures. On macOS these are two IOSurface-backed Metal plane textures shared
 with VideoToolbox; Vulkan uses a single NV12 texture. Both paths preserve the
 sRGB/unorm views so conversion reads the original display RGB values.
 
-Encoding allows up to three frames in flight by default, configurable down to one;
-completion callbacks deliver
+Encoding allows up to three frames in flight; completion callbacks deliver
 compressed chunks, and finalization flushes all pending frames before checking
 timestamps/counts and finishing the MP4. There is no CPU pixel readback, CPU
 RGB→NV12 conversion or frame re-upload. Only compressed H.264 data reaches the
@@ -236,8 +231,9 @@ video capabilities. Use the vendor/device IDs appropriate for other machines.
 Audio is decoded natively and encoded as **AAC-LC with `fdk-aac`**; `mp4` writes
 both tracks. No FFmpeg executable, Python environment, inference models, display
 server or audio output device is needed. Mono and stereo files are supported.
-Without `--audio-sample-rate`, common sample rates through 48 kHz are retained;
-higher and nonstandard rates are resampled to 48 kHz. Explicit rates are applied
+Without `--audio-sample-rate`, the source sample rate is retained whenever AAC
+supports it, including 64, 88.2 and 96 kHz. Unsupported source rates are resampled
+to 48 kHz. Explicit rates are applied
 with the same native Rodio resampler. CBR limits are checked against the selected
 output rate and channel count. MP4 edit lists compensate for AAC encoder delay and
 padding to preserve synchronization and the original duration. Building FDK's
