@@ -4,6 +4,9 @@ use bevy::prelude::{Entity, Resource};
 use clap::Args;
 use std::path::PathBuf;
 
+mod options;
+use options::{AudioEncoderOptions, VideoEncoderOptions};
+
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod gpu;
 
@@ -18,11 +21,25 @@ pub struct RenderOptions {
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub fps: u32,
     /// AAC bitrate in bits/s; decimal K/M/G suffixes are accepted (e.g. 192K).
-    #[arg(long, default_value = "192K", value_name = "BITRATE")]
+    #[arg(
+        long,
+        default_value = "192K",
+        value_name = "BITRATE",
+        help_heading = "Audio encoding"
+    )]
     pub audio_bitrate: Bitrate,
     /// H.264 target bitrate in bits/s; decimal K/M/G suffixes are accepted (e.g. 5M).
-    #[arg(long, default_value = "5M", value_name = "BITRATE")]
+    #[arg(
+        long,
+        default_value = "5M",
+        value_name = "BITRATE",
+        help_heading = "Video encoding"
+    )]
     pub video_bitrate: Bitrate,
+    #[command(flatten)]
+    pub video_encoder: VideoEncoderOptions,
+    #[command(flatten)]
+    pub audio_encoder: AudioEncoderOptions,
     /// Destination MP4, replaced only after a successful export.
     #[arg(short, long, default_value = "out.mp4")]
     pub output: PathBuf,
@@ -112,6 +129,19 @@ pub fn render_song(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    pub(super) fn parse_render(args: &[&str]) -> Result<RenderOptions, clap::Error> {
+        let cli = crate::Cli::try_parse_from(
+            ["oscili", "render", "song.wav"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let Some(crate::Command::Render(options)) = cli.command else {
+            unreachable!("render subcommand")
+        };
+        Ok(options)
+    }
 
     #[test]
     fn bitrates_accept_decimal_ffmpeg_units_and_reject_invalid_values() {

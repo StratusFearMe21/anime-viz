@@ -96,6 +96,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/audio_decode.rs` | Offline Rodio PCM decoding for stem analysis and export rate conversion |
 | `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
 | `src/export.rs`, `src/export/` | Offline CLI frame stepping, offscreen HDR capture, GPU H.264, FDK AAC and MP4 muxing |
+| `src/export/options.rs` | CLI encoder controls, supported AAC rates and video-option validation |
 | `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Beat This!/SongFormer analysis and merge orchestration |
 | `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
@@ -139,10 +140,32 @@ game's `text::tests` filter and Q/T controls do not apply here.
   60 FPS, 192K AAC, 5M H.264, out.mp4. Bitrates follow FFmpeg's bits/s convention:
   decimal K/k, M and G suffixes, fractional values such as 2.5M, or raw
   numbers. Require finite positive values fitting u32, rounded to whole bits/s.
-  Audio is a total-stream CBR rate passed unchanged to FDK and the MP4 AAC config;
+  By default audio is a total-stream CBR rate passed unchanged to FDK and the MP4 AAC config;
   reject requests above AAC-LC's 6 * sample_rate * channels bits/s limit before
-  FDK can silently clamp them. Video is the requested VBR average with twice that
-  rate as the peak and a two-second buffer; retain device rate validation.
+  FDK can silently clamp them. `--audio-vbr 1..5` selects FDK's five VBR qualities
+  instead and conflicts with an explicit `--audio-bitrate`; use zero (unspecified)
+  for the MP4 VBR average bitrate, never the unused CBR default.
+  `--audio-sample-rate HZ` explicitly resamples to any supported MPEG-4 AAC rate
+  from 8000 through 96000 Hz; without it retain the automatic <=48 kHz policy.
+  `--audio-channels mono|stereo` averages stereo channels or duplicates mono;
+  omission preserves the source. Validate CBR against the final rate/channels.
+  Keep raw AAC transport and MPEG-4 AAC-LC fixed: MP4 requires raw packets, the
+  current mux/timing path supports AAC-LC, and the locked FDK wrapper forces SBR off.
+  Video defaults to the requested VBR average with twice that rate as the peak
+  and a two-second buffer. `--video-rate-control vbr|cbr|disabled|encoder-default`
+  selects all gpu-video rate modes; bitrate is unused for the last two.
+  `--video-max-bitrate` overrides the VBR peak (at least the average) and is valid
+  only for VBR. `--video-buffer-seconds` overrides VBR/CBR windows, finite
+  0.001–4294967.295 seconds, fitting Vulkan's u32 milliseconds; VideoToolbox
+  selects its own CBR window. Reject incompatible options before opening the input/GPU.
+  Retain device rate validation. Expose positive `--video-idr-period` and
+  `--video-max-references` (omission retains device preferences; macOS ignores
+  references), `--video-profile baseline|main|high` (omission selects device max),
+  `--video-preset high-quality|balanced|low-latency` (default high-quality),
+  and `--video-usage default|transcoding|streaming|recording|conferencing` (default
+  default). These preset/usage hints may be backend-dependent. Color space/range
+  remain BT.709 limited because the GPU converter supports only that combination.
+  Inline stream parameters remain false because MP4 stores SPS/PPS separately.
   Do not restore the former resolution/FPS-derived bitrate or per-channel AAC
   auto rate. These are CLI export settings, independent of playback appearance.
   Require even dimensions
@@ -168,7 +191,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
   conversion; do not linearize the source RGB a second time. Acquire a fresh
   `EncodeTexture` per output frame and write NV12 directly into its `VideoTexture`.
   Release render-world texture references before handing ownership to the encoder.
-  Allow at most three encode submissions in flight, drain callback chunks in
+  `--video-max-in-flight-submissions` selects 1–3 (default 3). Allow at most three
+  encode submissions in flight, drain callback chunks in
   timestamp order, and flush all pending frames before verifying counts and
   finalizing the MP4. No production pixel mapping, CPU RGB conversion or raw frame
   uploads are used. Do not describe this as literally free of all GPU copies.
@@ -1207,7 +1231,8 @@ lockfile remain independent. Do not reintroduce runtime tempo analysis.
 
 ## Validation and workspace care
 
-Export unit tests cover CLI bounds/defaults, bitrate parsing and propagation,
+Export unit tests cover CLI bounds/defaults, encoder option conflicts/propagation,
+audio rate/channel conversion, all five FDK VBR qualities, bitrate parsing and propagation,
 AAC-LC rate limits, progressive MP4 box order, interleaved chunk offsets,
 unchanged samples/timing edits, 64-bit layout, offline note dispatch, H.264 AVC
 framing and AAC-LC round trips using the encoder's reported delay, including

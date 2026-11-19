@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 
-use super::{Bitrate, ExportClock, RenderOptions, Resolution};
+#[cfg(test)]
+use super::Bitrate;
+use super::{ExportClock, RenderOptions, Resolution};
 use bevy::{
     app::PluginsState,
     camera::RenderTarget,
@@ -46,12 +48,13 @@ pub(super) fn render_song(
     options: RenderOptions,
     settings: Option<LoadedSettings>,
 ) -> Result<(), String> {
+    options.video_encoder.validate(options.video_bitrate)?;
     let source = options
         .file
         .canonicalize()
         .map_err(|error| format!("Open {}: {error}", options.file.display()))?;
     let output = output_path(&options.output, &source)?;
-    let audio = audio::SongAudio::load(&source, options.audio_bitrate)?;
+    let audio = audio::SongAudio::load(&source, options.audio_bitrate, &options.audio_encoder)?;
     let duration = audio.duration();
     let sequence = match midi::load_companion(&source) {
         Ok(Some(companion)) => companion.sequence,
@@ -70,10 +73,8 @@ pub(super) fn render_song(
     let context = encoder::VideoContext::new()?;
     let mut encoder = encoder::VideoEncoder::new(
         &video,
-        options.resolution,
-        options.fps,
+        &options,
         audio.sample_rate(),
-        options.video_bitrate,
         &context.device,
         &context.queue,
     )?;
@@ -86,9 +87,13 @@ pub(super) fn render_song(
         output.display()
     );
     eprintln!(
-        "Bitrates: H.264 {} bits/s target, AAC {} bits/s",
+        "Encoding: H.264 {:?}, {} bits/s target; AAC {}",
+        options.video_encoder.video_rate_control,
         options.video_bitrate.bits_per_second(),
-        options.audio_bitrate.bits_per_second()
+        options.audio_encoder.audio_vbr.map_or_else(
+            || format!("{} bits/s CBR", options.audio_bitrate.bits_per_second()),
+            |quality| format!("VBR quality {quality}"),
+        )
     );
     let mut app = render_app(options.resolution, context.render_creation, settings);
     while app.plugins_state() == PluginsState::Adding {
@@ -558,16 +563,18 @@ mod tests {
         assert_eq!(&capture.read_rgba(&mut app).unwrap()[..3], &[128, 64, 32]);
         let temporary = TemporaryExport::new(&std::env::temp_dir()).unwrap();
         let output = temporary.0.join("color.mp4");
-        let mut encoder = encoder::VideoEncoder::new(
-            &output,
-            size,
-            24,
-            48000,
-            Bitrate(5000000),
-            &context.device,
-            &context.queue,
-        )
-        .unwrap();
+        let crate::Command::Render(mut options) =
+            crate::Cli::try_parse_from(["oscili", "render", "song.wav", "--fps", "24"])
+                .unwrap()
+                .command
+                .unwrap()
+        else {
+            panic!("render command")
+        };
+        options.resolution = size;
+        let mut encoder =
+            encoder::VideoEncoder::new(&output, &options, 48000, &context.device, &context.queue)
+                .unwrap();
         // Exceed the three-frame submission limit to exercise texture reuse,
         // asynchronous completion and the final flush on both video backends.
         let frames = 8;
@@ -590,6 +597,7 @@ mod tests {
         let audio = audio::SongAudio::from_pcm(
             crate::audio_decode::DecodedAudio::new(vec![vec![0.0; frames as usize * 2000]], rate),
             Bitrate(192000),
+            &options.audio_encoder,
         )
         .unwrap();
         encoder.finish(frames, audio).unwrap();

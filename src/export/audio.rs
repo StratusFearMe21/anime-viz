@@ -7,8 +7,9 @@ use std::{
     path::Path,
 };
 
-use super::Bitrate;
 use crate::audio_decode::{DecodedAudio, decode_file};
+use crate::export::Bitrate;
+use crate::export::options::{AAC_RATES, AudioChannels, AudioEncoderOptions};
 use fdk_aac::enc::{
     AudioObjectType as FdkObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport,
 };
@@ -17,33 +18,27 @@ use mp4::{
     SampleFreqIndex, TrackConfig, WriteBox,
 };
 
-// MPEG-4 Audio samplingFrequencyIndex table, also used by the MP4 config.
-const AAC_RATES: [u32; 12] = [
-    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
-];
-
 pub(super) struct SongAudio {
     pcm: DecodedAudio,
     encoder: Encoder,
     config: AacConfig,
+    bit_rate: BitRate,
 }
 
 impl SongAudio {
-    pub fn load(path: &Path, bitrate: Bitrate) -> Result<Self, String> {
-        let pcm = decode_file(path)?;
-        // Keep supported native rates through 48 kHz; convert higher and
-        // nonstandard rates to 48 kHz for AAC and MP4 compatibility.
-        let rate = pcm.sample_rate.get();
-        let rate = if rate <= 48_000 && AAC_RATES.contains(&rate) {
-            pcm.sample_rate
-        } else {
-            NonZeroU32::new(48_000).unwrap()
-        };
-        let pcm = pcm.resample(rate)?;
-        Self::from_pcm(pcm, bitrate)
+    pub fn load(
+        path: &Path,
+        bitrate: Bitrate,
+        options: &AudioEncoderOptions,
+    ) -> Result<Self, String> {
+        Self::from_pcm(decode_file(path)?, bitrate, options)
     }
 
-    pub(super) fn from_pcm(pcm: DecodedAudio, bitrate: Bitrate) -> Result<Self, String> {
+    pub(super) fn from_pcm(
+        mut pcm: DecodedAudio,
+        bitrate: Bitrate,
+        options: &AudioEncoderOptions,
+    ) -> Result<Self, String> {
         let channels = pcm.data.len();
         let frames = pcm.data.first().map_or(0, Vec::len);
         if frames == 0
@@ -53,6 +48,30 @@ impl SongAudio {
         {
             return Err("Audio is empty, nonfinite, or has inconsistent channel lengths".into());
         }
+        if !matches!(channels, 1 | 2) {
+            return Err("fdk-aac supports mono or stereo music files".into());
+        }
+        match (channels, options.audio_channels) {
+            (2, Some(AudioChannels::Mono)) => {
+                let right = pcm.data.pop().unwrap();
+                for (left, right) in pcm.data[0].iter_mut().zip(right) {
+                    *left = *left * 0.5 + right * 0.5;
+                }
+            }
+            (1, Some(AudioChannels::Stereo)) => pcm.data.push(pcm.data[0].clone()),
+            _ => {}
+        }
+        // Keep the automatic <=48 kHz policy unless the user requests an AAC rate.
+        let native_rate = pcm.sample_rate.get();
+        let rate = options.audio_sample_rate.unwrap_or_else(|| {
+            if native_rate <= 48_000 && AAC_RATES.contains(&native_rate) {
+                pcm.sample_rate
+            } else {
+                NonZeroU32::new(48_000).unwrap()
+            }
+        });
+        let pcm = pcm.resample(rate)?;
+        let channels = pcm.data.len();
         let channel_mode = match channels {
             1 => ChannelMode::Mono,
             2 => ChannelMode::Stereo,
@@ -69,21 +88,36 @@ impl SongAudio {
         // AAC-LC permits 6144 bits per channel in a 1024-sample frame.
         // Reject impossible requests rather than let FDK silently clamp them.
         let maximum = sample_rate * channels as u32 * 6;
-        if bitrate > maximum {
+        if options.audio_vbr.is_none() && bitrate > maximum {
             return Err(format!(
                 "AAC bitrate {bitrate} bits/s exceeds the {maximum} bits/s limit for {sample_rate} Hz, {channels} channel(s); lower --audio-bitrate"
             ));
         }
+        let bit_rate = match options.audio_vbr {
+            None => BitRate::Cbr(bitrate),
+            Some(1) => BitRate::VbrVeryLow,
+            Some(2) => BitRate::VbrLow,
+            Some(3) => BitRate::VbrMedium,
+            Some(4) => BitRate::VbrHigh,
+            Some(5) => BitRate::VbrVeryHigh,
+            _ => return Err("--audio-vbr must be between 1 and 5".into()),
+        };
         let encoder = Encoder::new(EncoderParams {
-            bit_rate: BitRate::Cbr(bitrate),
+            bit_rate,
             sample_rate,
             transport: Transport::Raw,
             channels: channel_mode,
             audio_object_type: FdkObjectType::Mpeg4LowComplexity,
         })
-        .map_err(|error| format!("Configure FDK AAC encoder at {bitrate} bits/s for {sample_rate} Hz, {channels} channel(s): {error}"))?;
+        .map_err(|error| format!("Configure FDK AAC encoder with {bit_rate:?} for {sample_rate} Hz, {channels} channel(s): {error}"))?;
         let config = AacConfig {
-            bitrate,
+            // MPEG-4 uses zero for an unspecified VBR average; do not advertise
+            // the CBR default as though it were the selected VBR rate.
+            bitrate: if options.audio_vbr.is_some() {
+                0
+            } else {
+                bitrate
+            },
             profile: AudioObjectType::AacLowComplexity,
             freq_index: SampleFreqIndex::try_from(freq_index).map_err(|error| error.to_string())?,
             chan_conf: ChannelConfig::try_from(channels as u8)
@@ -93,6 +127,7 @@ impl SongAudio {
             pcm,
             encoder,
             config,
+            bit_rate,
         })
     }
 
@@ -119,10 +154,10 @@ impl SongAudio {
         track_id: u32,
     ) -> Result<(), String> {
         eprintln!(
-            "Encoding AAC audio at {} Hz, {} channels, {} bits/s…",
+            "Encoding AAC audio at {} Hz, {} channels, {:?}…",
             self.sample_rate(),
             self.pcm.data.len(),
-            self.config.bitrate,
+            self.bit_rate,
         );
         let mut track = TrackConfig::from(self.config.clone());
         track.timescale = self.sample_rate();
@@ -277,7 +312,8 @@ mod tests {
             bytes.extend_from_slice(&(samples.len() as u32).to_le_bytes());
             bytes.extend_from_slice(&samples);
             std::fs::write(&path, bytes).unwrap();
-            let song = SongAudio::load(&path, Bitrate(32000)).unwrap();
+            let song =
+                SongAudio::load(&path, Bitrate(32000), &AudioEncoderOptions::default()).unwrap();
             assert_eq!(song.sample_rate(), expected_rate);
             assert_eq!(song.config.freq_index.freq(), expected_rate);
             assert_eq!(song.pcm.channels(), 2);
@@ -297,10 +333,15 @@ mod tests {
 
     #[test]
     fn aac_roundtrip_preserves_channels_audio_alignment_and_partial_tail() {
-        for (rate, channels, frames, bitrate) in [
-            (44100, 1, 8329, 96000),
-            (48000, 2, 8329, 192000),
-            (8000, 1, 137, 32000),
+        for (rate, channels, frames, bitrate, quality) in [
+            (44100, 1, 8329, 96000, None),
+            (48000, 2, 8329, 192000, None),
+            (8000, 1, 137, 32000, None),
+            (48000, 2, 8329, 0, Some(1)),
+            (44100, 1, 8329, 0, Some(2)),
+            (32000, 2, 8329, 0, Some(3)),
+            (88200, 1, 8329, 0, Some(4)),
+            (96000, 2, 8329, 0, Some(5)),
         ] {
             let data: Vec<Vec<f32>> = (0..channels)
                 .map(|channel| {
@@ -320,8 +361,17 @@ mod tests {
                 })
                 .collect();
             let rate = NonZeroU32::new(rate).unwrap();
-            let song = SongAudio::from_pcm(DecodedAudio::new(data.clone(), rate), Bitrate(bitrate))
-                .unwrap();
+            let options = AudioEncoderOptions {
+                audio_vbr: quality,
+                audio_sample_rate: Some(rate),
+                ..Default::default()
+            };
+            let song = SongAudio::from_pcm(
+                DecodedAudio::new(data.clone(), rate),
+                Bitrate(if quality.is_some() { 192000 } else { bitrate }),
+                &options,
+            )
+            .unwrap();
             let info = song.encoder.info().unwrap();
             let delay = song.delay().unwrap();
             let temporary = super::super::TemporaryExport::new(&std::env::temp_dir()).unwrap();
@@ -433,11 +483,58 @@ mod tests {
     }
 
     #[test]
+    fn cli_audio_conversion_changes_pcm_and_encoder_configuration_together() {
+        for (source, channel_arg, expected_channels, expected_sample) in [
+            (vec![vec![0.25; 105], vec![0.75; 105]], "mono", 1, 0.5),
+            (vec![vec![0.25; 105]], "stereo", 2, 0.25),
+        ] {
+            let options = crate::export::tests::parse_render(&[
+                "--audio-sample-rate",
+                "32000",
+                "--audio-channels",
+                channel_arg,
+                "--audio-bitrate",
+                "64K",
+            ])
+            .unwrap();
+            let audio = SongAudio::from_pcm(
+                DecodedAudio::new(source, NonZeroU32::new(44100).unwrap()),
+                options.audio_bitrate,
+                &options.audio_encoder,
+            )
+            .unwrap();
+            assert_eq!(audio.sample_rate(), 32000);
+            assert_eq!(
+                audio.frames(),
+                76,
+                "round duration on the destination sample clock"
+            );
+            assert_eq!(audio.pcm.channels(), expected_channels);
+            assert!(
+                audio
+                    .pcm
+                    .data
+                    .iter()
+                    .flatten()
+                    .all(|sample| (sample - expected_sample).abs() < 1e-6)
+            );
+            assert_eq!(
+                audio.encoder.info().unwrap().inputChannels as usize,
+                expected_channels
+            );
+            assert_eq!(audio.config.freq_index.freq(), 32000);
+            assert_eq!(audio.config.chan_conf as usize, expected_channels);
+            assert_eq!(audio.config.bitrate, 64000);
+        }
+    }
+
+    #[test]
     fn impossible_aac_bitrates_fail_before_fdk_can_clamp_them() {
         let rate = NonZeroU32::new(8000).unwrap();
         let error = SongAudio::from_pcm(
             DecodedAudio::new(vec![vec![0.0; 1024]], rate),
             Bitrate(192000),
+            &AudioEncoderOptions::default(),
         )
         .err()
         .expect("192k is above the mono 8 kHz AAC-LC limit");
