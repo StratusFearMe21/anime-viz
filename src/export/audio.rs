@@ -197,9 +197,9 @@ impl SongAudio {
 }
 
 /// mp4 0.14 exposes edit lists through its parsed boxes, but not its writer.
-/// Its generated moov is last: rewrite just that metadata, leaving mdat and all
-/// chunk offsets untouched. Keep the priming frame for correct decoder overlap,
-/// while the edit presents exactly the original PCM samples starting at zero.
+/// Its intermediate moov is last: install timing edits before the progressive
+/// remux relocates metadata and chunks. Keep the priming frame for correct decoder
+/// overlap, while the edit presents the original PCM samples starting at zero.
 pub(super) fn trim_encoder_delay(mut file: File, samples: u64, delay: u64) -> Result<(), String> {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let size = file.metadata()?.len();
@@ -346,6 +346,9 @@ mod tests {
             writer.write_end().unwrap();
             let file = writer.into_writer().into_inner().unwrap();
             trim_encoder_delay(file, frames as u64, delay).unwrap();
+            let progressive = temporary.0.join("progressive.mp4");
+            super::super::mux::make_progressive(&path, &progressive).unwrap();
+            let path = progressive;
             let file = File::open(&path).unwrap();
             let length = file.metadata().unwrap().len();
             let mut reader = Mp4Reader::read_header(file, length).unwrap();

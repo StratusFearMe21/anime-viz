@@ -190,9 +190,14 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Encode AAC-LC with `fdk-aac`; its bundled
   native library needs a C/C++ compiler. The safe wrapper lacks EOF/flush: feed
   zero padding until output covers the original samples plus reported delay.
-  `mp4` muxes both tracks. Rewrite only the final moov box to install edit lists
+  `mp4` muxes both tracks. Install edit lists in the intermediate final moov
   using FDK's `nDelayCore`, retaining priming samples for decoder overlap and
-  trimming the padded tail. Keep all mdat chunk offsets intact. Do not require
+  trimming the padded tail. Before publishing, `src/export/mux.rs` natively
+  remuxes into another owned temporary artifact with moov before mdat and
+  roughly one-second audio/video chunks interleaved by exact rational decode
+  time. Copy compressed chunks with bounded memory, preserve every sample and
+  all timing/codec metadata, and rewrite chunk offsets as co64 with an extended
+  mdat header for files exceeding 4 GiB. Do not require
   FFmpeg or Python. Show `indicatif` progress for video and audio. The video bar
   shows completed media time as `HH:MM:SS.mmm`, capped at the original duration,
   and average realtime speed (completed media seconds / elapsed render seconds).
@@ -1203,7 +1208,8 @@ lockfile remain independent. Do not reintroduce runtime tempo analysis.
 ## Validation and workspace care
 
 Export unit tests cover CLI bounds/defaults, bitrate parsing and propagation,
-AAC-LC rate limits, offline note dispatch, H.264 AVC
+AAC-LC rate limits, progressive MP4 box order, interleaved chunk offsets,
+unchanged samples/timing edits, 64-bit layout, offline note dispatch, H.264 AVC
 framing and AAC-LC round trips using the encoder's reported delay, including
 mono/stereo, leading silence and partial tails. The ignored GPU test
 `export::gpu::tests::offscreen_scene_captures_artwork_at_exact_size_and_frozen_time`

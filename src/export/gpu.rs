@@ -39,6 +39,8 @@ mod audio;
 mod capture;
 #[path = "encoder.rs"]
 mod encoder;
+#[path = "mux.rs"]
+mod mux;
 
 pub(super) fn render_song(
     options: RenderOptions,
@@ -145,7 +147,10 @@ pub(super) fn render_song(
     progress.finish_and_clear();
     drop(app);
     encoder.finish(frames, audio)?;
-    fs::rename(&video, &output).map_err(|error| format!("Save {}: {error}", output.display()))?;
+    let progressive = temporary.0.join("progressive.mp4");
+    mux::make_progressive(&video, &progressive)?;
+    fs::rename(&progressive, &output)
+        .map_err(|error| format!("Save {}: {error}", output.display()))?;
     eprintln!("Saved {}", output.display());
     Ok(())
 }
@@ -588,6 +593,8 @@ mod tests {
         )
         .unwrap();
         encoder.finish(frames, audio).unwrap();
-        std::fs::copy(output, "/tmp/oscili-export-color.mp4").unwrap();
+        let progressive = temporary.0.join("progressive.mp4");
+        mux::make_progressive(&output, &progressive).unwrap();
+        std::fs::copy(progressive, "/tmp/oscili-export-color.mp4").unwrap();
     }
 }

@@ -208,6 +208,13 @@ are resampled to 48 kHz. MP4 edit lists compensate for AAC encoder delay and
 padding to preserve synchronization and the original duration. Building FDK's
 bundled library requires a C/C++ compiler in addition to the native Bevy tools.
 
+Exports support progressive browser playback: the MP4 playback index (`moov`)
+is placed before the media, and roughly one-second audio/video chunks are
+interleaved by decode time. A native finalization pass copies the compressed
+chunks without re-encoding, preserving audio timing and video quality. Browsers
+can start playback while the file downloads; HTTP byte-range support also allows
+seeking into parts of the file that have not downloaded yet.
+
 Video and audio progress bars are shown in a terminal. The video bar includes the
 rendered timestamp (`HH:MM:SS.mmm`) and average speed relative to realtime
 (for example, `3.2× realtime`). Speed measures completed video seconds per wall
