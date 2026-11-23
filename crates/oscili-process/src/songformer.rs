@@ -11,7 +11,7 @@ use ort::{
 };
 
 use crate::{
-    Audio, Error, ProgressReporter,
+    Audio, Error, ProgressReporter, SongSection,
     progress::with_spinner,
     session::{InferenceSession, SessionConfig, tensor_output, validate_outlets},
 };
@@ -23,14 +23,6 @@ const MIN_SAMPLES: usize = 2160;
 const FRAME_RATE: f64 = 8.333;
 const CLASS_COUNT: usize = 128;
 const LABEL_COUNT: usize = 8;
-
-/// A labeled section on the original song timeline, in seconds.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SongSection {
-    pub start: f64,
-    pub end: f64,
-    pub label: String,
-}
 
 /// Analyze mono or stereo PCM with the default ONNX Runtime provider order.
 /// Reports progress by completed analysis window.

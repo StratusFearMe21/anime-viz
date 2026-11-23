@@ -2,7 +2,7 @@ run *args:
     RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" {{args}}
 
 process *args:
-    cargo run --release -- process process "{{args}}"
+    RUSTFLAGS="-Z threads=22" cargo +nightly run --release --features processing -- process process "{{args}}"
 
 check:
     RUSTFLAGS="-Z threads=22" cargo +nightly check --all-targets --features "bevy/dynamic_linking bevy/debug"

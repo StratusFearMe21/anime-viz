@@ -1,4 +1,4 @@
-//! Draw the whole scene into one HDR intermediate and bloom it before the UI.
+//! Draw the whole scene into one intermediate and apply bloom before the UI.
 
 use bevy::{
     camera::{
@@ -13,7 +13,7 @@ use bevy::{
         render_phase::{ViewSortedRenderPhases, sort_phase_system},
         render_resource::{
             BlendState, LoadOp, Operations, RenderPassColorAttachment, RenderPassDescriptor,
-            StoreOp,
+            StoreOp, TextureFormat,
         },
         renderer::{RenderContext, RenderGraph, RenderGraphSystems},
         view::{ExtractedWindow, Tonemapping},
@@ -110,25 +110,94 @@ fn detect_capabilities(
     adapter: Option<Res<RenderAdapter>>,
     mut capabilities: ResMut<RenderingCapabilities>,
 ) {
-    if let Some(adapter) = adapter {
-        let color = adapter
-            .get_texture_format_features(bevy::render::render_resource::TextureFormat::Rgba16Float)
-            .flags;
-        let depth = adapter
-            .get_texture_format_features(CORE_2D_DEPTH_FORMAT)
-            .flags;
-        capabilities.msaa = [Msaa::Off, Msaa::Sample2, Msaa::Sample4, Msaa::Sample8]
-            .into_iter()
-            .filter(|mode| {
-                color.sample_count_supported(mode.samples())
-                    && depth.sample_count_supported(mode.samples())
-            })
-            .collect();
+    let Some(adapter) = adapter else {
+        return;
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        use bevy::render::render_resource::{TextureFormatFeatureFlags, TextureUsages};
+
+        let supports_color_target = |format| {
+            let features = adapter.get_texture_format_features(format);
+            features
+                .allowed_usages
+                .contains(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
+                && features.flags.contains(
+                    TextureFormatFeatureFlags::BLENDABLE | TextureFormatFeatureFlags::FILTERABLE,
+                )
+        };
+        capabilities.hdr = supports_color_target(TextureFormat::Rgba16Float);
+        capabilities.bloom =
+            capabilities.hdr && supports_color_target(TextureFormat::Rg11b10Ufloat);
     }
+
+    let color_format = if capabilities.hdr {
+        TextureFormat::Rgba16Float
+    } else {
+        TextureFormat::Rgba8UnormSrgb
+    };
+    let color = adapter.get_texture_format_features(color_format).flags;
+    let depth = adapter
+        .get_texture_format_features(CORE_2D_DEPTH_FORMAT)
+        .flags;
+    capabilities.msaa = [Msaa::Off, Msaa::Sample2, Msaa::Sample4, Msaa::Sample8]
+        .into_iter()
+        .filter(|mode| {
+            color.sample_count_supported(mode.samples())
+                && depth.sample_count_supported(mode.samples())
+        })
+        .collect();
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The GLES adapter reports a general sample limit. WebGL2 exposes the
+        // supported counts for each renderbuffer format on the actual canvas.
+        let counts = webgl_sample_counts(capabilities.hdr).unwrap_or_default();
+        capabilities
+            .msaa
+            .retain(|mode| mode.samples() == 1 || counts.contains(&(mode.samples() as i32)));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn webgl_sample_counts(hdr: bool) -> Option<Vec<i32>> {
+    use wasm_bindgen::JsCast;
+    use web_sys::{HtmlCanvasElement, WebGl2RenderingContext as Gl};
+
+    let canvas = web_sys::window()?
+        .document()?
+        .get_element_by_id("oscili")?
+        .dyn_into::<HtmlCanvasElement>()
+        .ok()?;
+    let gl = canvas.get_context("webgl2").ok()??.dyn_into::<Gl>().ok()?;
+    let samples = |format| {
+        let counts = gl
+            .get_internalformat_parameter(Gl::RENDERBUFFER, format, Gl::SAMPLES)
+            .ok()?;
+        Some(counts.dyn_into::<js_sys::Int32Array>().ok()?.to_vec())
+    };
+    let mut counts = samples(Gl::DEPTH_COMPONENT32F)?;
+    let color_formats: &[u32] = if hdr {
+        &[Gl::RGBA16F]
+    } else {
+        &[Gl::RGBA8, Gl::SRGB8_ALPHA8]
+    };
+    for &format in color_formats {
+        let color = samples(format)?;
+        counts.retain(|count| color.contains(count));
+    }
+    Some(counts)
 }
 
 #[derive(Component)]
 struct SceneCamera;
+
+type SceneEffects = (
+    &'static mut Msaa,
+    &'static mut Tonemapping,
+    Option<&'static mut Bloom>,
+    Has<Hdr>,
+);
 
 fn bloom(amount: f32, settings: &RenderingSettings) -> Bloom {
     Bloom {
@@ -153,21 +222,30 @@ fn bloom(amount: f32, settings: &RenderingSettings) -> Bloom {
 fn setup_camera(
     mut commands: Commands,
     settings: Res<VisualSettings>,
+    capabilities: Option<Res<RenderingCapabilities>>,
     mut egui_settings: ResMut<EguiGlobalSettings>,
 ) {
     egui_settings.auto_create_primary_context = false;
+    let capabilities = capabilities.as_deref();
+    let hdr = capabilities.is_none_or(|caps| caps.hdr);
+    let msaa = capabilities.map_or(settings.rendering.msaa, |caps| {
+        caps.supported_msaa(settings.rendering.msaa)
+    });
     // One view sees every artwork layer. Z ordering draws pitch regions (-2),
     // dancer (-1), notes (0), guides (8..10), then the star (100).
-    // Clear the HDR scene once, bloom it once, then draw the crisp UI.
+    // Clear the scene once, apply any bloom, then draw the crisp UI.
     // Premultiplied output preserves glow, including with transparent clears.
-    commands.spawn((
-        Name::new("Bloomed scene and toolbar camera"),
+    let mut camera = commands.spawn((
+        Name::new("Scene and toolbar camera"),
         Camera2d,
         SceneCamera,
-        Hdr,
         CompositingSpace::Linear,
-        settings.rendering.msaa,
-        settings.rendering.tonemapping,
+        msaa,
+        if hdr {
+            settings.rendering.tonemapping
+        } else {
+            Tonemapping::None
+        },
         Camera {
             msaa_writeback: MsaaWriteback::Off,
             output_mode: CameraOutputMode::Write {
@@ -177,14 +255,19 @@ fn setup_camera(
             ..default()
         },
         RenderLayers::from_layers(&[0, 1, 2, 3]),
-        bloom(settings.bloom_amount, &settings.rendering),
         PrimaryEguiContext,
     ));
+    if hdr {
+        camera.insert(Hdr);
+        if capabilities.is_none_or(|caps| caps.bloom) {
+            camera.insert(bloom(settings.bloom_amount, &settings.rendering));
+        }
+    }
 }
 
 fn apply_bloom_amount(
     settings: Res<VisualSettings>,
-    mut cameras: Query<(&mut Msaa, &mut Tonemapping, &mut Bloom), With<SceneCamera>>,
+    mut cameras: Query<SceneEffects, With<SceneCamera>>,
     mut clear_color: Option<ResMut<ClearColor>>,
     mut winit: Option<ResMut<WinitSettings>>,
     capabilities: Option<Res<RenderingCapabilities>>,
@@ -196,18 +279,17 @@ fn apply_bloom_amount(
         return;
     }
     *previous = Some(next);
-    let msaa = if capabilities
+    let msaa = capabilities
         .as_ref()
-        .is_none_or(|caps| caps.msaa.contains(&render.msaa))
-    {
-        render.msaa
-    } else {
-        Msaa::Sample4
-    };
-    for (mut camera_msaa, mut tone, mut camera_bloom) in &mut cameras {
+        .map_or(render.msaa, |caps| caps.supported_msaa(render.msaa));
+    for (mut camera_msaa, mut tone, camera_bloom, hdr) in &mut cameras {
         camera_msaa.set_if_neq(msaa);
-        tone.set_if_neq(render.tonemapping);
-        *camera_bloom = bloom(settings.bloom_amount, &render);
+        if hdr {
+            tone.set_if_neq(render.tonemapping);
+        }
+        if let Some(mut camera_bloom) = camera_bloom {
+            *camera_bloom = bloom(settings.bloom_amount, &render);
+        }
     }
     if let Some(clear_color) = &mut clear_color {
         clear_color.0 = Color::srgb_u8(
@@ -366,6 +448,36 @@ mod tests {
             app.world().resource::<ClearColor>().0,
             Color::srgb_u8(12, 34, 56)
         );
+    }
+
+    #[test]
+    fn sdr_camera_keeps_supported_msaa_and_skips_hdr_effects_when_settings_change() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<EguiGlobalSettings>()
+            .insert_resource(RenderingCapabilities {
+                msaa: vec![Msaa::Off, Msaa::Sample2],
+                hdr: false,
+                bloom: false,
+            });
+        app.world_mut().run_system_once(setup_camera).unwrap();
+        let world = app.world_mut();
+        let camera = world
+            .query_filtered::<Entity, With<SceneCamera>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(world.get::<Msaa>(camera), Some(&Msaa::Sample2));
+        {
+            let mut settings = world.resource_mut::<VisualSettings>();
+            settings.rendering.msaa = Msaa::Off;
+            settings.rendering.tonemapping = Tonemapping::Reinhard;
+            settings.bloom_amount = 1.0;
+        }
+        world.run_system_once(apply_bloom_amount).unwrap();
+        assert_eq!(world.get::<Msaa>(camera), Some(&Msaa::Off));
+        assert_eq!(world.get::<Tonemapping>(camera), Some(&Tonemapping::None));
+        assert!(world.get::<Hdr>(camera).is_none());
+        assert!(world.get::<Bloom>(camera).is_none());
     }
 
     #[test]

@@ -32,6 +32,7 @@ impl Default for SettingsFile {
 }
 
 impl SettingsFile {
+    #[cfg(any(feature = "cli", test))]
     pub(super) fn load_from_file(path: &Path) -> Result<(VisualSettings, Self), String> {
         let resolved = path
             .canonicalize()
@@ -49,7 +50,7 @@ impl SettingsFile {
         ))
     }
 
-    pub(super) fn load_from_working_directory() -> (VisualSettings, Self) {
+    pub(super) fn load_default() -> (VisualSettings, Self) {
         Self::default().load()
     }
 

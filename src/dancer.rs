@@ -1088,6 +1088,7 @@ mod tests {
         assert_eq!(dancer.source_seconds(120.0), 1.5);
     }
 
+    #[cfg(feature = "video-export")]
     #[test]
     fn export_clock_drives_midi_dancer_and_target_at_the_same_exact_source_time() {
         use crate::{export::ExportClock, midi_playback::MidiPlaybackPlugin};

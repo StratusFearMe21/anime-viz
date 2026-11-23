@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/oscili-process", "crates/oscili-web"]
+members = [".", "crates/oscili-media", "crates/oscili-process", "crates/oscili-web"]
 default-members = ["."]
 resolver = "3"
 
@@ -7,6 +7,12 @@ resolver = "3"
 name = "oscili-bevy"
 version = "0.1.0"
 edition = "2024"
+
+[features]
+default = ["video-export", "processing", "cli"]
+cli = ["dep:clap"]
+processing = ["cli", "dep:oscili-process"]
+video-export = ["cli", "dep:fdk-aac", "dep:gpu-video", "dep:indicatif", "dep:mp4", "dep:rodio", "dep:wgpu", "oscili-media/resample"]
 
 [dependencies]
 # Bevy loads and decodes playback audio through its built-in Symphonia backend.
@@ -32,24 +38,34 @@ rand = "0.10"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-clap = { version = "4.6.7", features = ["derive"] }
-rodio = { version = "0.22", default-features = false, features = ["flac", "mp3", "vorbis", "wav", "symphonia-simd"] }
+clap = { version = "4.6.7", features = ["derive"], optional = true }
 lyon_tessellation = "1.0.23"
 toml = "1.2.1"
-mp4 = "0.14.0"
-fdk-aac = "0.8.0"
-indicatif = "0.18.6"
-oscili-process = { version = "0.1.0", path = "crates/oscili-process", features = ["cli"] }
-fixed-resample = "0.13.0"
+oscili-media = { version = "0.1.0", path = "crates/oscili-media" }
+oscili-process = { version = "0.1.0", path = "crates/oscili-process", features = ["cli"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+rfd = { version = "0.18", features = ["file-handle-inner"] }
+# Validate selected audio with the same decoder as Bevy, without panicking on bad files.
+rodio = { version = "0.22", default-features = false }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Blob", "Document", "Element", "File", "HtmlCanvasElement", "Storage", "WebGl2RenderingContext", "Window"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
-gpu-video = "0.5"
+fdk-aac = { version = "0.8.0", optional = true }
+gpu-video = { version = "0.5", optional = true }
+indicatif = { version = "0.18.6", optional = true }
+mp4 = { version = "0.14.0", optional = true }
+rodio = { version = "0.22", default-features = false, features = ["flac", "mp3", "vorbis", "wav", "symphonia-simd"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+wgpu = { version = "30", default-features = false, features = ["vulkan"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["metal"] }
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
 
 [build-dependencies]
 databake = { version = "0.2.1", features = ["derive"] }
@@ -71,3 +87,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.web-release]
+inherits = "release"
+# wasm-bindgen reads the target_features section from the linked module.
+strip = "none"

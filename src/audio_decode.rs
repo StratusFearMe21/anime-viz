@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use oscili_process::resample_planar;
+use oscili_media::resample::resample_planar;
 use rodio::{Decoder, Source};
 
 const MAX_DECODED_BYTES: usize = 1_000_000_000;

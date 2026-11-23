@@ -2,18 +2,12 @@ import bevy_sprite_render::mesh2d::functions as mesh_functions;
 
 struct DancerMaterial {
     color: vec4<f32>,
-    // Transition fraction, logical-pixel width, point-buffer offset, reserved.
+    // Transition fraction, logical-pixel width, point offset, reserved.
     animation: vec4<f32>,
 };
 
-struct StrokePoint {
-    endpoints: vec4<f32>,
-    // Previous/next point, maximum neighbor walk, interior fade kind.
-    topology: vec4<u32>,
-};
-
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: DancerMaterial;
-@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<storage, read> points: array<StrokePoint>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var points: texture_2d<u32>;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -25,18 +19,25 @@ struct VertexOutput {
     @location(0) @interpolate(flat) opacity: f32,
 };
 
+fn point_texel(index: u32, column: u32) -> vec4<u32> {
+    // Match POINTS_PER_ROW in render.rs. Each point occupies two adjacent texels.
+    let x = 2u * (index % 512u) + column;
+    let y = index / 512u;
+    return textureLoad(points, vec2<i32>(i32(x), i32(y)), 0);
+}
+
 fn point_position(index: u32) -> vec2<f32> {
-    let endpoints = points[index].endpoints;
+    let endpoints = bitcast<vec4<f32>>(point_texel(index, 0u));
     return mix(endpoints.xy, endpoints.zw, material.animation.x);
 }
 
 // DTW matching can give neighboring points identical positions at alpha 0 or 1.
 // Walk only this stroke, retaining the correspondence as those points separate.
 // Open endpoints point to themselves; entirely collapsed strokes return zero.
-fn neighbor_direction(index: u32, position: vec2<f32>, forward: bool) -> vec2<f32> {
+fn neighbor_direction(index: u32, position: vec2<f32>, topology: vec4<u32>, forward: bool) -> vec2<f32> {
     var current = index;
-    for (var step = 0u; step < points[index].topology.z; step += 1u) {
-        let neighbors = points[current].topology.xy;
+    var neighbors = topology.xy;
+    for (var step = 0u; step < topology.z; step += 1u) {
         let next = select(neighbors.x, neighbors.y, forward);
         if next == current || next == index { break; }
         let delta = point_position(next) - position;
@@ -45,6 +46,7 @@ fn neighbor_direction(index: u32, position: vec2<f32>, forward: bool) -> vec2<f3
             return delta * inverseSqrt(length_squared);
         }
         current = next;
+        neighbors = point_texel(current, 1u).xy;
     }
     return vec2(0.0);
 }
@@ -53,8 +55,10 @@ fn neighbor_direction(index: u32, position: vec2<f32>, forward: bool) -> vec2<f3
 fn vertex(input: Vertex) -> VertexOutput {
     let index = u32(input.reference.x) + u32(material.animation.z);
     let position = point_position(index);
-    var incoming = -neighbor_direction(index, position, false);
-    var outgoing = neighbor_direction(index, position, true);
+    // Previous/next point, maximum neighbor walk, interior fade kind.
+    let topology = point_texel(index, 1u);
+    var incoming = -neighbor_direction(index, position, topology, false);
+    var outgoing = neighbor_direction(index, position, topology, true);
     if dot(incoming, incoming) < 0.5 { incoming = outgoing; }
     if dot(outgoing, outgoing) < 0.5 { outgoing = incoming; }
     let normal_in = vec2(-incoming.y, incoming.x);
@@ -75,7 +79,7 @@ fn vertex(input: Vertex) -> VertexOutput {
     let extrusion = offset * input.reference.y * material.animation.y * 0.5;
     // The centerline follows dancer fitting; stroke width stays in logical pixels.
     world = vec4(world.xy + axis_x * extrusion.x + axis_y * extrusion.y, world.zw);
-    let kind = points[index].topology.w;
+    let kind = topology.w;
     var opacity = 1.0;
     if kind == 1u { opacity = 1.0 - material.animation.x; }
     if kind == 2u { opacity = material.animation.x; }

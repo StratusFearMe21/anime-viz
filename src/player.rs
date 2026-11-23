@@ -3,9 +3,10 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::{asset::LoadState, audio::Decodable};
 use bevy::{
-    asset::LoadState,
-    audio::{Decodable, Source},
+    audio::Source,
     ecs::system::SystemParam,
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -17,6 +18,11 @@ use crate::{
     midi_playback::{MidiPlayback, MidiPlaybackData, MidiSeekEvent},
     settings::VisualSettings,
 };
+
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+use browser::{SongLoader, SongSelection, open_song_dialog};
 
 pub struct MusicPlayerPlugin;
 
@@ -33,7 +39,6 @@ impl Plugin for MusicPlayerPlugin {
                 Update,
                 (
                     toggle_playback,
-                    poll_song_dialog,
                     play_loaded_song,
                     update_song_playback,
                     track_completion,
@@ -46,12 +51,17 @@ impl Plugin for MusicPlayerPlugin {
 
 #[derive(Resource, Default)]
 pub struct MusicPlayer {
-    dialog: Option<Task<Option<PathBuf>>>,
+    dialog: Option<Task<Option<SongSelection>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pending: Option<PendingSong>,
     current: Option<CurrentSong>,
     pub error: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type SongSelection = PathBuf;
+
+#[cfg(not(target_arch = "wasm32"))]
 struct PendingSong {
     path: PathBuf,
     sample: Handle<AudioSource>,
@@ -59,6 +69,13 @@ struct PendingSong {
     midi: Option<PreparedMidiResult>,
     audio_task: Option<Task<Result<f64, String>>>,
     duration_seconds: Option<f64>,
+}
+
+struct LoadedSong<S = Handle<AudioSource>> {
+    path: PathBuf,
+    sample: S,
+    midi: PreparedMidiResult,
+    duration_seconds: f64,
 }
 
 type PreparedMidiResult = Result<Option<PreparedCompanion>, String>;
@@ -139,6 +156,26 @@ fn audio_bundle(
     )
 }
 
+fn audio_bundle_at(
+    sample: &Handle<AudioSource>,
+    speed: f64,
+    seconds: f64,
+) -> (AudioPlayer, PlaybackSettings, SourceTime) {
+    let (player, settings, time) = audio_bundle(sample, speed);
+    #[cfg(target_arch = "wasm32")]
+    let (settings, time) = {
+        // Rodio's blocking sink seek waits for the audio callback, which runs
+        // on the same event loop in a single-threaded browser build.
+        let settings = settings.with_start_position(std::time::Duration::from_secs_f64(seconds));
+        let mut time = time;
+        time.rebase(0.0, seconds, speed);
+        (settings, time)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = seconds;
+    (player, settings, time)
+}
+
 #[derive(SystemParam)]
 struct PlaybackControl<'w, 's> {
     songs: Query<'w, 's, SongPlaybackData, With<Song>>,
@@ -178,6 +215,7 @@ impl AudioPlayhead<'_, '_> {
 
 impl MusicPlayer {
     /// Offline rendering uses the regular visual systems, without an audio device.
+    #[cfg(feature = "video-export")]
     pub(crate) fn for_export(song: Entity) -> Self {
         Self {
             current: Some(CurrentSong {
@@ -261,7 +299,11 @@ impl MusicPlayer {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.dialog.is_some() || self.pending.is_some()
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.pending.is_some() {
+            return true;
+        }
+        self.dialog.is_some()
     }
 
     pub fn open_song_dialog(&mut self) {
@@ -269,27 +311,25 @@ impl MusicPlayer {
             return;
         }
 
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title("Choose a song to play")
-            .add_filter("Audio", &["mp3", "wav", "ogg", "flac"]);
-        if let Ok(directory) = std::env::current_dir() {
-            dialog = dialog.set_directory(directory);
-        }
-        let dialog = dialog.pick_file();
-
         self.error = None;
-        self.dialog = Some(
-            IoTaskPool::get()
-                .spawn(async move { dialog.await.map(|file| file.path().to_path_buf()) }),
-        );
+        self.dialog = Some(open_song_dialog());
+    }
+
+    fn poll_selection(&mut self) -> Option<SongSelection> {
+        let selection = block_on(poll_once(self.dialog.as_mut()?))?;
+        self.dialog = None;
+        selection
     }
 
     pub fn status(&self) -> String {
         if self.dialog.is_some() {
-            "Choose a song in the file dialog…".into()
-        } else if let Some(pending) = &self.pending {
-            format!("Loading: {}", song_name(&pending.path))
-        } else if let Some(current) = &self.current {
+            return "Choose a song in the file dialog…".into();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pending) = &self.pending {
+            return format!("Loading: {}", song_name(&pending.path));
+        }
+        if let Some(current) = &self.current {
             let state = if current.entity.is_some() {
                 if current.paused { "Paused" } else { "Playing" }
             } else {
@@ -322,17 +362,57 @@ fn toggle_playback(
     }
 }
 
-fn poll_song_dialog(mut player: ResMut<MusicPlayer>, server: Res<AssetServer>) {
-    let Some(selection) = player
-        .dialog
-        .as_mut()
-        .and_then(|task| block_on(poll_once(task)))
-    else {
-        return;
-    };
+#[cfg(not(target_arch = "wasm32"))]
+fn open_song_dialog() -> Task<Option<SongSelection>> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Choose a song to play")
+        .add_filter("Audio", &["mp3", "wav", "ogg", "flac"]);
+    if let Ok(directory) = std::env::current_dir() {
+        dialog = dialog.set_directory(directory);
+    }
+    let dialog = dialog.pick_file();
+    IoTaskPool::get().spawn(async move { dialog.await.map(|file| file.path().to_path_buf()) })
+}
 
-    player.dialog = None;
-    if let Some(path) = selection {
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(SystemParam)]
+struct SongLoader<'w> {
+    server: Res<'w, AssetServer>,
+    samples: Res<'w, Assets<AudioSource>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SongLoader<'_> {
+    fn take_ready(&mut self, player: &mut MusicPlayer) -> Result<Option<LoadedSong>, String> {
+        if let Some(path) = player.poll_selection() {
+            player.pending = Some(PendingSong::new(path, &self.server));
+        }
+        let Some(pending) = &mut player.pending else {
+            return Ok(None);
+        };
+        match pending.poll(&self.server, &self.samples) {
+            Ok(None) => Ok(None),
+            Ok(Some((duration_seconds, midi))) => {
+                let pending = player.pending.take().expect("pending song");
+                Ok(Some(LoadedSong {
+                    path: pending.path,
+                    sample: pending.sample,
+                    duration_seconds,
+                    midi,
+                }))
+            }
+            Err(error) => {
+                let message = format!("Could not load {}: {error}", song_name(&pending.path));
+                player.pending = None;
+                Err(message)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingSong {
+    fn new(path: PathBuf, server: &AssetServer) -> Self {
         // The native picker explicitly approves this file, including paths outside assets/.
         let sample = server
             .load_builder()
@@ -347,157 +427,151 @@ fn poll_song_dialog(mut player: ResMut<MusicPlayer>, server: Res<AssetServer>) {
                 })
             })
         });
-        player.pending = Some(PendingSong {
+        Self {
             path,
             sample,
             midi_task,
             midi: None,
             audio_task: None,
             duration_seconds: None,
-        });
+        }
+    }
+
+    fn poll(
+        &mut self,
+        server: &AssetServer,
+        samples: &Assets<AudioSource>,
+    ) -> Result<Option<(f64, PreparedMidiResult)>, String> {
+        if self.midi.is_none() {
+            self.midi = block_on(poll_once(&mut self.midi_task));
+        }
+        match server.load_state(self.sample.id()) {
+            LoadState::Loaded => {}
+            LoadState::Failed(error) => return Err(error.to_string()),
+            _ => return Ok(None),
+        }
+        if self.duration_seconds.is_none() {
+            let task = self.audio_task.get_or_insert_with(|| {
+                let source = samples
+                    .get(&self.sample)
+                    .expect("loaded audio asset")
+                    .clone();
+                IoTaskPool::get().spawn(async move { audio_duration(source) })
+            });
+            let Some(result) = block_on(poll_once(task)) else {
+                return Ok(None);
+            };
+            self.duration_seconds = Some(result?);
+        }
+        Ok(self.duration_seconds.zip(self.midi.take()))
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn audio_duration(source: AudioSource) -> Result<f64, String> {
-    std::panic::catch_unwind(|| {
-        let decoder = source.decoder();
-        let rate = f64::from(decoder.sample_rate().get());
-        let channels = f64::from(decoder.channels().get());
-        let seconds = decoder.total_duration().map_or_else(
-            || decoder.count() as f64 / (rate * channels),
-            |duration| duration.as_secs_f64(),
-        );
-        if seconds > 0.0 && seconds.is_finite() {
-            Ok(seconds)
-        } else {
-            Err("Audio is empty or has an invalid duration".into())
-        }
-    })
-    .unwrap_or_else(|_| Err("Invalid or unsupported audio file".into()))
+    std::panic::catch_unwind(|| decoded_duration(source.decoder()))
+        .unwrap_or_else(|_| Err("Invalid or unsupported audio file".into()))
+}
+
+fn decoded_duration(decoder: impl Source) -> Result<f64, String> {
+    let rate = f64::from(decoder.sample_rate().get());
+    let channels = f64::from(decoder.channels().get());
+    let seconds = decoder.total_duration().map_or_else(
+        || decoder.count() as f64 / (rate * channels),
+        |duration| duration.as_secs_f64(),
+    );
+    if seconds > 0.0 && seconds.is_finite() {
+        Ok(seconds)
+    } else {
+        Err("Audio is empty or has an invalid duration".into())
+    }
 }
 
 fn play_loaded_song(
     mut commands: Commands,
     mut player: ResMut<MusicPlayer>,
-    server: Res<AssetServer>,
+    mut loader: SongLoader,
     audio_time: Option<Res<Time<Real>>>,
     settings: Res<VisualSettings>,
-    samples: Res<Assets<AudioSource>>,
 ) {
-    let Some(mut pending) = player.pending.take() else {
-        return;
+    let loaded = match loader.take_ready(&mut player) {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return,
+        Err(error) => {
+            warn!("{error}");
+            player.error = Some(error);
+            return;
+        }
     };
 
-    if pending.midi.is_none() {
-        pending.midi = block_on(poll_once(&mut pending.midi_task));
+    let midi_bpm = match &loaded.midi {
+        Ok(Some(companion)) => companion.data.sequence.bpm,
+        _ => None,
+    };
+    if let Some(entity) = player.current.as_ref().and_then(|song| song.entity) {
+        commands.entity(entity).try_despawn();
     }
 
-    match server.load_state(pending.sample.id()) {
-        LoadState::Loaded => {
-            if pending.duration_seconds.is_none() {
-                let task = pending.audio_task.get_or_insert_with(|| {
-                    let source = samples
-                        .get(&pending.sample)
-                        .expect("loaded audio asset")
-                        .clone();
-                    IoTaskPool::get().spawn(async move { audio_duration(source) })
-                });
-                match block_on(poll_once(task)) {
-                    Some(Ok(duration)) => pending.duration_seconds = Some(duration),
-                    Some(Err(error)) => {
-                        player.error = Some(format!(
-                            "Could not load {}: {error}",
-                            song_name(&pending.path)
-                        ));
-                        return;
-                    }
-                    None => {
-                        player.pending = Some(pending);
-                        return;
-                    }
-                }
-            }
-            if pending.midi.is_none() {
-                player.pending = Some(pending);
-                return;
-            }
-            let midi_bpm = match &pending.midi {
-                Some(Ok(Some(companion))) => companion.data.sequence.bpm,
-                _ => None,
-            };
-            if let Some(entity) = player.current.as_ref().and_then(|song| song.entity) {
-                commands.entity(entity).try_despawn();
-            }
-
-            let playback_speed = settings.playback_speed();
-            let duration_seconds = pending.duration_seconds.expect("validated audio duration");
-            let mut song = commands.spawn((
-                Song,
-                Name::new(song_name(&pending.path)),
-                audio_bundle(&pending.sample, playback_speed),
-            ));
-            let visual_bpm = midi_bpm.unwrap_or(120.0);
-            let tempo_source = if midi_bpm.is_some() {
-                "MIDI tempo"
-            } else {
-                "fallback"
-            };
+    let playback_speed = settings.playback_speed();
+    let mut song = commands.spawn((
+        Song,
+        Name::new(song_name(&loaded.path)),
+        audio_bundle(&loaded.sample, playback_speed),
+    ));
+    let visual_bpm = midi_bpm.unwrap_or(120.0);
+    let tempo_source = if midi_bpm.is_some() {
+        "MIDI tempo"
+    } else {
+        "fallback"
+    };
+    info!(
+        "Visual tempo: {visual_bpm:.1} BPM ({tempo_source}); one beat = {:.3}s",
+        60.0 / visual_bpm
+    );
+    let mut playback_data = None;
+    let midi_status = match loaded.midi {
+        Ok(Some(companion)) => {
+            let count = companion.data.note_count;
+            let noun = if count == 1 { "note" } else { "notes" };
+            let status = format!("MIDI: {} ({count} {noun})", song_name(&companion.path));
             info!(
-                "Visual tempo: {visual_bpm:.1} BPM ({tempo_source}); one beat = {:.3}s",
-                60.0 / visual_bpm
+                "Loaded {} with {count} MIDI notes",
+                companion.path.display()
             );
-            let mut playback_data = None;
-            let midi_status = match pending.midi.take().expect("MIDI load task completed") {
-                Ok(Some(companion)) => {
-                    let count = companion.data.note_count;
-                    let noun = if count == 1 { "note" } else { "notes" };
-                    let status = format!("MIDI: {} ({count} {noun})", song_name(&companion.path));
-                    info!(
-                        "Loaded {} with {count} MIDI notes",
-                        companion.path.display()
-                    );
-                    playback_data = Some(companion.data.clone());
-                    let mut playback = MidiPlayback::from_shared(companion.data);
-                    playback.set_playback_speed(playback_speed, None);
-                    if let Some(time) = &audio_time {
-                        playback.schedule_start(
-                            time.elapsed_secs_f64() + playback.preroll_seconds() / playback_speed,
-                        );
-                    }
-                    song.insert(playback);
-                    status
-                }
-                Ok(None) => "MIDI: no matching .mid or .midi file found.".into(),
-                Err(error) => {
-                    warn!("Could not load companion MIDI: {error}");
-                    format!("MIDI could not be loaded: {error}")
-                }
-            };
-            let entity = song.id();
-            info!("Playing {}", pending.path.display());
-            player.current = Some(CurrentSong {
-                path: pending.path,
-                entity: Some(entity),
-                midi_status,
-                visual_bpm,
-                tempo_source,
-                paused: settings.start_songs_paused,
-                playback_speed,
-                sample: pending.sample,
-                playback_data,
-                duration_seconds,
-                position_seconds: 0.0,
-                requested_seek: None,
-                audio_seek: None,
-            });
+            playback_data = Some(companion.data.clone());
+            let mut playback = MidiPlayback::from_shared(companion.data);
+            playback.set_playback_speed(playback_speed, None);
+            if let Some(time) = &audio_time {
+                playback.schedule_start(
+                    time.elapsed_secs_f64() + playback.preroll_seconds() / playback_speed,
+                );
+            }
+            song.insert(playback);
+            status
         }
-        LoadState::Failed(error) => {
-            let message = format!("Could not load {}: {error}", song_name(&pending.path));
-            warn!("{message}");
-            player.error = Some(message);
+        Ok(None) => "MIDI: no matching .mid or .midi file found.".into(),
+        Err(error) => {
+            warn!("Could not load companion MIDI: {error}");
+            format!("MIDI could not be loaded: {error}")
         }
-        _ => player.pending = Some(pending),
-    }
+    };
+    let entity = song.id();
+    info!("Playing {}", loaded.path.display());
+    player.current = Some(CurrentSong {
+        path: loaded.path,
+        entity: Some(entity),
+        midi_status,
+        visual_bpm,
+        tempo_source,
+        paused: settings.start_songs_paused,
+        playback_speed,
+        sample: loaded.sample,
+        playback_data,
+        duration_seconds: loaded.duration_seconds,
+        position_seconds: 0.0,
+        requested_seek: None,
+        audio_seek: None,
+    });
 }
 
 fn update_song_playback(
@@ -520,7 +594,7 @@ fn update_song_playback(
         let mut entity = commands.spawn((
             Song,
             Name::new(song_name(&current.path)),
-            audio_bundle(&current.sample, configuration.playback_speed()),
+            audio_bundle_at(&current.sample, configuration.playback_speed(), target),
         ));
         if let Some(data) = &current.playback_data {
             let mut playback = MidiPlayback::from_shared(data.clone());
@@ -534,7 +608,7 @@ fn update_song_playback(
         current.entity = Some(song);
         current.position_seconds = target;
         current.playback_speed = configuration.playback_speed();
-        current.audio_seek = Some(target);
+        current.audio_seek = (!cfg!(target_arch = "wasm32")).then_some(target);
         seeks.write(MidiSeekEvent {
             song,
             seconds: target,
@@ -554,20 +628,20 @@ fn update_song_playback(
             current.visual_bpm = playback.bpm_at_seconds(target);
         }
         current.position_seconds = target;
-        current.audio_seek = Some(target);
+        current.audio_seek = (!cfg!(target_arch = "wasm32")).then_some(target);
         seeks.write(MidiSeekEvent {
             song: entity,
             seconds: target,
         });
-        // A drained Bevy sink needs a fresh AudioPlayer, retaining the active
-        // song entity, encoded audio asset and prepared MIDI.
-        if sink.is_some_and(AudioSink::empty) {
+        // Recreate the sink after it drains, and for every seek on the web.
+        if cfg!(target_arch = "wasm32") || sink.is_some_and(AudioSink::empty) {
             commands
                 .entity(entity)
                 .remove::<AudioSink>()
-                .insert(audio_bundle(
+                .insert(audio_bundle_at(
                     &current.sample,
                     configuration.playback_speed(),
+                    target,
                 ));
             return;
         }
@@ -594,6 +668,7 @@ fn update_song_playback(
     let play = !current.paused && ready;
     if let Some(sink) = sink {
         sink.set_speed(speed as f32);
+        #[cfg(not(target_arch = "wasm32"))]
         if play && let Some(target) = current.audio_seek {
             sink.pause();
             // Rodio's Speed source converts sink-time seeks to source time.

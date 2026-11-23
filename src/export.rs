@@ -10,6 +10,9 @@ mod size;
 use size::TargetSize;
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[path = "audio_decode.rs"]
+mod audio_decode;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod gpu;
 
 #[derive(Args, Debug)]

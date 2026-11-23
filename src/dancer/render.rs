@@ -6,7 +6,7 @@ use bevy::{
     ecs::system::SystemParam,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    render::{render_resource::AsBindGroup, storage::ShaderBuffer},
+    render::render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
     shader::ShaderRef,
     sprite_render::{AlphaMode2d, Material2d, Material2dPlugin},
     window::PrimaryWindow,
@@ -62,7 +62,7 @@ impl<'a> StrokePath<'a> {
 
 impl StrokeLayout {
     /// Validate canonical connectivity as well as bounds. Malformed assets must
-    /// never let the shader walk into another stroke or read outside its buffer.
+    /// never let the shader walk into another stroke or read outside its texture.
     pub fn validate<'a>(&self, paths: impl Iterator<Item = StrokePath<'a>>) -> Result<(), String> {
         let mut offset = 0;
         let mut index_offset = 0;
@@ -128,20 +128,20 @@ impl StrokeLayout {
     }
 }
 
-/// Raw 32-byte GPU record: vec4<f32> start/end positions, then vec4<u32>
-/// previous/next/path length/fade kind. Using integer words preserves mixed
-/// float/integer bits without an additional packing dependency or padding.
+/// Two RGBA32Uint texels: four endpoint float bit patterns, then four topology words.
 type GpuPoint = [u32; 8];
+// Match point_texel in dancer.wesl. Two adjacent texels hold one point.
+const POINTS_PER_ROW: usize = 512;
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, PartialEq)]
 pub(super) struct DancerMaterial {
     #[uniform(0)]
     color: LinearRgba,
-    /// Transition fraction, logical-pixel width, point-buffer offset, reserved.
+    /// Transition fraction, logical-pixel width, point offset, reserved.
     #[uniform(0)]
     animation: Vec4,
-    #[storage(1, read_only)]
-    points: Handle<ShaderBuffer>,
+    #[texture(1, sample_type = "u_int", visibility(vertex))]
+    points: Handle<Image>,
 }
 
 impl Material2d for DancerMaterial {
@@ -208,20 +208,41 @@ fn prepare_meshes(clip: &OutlineClip, meshes: &mut Assets<Mesh>) -> (DancerMeshe
     (DancerMeshes(frames), points)
 }
 
+fn point_texture(points: &[GpuPoint]) -> Image {
+    let rows = points.len().div_ceil(POINTS_PER_ROW);
+    let byte_len = rows * POINTS_PER_ROW * size_of::<GpuPoint>();
+    let mut data = Vec::with_capacity(byte_len);
+    for word in points.iter().flatten() {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    data.resize(byte_len, 0);
+    let mut image = Image::new(
+        Extent3d {
+            width: (2 * POINTS_PER_ROW) as u32,
+            height: rows as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba32Uint,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.label = Some("Oscili immutable dancer transitions");
+    image
+}
+
 fn spawn_dancer(
     mut commands: Commands,
     clip: Res<OutlineClip>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<DancerMaterial>>,
 ) {
     let (frames, points) = prepare_meshes(&clip, &mut meshes);
-    let mut buffer = ShaderBuffer::new(points, RenderAssetUsages::RENDER_WORLD);
-    buffer.label = "Oscili immutable dancer transitions".into();
     let material = materials.add(DancerMaterial {
         color: LinearRgba::WHITE,
         animation: Vec4::ZERO,
-        points: buffers.add(buffer),
+        points: images.add(point_texture(&points)),
     });
     commands.spawn((
         Name::new("BPM-synchronized outline dancer"),
@@ -316,11 +337,11 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     #[test]
-    fn animation_width_visibility_and_resize_reuse_the_baked_meshes_and_point_buffer() {
+    fn animation_width_visibility_and_resize_reuse_the_baked_meshes_and_point_texture() {
         let mut app = App::new();
         app.insert_resource(OutlineClip::embedded())
             .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<ShaderBuffer>>()
+            .init_resource::<Assets<Image>>()
             .init_resource::<Assets<DancerMaterial>>()
             .init_resource::<VisualSettings>()
             .init_resource::<BassFlash>()
@@ -340,7 +361,7 @@ mod tests {
             .unwrap()
             .0
             .clone();
-        let point_buffer = world
+        let point_texture = world
             .resource::<Assets<DancerMaterial>>()
             .get(&material)
             .unwrap()
@@ -411,7 +432,7 @@ mod tests {
                     current.animation,
                     Vec4::new(fraction, width, frames.0[index].point_offset as f32, 0.0)
                 );
-                assert_eq!(current.points, point_buffer);
+                assert_eq!(current.points, point_texture);
                 assert_eq!(
                     current.color,
                     world
@@ -434,7 +455,7 @@ mod tests {
                 );
             }
             assert_eq!(world.resource::<Assets<Mesh>>().len(), mesh_count);
-            assert_eq!(world.resource::<Assets<ShaderBuffer>>().len(), 1);
+            assert_eq!(world.resource::<Assets<Image>>().len(), 1);
             assert_eq!(world.resource::<Assets<DancerMaterial>>().len(), 1);
         }
         for (id, positions, indices) in snapshot {
@@ -498,6 +519,22 @@ mod tests {
                 );
             }
         }
+        let point_count = points.len();
+        let expected_bytes = points.iter().flatten().copied().flat_map(u32::to_le_bytes);
+        let image = point_texture(&points);
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba32Uint);
+        assert_eq!(
+            image.texture_descriptor.size.width as usize,
+            2 * POINTS_PER_ROW
+        );
+        assert_eq!(
+            image.texture_descriptor.size.height as usize,
+            point_count.div_ceil(POINTS_PER_ROW)
+        );
+        let data = image.data.unwrap();
+        let (records, padding) = data.split_at(point_count * size_of::<GpuPoint>());
+        assert!(records.iter().copied().eq(expected_bytes));
+        assert!(padding.iter().all(|&byte| byte == 0));
     }
 
     #[test]

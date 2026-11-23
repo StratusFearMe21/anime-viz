@@ -3,8 +3,12 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy::{post_process::bloom::BloomCompositeMode, render::view::Tonemapping, winit::UpdateMode};
 use bevy_egui::egui;
 
+#[cfg(not(target_arch = "wasm32"))]
 mod persistence;
-use persistence::{SettingsFile, poll_save};
+#[cfg(target_arch = "wasm32")]
+#[path = "settings/browser_persistence.rs"]
+mod persistence;
+use persistence::SettingsFile;
 
 // The shared model gets runtime defaults here and Bake derives in build.rs.
 macro_rules! settings_type {
@@ -43,6 +47,7 @@ pub struct LoadedSettings {
     file: SettingsFile,
 }
 
+#[cfg(any(feature = "cli", test))]
 impl LoadedSettings {
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         let (settings, file) = SettingsFile::load_from_file(path)?;
@@ -58,14 +63,15 @@ impl Plugin for VisualSettingsPlugin {
             .world_mut()
             .remove_resource::<LoadedSettings>()
             .unwrap_or_else(|| {
-                let (settings, file) = SettingsFile::load_from_working_directory();
+                let (settings, file) = SettingsFile::load_default();
                 LoadedSettings { settings, file }
             });
         app.insert_resource(settings)
             .insert_resource(file)
             .init_resource::<SettingsPanel>()
-            .init_resource::<RenderingCapabilities>()
-            .add_systems(Update, poll_save);
+            .init_resource::<RenderingCapabilities>();
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(Update, persistence::poll_save);
     }
 }
 
@@ -216,12 +222,25 @@ impl RedrawPolicy {
 #[derive(Resource, Clone)]
 pub struct RenderingCapabilities {
     pub msaa: Vec<Msaa>,
+    pub hdr: bool,
+    pub bloom: bool,
 }
 impl Default for RenderingCapabilities {
     fn default() -> Self {
         Self {
             msaa: vec![Msaa::Off, Msaa::Sample4],
+            hdr: true,
+            bloom: true,
         }
+    }
+}
+
+impl RenderingCapabilities {
+    pub fn supported_msaa(&self, requested: Msaa) -> Msaa {
+        [requested, Msaa::Sample4, Msaa::Sample2]
+            .into_iter()
+            .find(|mode| self.msaa.contains(mode))
+            .unwrap_or(Msaa::Off)
     }
 }
 
@@ -830,20 +849,22 @@ fn rendering_controls(
     s: &mut RenderingSettings,
     capabilities: &RenderingCapabilities,
 ) {
-    number(
-        ui,
-        "Bloom threshold",
-        &mut s.bloom_threshold,
-        0.0..=16.0,
-        "",
-    );
-    number(
-        ui,
-        "Bloom low-frequency boost",
-        &mut s.low_frequency_boost,
-        0.0..=1.0,
-        "",
-    );
+    ui.add_enabled_ui(capabilities.bloom, |ui| {
+        number(
+            ui,
+            "Bloom threshold",
+            &mut s.bloom_threshold,
+            0.0..=16.0,
+            "",
+        );
+        number(
+            ui,
+            "Bloom low-frequency boost",
+            &mut s.low_frequency_boost,
+            0.0..=1.0,
+            "",
+        );
+    });
     number(
         ui,
         "Reactive redraw interval",
@@ -852,18 +873,21 @@ fn rendering_controls(
         " ms",
     );
     color_editor(ui, "Background color", &mut s.background_color);
-    egui::ComboBox::from_label("Bloom compositing")
-        .selected_text(format!("{:?}", s.bloom_mode))
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut s.bloom_mode, BloomCompositeMode::Additive, "Additive");
-            ui.selectable_value(
-                &mut s.bloom_mode,
-                BloomCompositeMode::EnergyConserving,
-                "Energy conserving",
-            );
-        });
+    ui.add_enabled_ui(capabilities.bloom, |ui| {
+        egui::ComboBox::from_label("Bloom compositing")
+            .selected_text(format!("{:?}", s.bloom_mode))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.bloom_mode, BloomCompositeMode::Additive, "Additive");
+                ui.selectable_value(
+                    &mut s.bloom_mode,
+                    BloomCompositeMode::EnergyConserving,
+                    "Energy conserving",
+                );
+            });
+    });
+    let msaa = capabilities.supported_msaa(s.msaa);
     egui::ComboBox::from_label("Antialiasing")
-        .selected_text(format!("{}×", s.msaa.samples()))
+        .selected_text(format!("{}×", msaa.samples()))
         .show_ui(ui, |ui| {
             for &mode in &capabilities.msaa {
                 ui.selectable_value(
@@ -877,24 +901,26 @@ fn rendering_controls(
                 );
             }
         });
-    egui::ComboBox::from_label("Tone mapping")
-        .selected_text(format!("{:?}", s.tonemapping))
-        .show_ui(ui, |ui| {
-            for mode in [
-                Tonemapping::None,
-                Tonemapping::Linear,
-                Tonemapping::Reinhard,
-                Tonemapping::ReinhardLuminance,
-                Tonemapping::AcesFitted,
-                Tonemapping::AgX,
-                Tonemapping::SomewhatBoringDisplayTransform,
-                Tonemapping::TonyMcMapface,
-                Tonemapping::BlenderFilmic,
-                Tonemapping::KhronosPbrNeutral,
-            ] {
-                ui.selectable_value(&mut s.tonemapping, mode, format!("{mode:?}"));
-            }
-        });
+    ui.add_enabled_ui(capabilities.hdr, |ui| {
+        egui::ComboBox::from_label("Tone mapping")
+            .selected_text(format!("{:?}", s.tonemapping))
+            .show_ui(ui, |ui| {
+                for mode in [
+                    Tonemapping::None,
+                    Tonemapping::Linear,
+                    Tonemapping::Reinhard,
+                    Tonemapping::ReinhardLuminance,
+                    Tonemapping::AcesFitted,
+                    Tonemapping::AgX,
+                    Tonemapping::SomewhatBoringDisplayTransform,
+                    Tonemapping::TonyMcMapface,
+                    Tonemapping::BlenderFilmic,
+                    Tonemapping::KhronosPbrNeutral,
+                ] {
+                    ui.selectable_value(&mut s.tonemapping, mode, format!("{mode:?}"));
+                }
+            });
+    });
     for (label, mode) in [
         ("Focused redraw", &mut s.focused_updates),
         ("Unfocused redraw", &mut s.unfocused_updates),
@@ -907,6 +933,7 @@ fn rendering_controls(
             });
     }
     ui.small("Reactive redraws wait for the interval or input. Audio keeps playing.");
+    #[cfg(not(target_arch = "wasm32"))]
     ui.checkbox(&mut s.parallel_schedules, "Parallel frame scheduling");
 }
 
@@ -1141,7 +1168,8 @@ fn show_settings_with_capabilities(
                         transitions_controls(ui, &mut settings.transitions)
                     }
                     SettingsCategory::Rendering => {
-                        ui.add(
+                        ui.add_enabled(
+                            capabilities.bloom,
                             egui::Slider::new(&mut settings.bloom_amount, 0.0..=1.0)
                                 .text("Bloom amount")
                                 .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),

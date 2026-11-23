@@ -1,11 +1,13 @@
 # Oscili Bevy
 
-A native Bevy music visualizer with MIDI-synchronized geometry and an animated
-outline dancer.
+A Bevy music visualizer for desktop and browser with MIDI-synchronized geometry
+and an animated outline dancer.
 
-The root Cargo package is the native `oscili-bevy` application. It shares the
-ONNX Runtime processing pipeline with `oscili-process` and plays audio with its
-MIDI companion.
+The root Cargo package provides the `oscili-bevy` application. It plays audio
+with its MIDI companion. The default `processing` feature adds the ONNX Runtime
+pipeline from the standalone `oscili-process` package. Playback, export and
+processing share MIDI support through `oscili-media`, which also provides
+offline PCM resampling for export and processing.
 
 ## Prerequisites
 
@@ -37,6 +39,12 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking be
 ```
 
 This opens the Oscili window. Choose **File → Play…**, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Bevy's native audio backend. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
+
+Use `--no-default-features` for a playback-only build that opens the window
+directly and ignores command-line arguments. It loads the working directory's
+`oscili.toml` and falls back to built-in settings. Add `--features cli` to
+enable `--config FILE`. The `video-export` and `processing` features each
+enable `cli` automatically.
 
 Press **Space** to pause or resume the song and all its visuals, including in
 fullscreen. Space stays available for typing while a text field or menu has
@@ -132,14 +140,48 @@ comparisons of the song's original workload.
 
 The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the toolbar and `rfd` for native file dialogs. Bevy's built-in `AudioSource` loader and Symphonia decoder handle playback, and `AudioSink` provides the playback position and transport controls. Format features select Symphonia for MP3, FLAC, Ogg/Vorbis and WAV; Bevy handles conversion to the audio device's sample rate and channels. Offline processing and export decode audio with Rodio's Symphonia backend. They convert sample rates with a shared `fixed-resample` FFT filter tuned toward SoXR HQ, with delay compensation and rounded frame counts.
 
-## Export MP4 video
+## Run or deploy with Trunk
 
-Render a song and its same-basename MIDI companion without opening a window:
+Install [Trunk](https://github.com/trunk-rs/trunk/releases) and add the browser
+target to the nightly toolchain. From the repository root, run
 
 ```sh
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --resolution 1280x720 --fps 30 --audio-bitrate 256K --video-bitrate 8M --output song.mp4
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --config show.toml --output show.mp4
+rustup target add --toolchain nightly wasm32-unknown-unknown
+RUSTFLAGS="-Z threads=22" trunk serve
+```
+
+Open `http://localhost:8080` in a browser with WebGL2 and click **Start Oscili**
+to enable audio. The browser uses HDR and bloom when its graphics device
+supports the corresponding float render targets. Antialiasing options depend
+on the sample counts available for the active color and depth formats.
+
+Choose **File → Play…** and select one MP3, WAV, Ogg/Vorbis, or FLAC file. To
+enable MIDI visuals, select its same-basename `.mid` or `.midi` in the same
+dialog. Files are read locally in the browser. **Save settings** uses browser
+storage. Song processing and MP4 export are available from the desktop CLI.
+
+Build the static bundle with
+
+```sh
+RUSTFLAGS="-Z threads=22" trunk build --release
+```
+
+Publish the contents of `dist/web/` to a static host over HTTPS. Trunk's
+generated loader decompresses the release bundle in the browser. For a
+subpath deployment, pass `--public-url` with the full path prefix, such as
+`--public-url /oscili/`.
+
+## Export MP4 video
+
+The `video-export` Cargo feature provides the `render` subcommand and its
+hardware H.264 encoder, AAC encoder, and MP4 muxer. It is enabled by default.
+Use `--no-default-features` to build without export. You can render a song and
+its same-basename MIDI companion without opening a window.
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug video-export" -- render path/to/song.flac
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug video-export" -- render path/to/song.flac --resolution 1280x720 --fps 30 --audio-bitrate 256K --video-bitrate 8M --output song.mp4
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug video-export" -- render path/to/song.flac --config show.toml --output show.mp4
 ```
 
 Defaults are **1920×1080**, **60 FPS**, **192K AAC**, **10M H.264**, and **out.mp4**. `--output` also accepts
@@ -169,7 +211,7 @@ Use `--target-size 100MB` to calculate the H.264 bitrate from a desired total
 MP4 size and the song's duration:
 
 ```sh
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --target-size 100MB -o song.mp4
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug video-export" -- render path/to/song.flac --target-size 100MB -o song.mp4
 ```
 
 Sizes accept bytes, decimal `KB`/`MB`/`GB` (also `K`/`M`/`G`), or binary
@@ -203,7 +245,7 @@ error. `--target-size` conflicts with explicit `--video-bitrate`,
 For example, use CBR video and VBR audio resampled to 44.1 kHz mono:
 
 ```sh
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac --video-rate-control cbr --video-bitrate 8M --video-profile high --audio-vbr 4 --audio-sample-rate 44100 --audio-channels mono -o song.mp4
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug video-export" -- render path/to/song.flac --video-rate-control cbr --video-bitrate 8M --video-profile high --audio-vbr 4 --audio-sample-rate 44100 --audio-channels mono -o song.mp4
 ```
 
 Device support still determines which video profiles and rate-control modes can
@@ -251,7 +293,7 @@ On hybrid Linux systems select the encoding GPU explicitly. For this machine's
 RTX 4060 Laptop GPU, use the requested environment for video encoding:
 
 ```sh
-MESA_VK_DEVICE_SELECT=10de:28a0! ANV_DEBUG=video-decode,video-encode RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- render path/to/song.flac
+MESA_VK_DEVICE_SELECT=10de:28a0! ANV_DEBUG=video-decode,video-encode RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug video-export" -- render path/to/song.flac
 ```
 
 The application retains the inherited adapter policy. `MESA_VK_DEVICE_SELECT` can
@@ -286,11 +328,12 @@ successful encoding and muxing. A failed export preserves the previous output.
 ## MIDI companions
 
 The standalone CLI and the Bevy app share the same native ONNX Runtime pipeline.
-Both accept mono or stereo WAV, FLAC, MP3 and Ogg/Vorbis.
+Both accept mono or stereo WAV, FLAC, MP3 and Ogg/Vorbis. The `processing`
+Cargo feature adds the Bevy app's `process` subcommand and is enabled by default.
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- process path/to/song.flac
-RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- process path/to/song.flac
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug processing" -- process path/to/song.flac
 ```
 
 Every named `oscili-process` command is also available as
@@ -1448,14 +1491,14 @@ the last pose back to the first. Interior strokes follow the video motion and bl
 across occlusions. This permits smooth movement between all 86 original poses without
 requiring matching vertex counts in the source drawings. Each transition also stores
 fixed ribbon vertices, neighboring-point references, and triangle indices. The app
-uploads the matched points and cached meshes once; a vertex shader interpolates
+uploads the matched points as an integer texture and caches the meshes once. A vertex shader interpolates
 the centerlines and expands them into strokes with a fixed logical-pixel width.
 Open strokes have flat caps, closed strokes join across their seam, and sharp
 corners use bounded miters. Coincident points at transition endpoints are skipped
 when calculating stroke directions. Interior strokes retain their incoming/outgoing
 fades. Full outline selects a cached detailed mesh; the default silhouette skips
-interior geometry. Animation, width, sizing and color changes do not retessellate
-or rewrite vertex/index/point buffers. The dancer's depth keeps it behind note
+interior geometry. Animation, width, sizing and color changes reuse the baked
+geometry and point texture. The dancer's depth keeps it behind note
 shapes and the toolbar within the single scene camera.
 
 No video decoder or image-processing library runs in the engine; the baked asset is
@@ -1506,6 +1549,10 @@ RUSTFLAGS="-Z threads=22" cargo +nightly check --all-targets --features "bevy/dy
 RUSTFLAGS="-Z threads=22" cargo +nightly test --features "bevy/dynamic_linking bevy/debug"
 RUSTFLAGS="-Z threads=22" cargo +nightly clippy --all-targets --features "bevy/dynamic_linking bevy/debug"
 ```
+
+Use `--no-default-features` to check the playback-only build and add `cli` to
+exercise `--config` on its own. Use `-p oscili-media --features resample` for
+the shared MIDI and resampling tests.
 
 The Beat This! model is distributed under the
 [MIT license](https://github.com/CPJKU/beat_this/blob/main/LICENSE).

@@ -323,11 +323,10 @@ mod tests {
 
     #[test]
     fn render_cli_defaults_and_custom_options_are_validated() {
-        let crate::Command::Render(options) =
+        let Some(crate::Command::Render(options)) =
             crate::Cli::try_parse_from(["oscili", "render", "song.flac"])
                 .unwrap()
                 .command
-                .unwrap()
         else {
             panic!("render command");
         };
@@ -342,7 +341,7 @@ mod tests {
         assert_eq!(options.audio_bitrate.bits_per_second(), 192000);
         assert_eq!(options.video_bitrate.bits_per_second(), 10_000_000);
         assert_eq!(options.output, Path::new("out.mp4"));
-        let crate::Command::Render(options) = crate::Cli::try_parse_from([
+        let Some(crate::Command::Render(options)) = crate::Cli::try_parse_from([
             "oscili",
             "render",
             "song.wav",
@@ -359,7 +358,7 @@ mod tests {
         ])
         .unwrap()
         .command
-        .unwrap() else {
+        else {
             panic!("render command");
         };
         assert_eq!(
@@ -589,11 +588,10 @@ mod tests {
         assert_eq!(&capture.read_rgba(&mut app).unwrap()[..3], &[128, 64, 32]);
         let temporary = TemporaryExport::new(&std::env::temp_dir()).unwrap();
         let output = temporary.0.join("color.mp4");
-        let crate::Command::Render(mut options) =
+        let Some(crate::Command::Render(mut options)) =
             crate::Cli::try_parse_from(["oscili", "render", "song.wav", "--fps", "24"])
                 .unwrap()
                 .command
-                .unwrap()
         else {
             panic!("render command")
         };
@@ -621,7 +619,10 @@ mod tests {
         }
         let rate = std::num::NonZeroU32::new(48000).unwrap();
         let audio = audio::SongAudio::from_pcm(
-            crate::audio_decode::DecodedAudio::new(vec![vec![0.0; frames as usize * 2000]], rate),
+            crate::export::audio_decode::DecodedAudio::new(
+                vec![vec![0.0; frames as usize * 2000]],
+                rate,
+            ),
             Bitrate(192000),
             &options.audio_encoder,
         )

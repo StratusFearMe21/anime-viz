@@ -1,6 +1,7 @@
 // Bevy's extracted windows contain deeply nested wgpu synchronization types.
 #![recursion_limit = "256"]
 
+#[cfg(feature = "cli")]
 use std::path::PathBuf;
 
 use bevy::{
@@ -17,12 +18,17 @@ use bevy::{
     winit::{WINIT_WINDOWS, WinitSettings},
 };
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
-use clap::{Args, Parser, Subcommand, error::ErrorKind};
+#[cfg(feature = "cli")]
+use clap::Parser;
+#[cfg(any(feature = "processing", feature = "video-export"))]
+use clap::Subcommand;
+#[cfg(feature = "processing")]
+use clap::{Args, error::ErrorKind};
 
-mod audio_decode;
 mod background;
 mod bloom;
 mod dancer;
+#[cfg(feature = "video-export")]
 mod export;
 mod midi_playback;
 mod note_outline;
@@ -36,29 +42,37 @@ use background::PitchBackgroundPlugin;
 use bloom::SceneBloomPlugin;
 use dancer::DancerPlugin;
 use midi_playback::{MidiNoteEntity, MidiPlaybackPlugin};
-use oscili_process::{cli as processing, midi};
+use oscili_media::midi;
+#[cfg(feature = "processing")]
+use oscili_process::cli as processing;
 use player::{MusicPlayer, MusicPlayerPlugin};
 use scene_theme::SceneThemePlugin;
 use settings::{LoadedSettings, SettingsUi, VisualSettings, VisualSettingsPlugin};
 use visualizer::VisualizerPlugin;
 
+#[cfg(feature = "cli")]
 #[derive(Parser, Debug)]
 struct Cli {
     /// Load visual settings from this TOML file (also used by Save settings).
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
+    #[cfg(any(feature = "processing", feature = "video-export"))]
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+#[cfg(any(feature = "processing", feature = "video-export"))]
 #[derive(Subcommand, Debug)]
 enum Command {
+    #[cfg(feature = "processing")]
     /// Run the full processing pipeline or an individual inference command.
     Process(ProcessCommand),
+    #[cfg(feature = "video-export")]
     /// Render a song and its MIDI companion to an MP4 with audio.
     Render(export::RenderOptions),
 }
 
+#[cfg(feature = "processing")]
 #[derive(Args, Debug)]
 #[command(version, arg_required_else_help = true, subcommand_negates_reqs = true)]
 struct ProcessCommand {
@@ -68,6 +82,7 @@ struct ProcessCommand {
     pipeline: Option<processing::ProcessArgs>,
 }
 
+#[cfg(feature = "processing")]
 impl ProcessCommand {
     fn into_command(self) -> clap::error::Result<processing::Command> {
         match (self.command, self.pipeline) {
@@ -82,6 +97,7 @@ impl ProcessCommand {
     }
 }
 
+#[cfg(feature = "cli")]
 fn main() {
     let cli = Cli::parse();
     let settings = match cli
@@ -97,27 +113,47 @@ fn main() {
         }
     };
 
-    match cli.command {
-        Some(Command::Process(command)) => {
-            let command = command.into_command().unwrap_or_else(|error| error.exit());
-            if let Err(error) = processing::run(command) {
-                eprintln!("Processing failed: {error:#}");
-                std::process::exit(1);
+    #[cfg(any(feature = "processing", feature = "video-export"))]
+    if let Some(command) = cli.command {
+        match command {
+            #[cfg(feature = "processing")]
+            Command::Process(command) => {
+                let command = command.into_command().unwrap_or_else(|error| error.exit());
+                if let Err(error) = processing::run(command) {
+                    eprintln!("Processing failed: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(feature = "video-export")]
+            Command::Render(options) => {
+                if let Err(error) = export::render_song(options, settings) {
+                    eprintln!("Rendering failed: {error}");
+                    std::process::exit(1);
+                }
             }
         }
-        Some(Command::Render(options)) => {
-            if let Err(error) = export::render_song(options, settings) {
-                eprintln!("Rendering failed: {error}");
-                std::process::exit(1);
-            }
-        }
-        None => {
-            visualizer_app_with_settings(settings).run();
-        }
+        return;
     }
+    visualizer_app_with_settings(settings).run();
 }
 
-#[cfg(test)]
+#[cfg(all(not(feature = "cli"), not(target_arch = "wasm32")))]
+fn main() {
+    visualizer_app().run();
+}
+
+// Trunk loads the module first. The page then calls this export from a click
+// handler so Bevy can open its Web Audio output with browser user activation.
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn start_oscili() {
+    visualizer_app().run();
+}
+
+#[cfg(any(test, not(feature = "cli")))]
 fn visualizer_app() -> App {
     visualizer_app_with_settings(None)
 }
@@ -136,6 +172,10 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
                     primary_window: Some(Window {
                         title: "Oscili".into(),
                         present_mode: PresentMode::AutoVsync,
+                        #[cfg(target_arch = "wasm32")]
+                        canvas: Some("#oscili".into()),
+                        #[cfg(target_arch = "wasm32")]
+                        fit_canvas_to_parent: true,
                         ..default()
                     }),
                     ..default()
@@ -159,8 +199,20 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
             DancerPlugin,
         ))
         .add_systems(EguiPrimaryContextPass, toolbar.run_if(toolbars_visible));
+    #[cfg(target_arch = "wasm32")]
+    app.add_systems(PostStartup, hide_browser_loading_status);
     configure_frame_schedules(&mut app);
     app
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hide_browser_loading_status() {
+    if let Some(status) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id("oscili-status"))
+    {
+        status.remove();
+    }
 }
 
 fn configure_frame_schedules(app: &mut App) {
@@ -190,7 +242,7 @@ fn render_schedule_parallel(parallel: bool) -> bool {
 }
 
 fn set_frame_executor(schedule: &mut Schedule, parallel: bool) {
-    if parallel {
+    if parallel && !cfg!(target_arch = "wasm32") {
         schedule.set_executor(MultiThreadedExecutor::new());
     } else {
         schedule.set_executor(SingleThreadedExecutor::new());
@@ -312,7 +364,7 @@ fn toolbar(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod cli_tests {
     use super::*;
 
@@ -320,9 +372,14 @@ mod cli_tests {
     fn config_is_optional_and_available_for_native_launches_and_subcommands() {
         assert!(Cli::try_parse_from(["oscili"]).unwrap().config.is_none());
         for arguments in [
-            vec!["oscili", "--config", "show.toml"],
-            vec!["oscili", "--config", "show.toml", "render", "song.wav"],
-            vec!["oscili", "render", "song.wav", "--config", "show.toml"],
+            &["oscili", "--config", "show.toml"][..],
+            &["oscili", "--config=show.toml"][..],
+            #[cfg(feature = "processing")]
+            &["oscili", "--config", "show.toml", "process", "song.wav"][..],
+            #[cfg(feature = "video-export")]
+            &["oscili", "--config", "show.toml", "render", "song.wav"][..],
+            #[cfg(feature = "video-export")]
+            &["oscili", "render", "song.wav", "--config", "show.toml"][..],
         ] {
             let cli = Cli::try_parse_from(arguments).unwrap();
             assert_eq!(cli.config, Some(PathBuf::from("show.toml")));
@@ -330,6 +387,21 @@ mod cli_tests {
         assert!(Cli::try_parse_from(["oscili", "--config"]).is_err());
     }
 
+    #[test]
+    fn subcommands_require_their_features() {
+        use clap::CommandFactory;
+
+        assert_eq!(
+            Cli::command().find_subcommand("render").is_some(),
+            cfg!(feature = "video-export")
+        );
+        assert_eq!(
+            Cli::command().find_subcommand("process").is_some(),
+            cfg!(feature = "processing")
+        );
+    }
+
+    #[cfg(feature = "processing")]
     #[test]
     fn process_accepts_both_full_pipeline_spellings() {
         for mut arguments in [
@@ -350,6 +422,7 @@ mod cli_tests {
         }
     }
 
+    #[cfg(feature = "processing")]
     #[test]
     fn process_accepts_global_config_before_a_nested_command() {
         let cli = Cli::try_parse_from([
@@ -376,6 +449,7 @@ mod cli_tests {
         assert!(args.logits);
     }
 
+    #[cfg(feature = "processing")]
     #[test]
     fn process_rejects_a_pipeline_file_with_a_nested_command() {
         let cli = Cli::try_parse_from([

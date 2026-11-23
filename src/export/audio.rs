@@ -7,8 +7,8 @@ use std::{
     path::Path,
 };
 
-use crate::audio_decode::{DecodedAudio, decode_file};
 use crate::export::Bitrate;
+use crate::export::audio_decode::{DecodedAudio, decode_file};
 use crate::export::options::{AAC_RATES, AudioChannels, AudioEncoderOptions};
 use fdk_aac::enc::{
     AudioObjectType as FdkObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport,

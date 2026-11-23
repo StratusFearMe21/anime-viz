@@ -2,8 +2,9 @@
 
 use bevy::prelude::*;
 
+#[cfg(feature = "video-export")]
+use crate::export::ExportClock;
 use crate::{
-    export::ExportClock,
     midi_playback::MidiSeekEvent,
     player::{AudioPlayhead, MusicPlayer},
     settings::VisualSettings,
@@ -14,6 +15,7 @@ pub(crate) struct PlaybackClock {
     song: Option<Entity>,
     seconds: Option<f64>,
     running: bool,
+    #[cfg(feature = "video-export")]
     exporting: bool,
     smooth: SmoothAudioClock,
 }
@@ -27,7 +29,7 @@ impl PlaybackClock {
 
     /// Export also supplies negative, exact preroll timestamps.
     pub fn midi_position_seconds(&self, song: Entity) -> Option<f64> {
-        (self.song == Some(song) && (self.running || self.exporting))
+        (self.song == Some(song) && self.running)
             .then_some(self.seconds)
             .flatten()
     }
@@ -47,7 +49,10 @@ impl PlaybackClock {
         speed: f64,
         settings: &VisualSettings,
     ) {
-        if self.song != song || self.exporting {
+        let reset = self.song != song;
+        #[cfg(feature = "video-export")]
+        let reset = reset || self.exporting;
+        if reset {
             *self = Self { song, ..default() };
         }
         self.running = playhead.is_some_and(f64::is_finite);
@@ -56,6 +61,7 @@ impl PlaybackClock {
         }
     }
 
+    #[cfg(feature = "video-export")]
     fn sample_export(&mut self, export: &ExportClock) {
         self.song = export.song;
         self.seconds = Some(export.seconds);
@@ -124,11 +130,12 @@ pub(crate) fn update_playback_clock(
     mut clock: ResMut<PlaybackClock>,
     player: Res<MusicPlayer>,
     audio: AudioPlayhead,
-    sources: (Option<Res<Time<Real>>>, Option<Res<ExportClock>>),
+    time: Option<Res<Time<Real>>>,
+    #[cfg(feature = "video-export")] export: Option<Res<ExportClock>>,
     mut seeks: MessageReader<MidiSeekEvent>,
     settings: Res<VisualSettings>,
 ) {
-    let (time, export) = sources;
+    #[cfg(feature = "video-export")]
     if let Some(export) = export {
         seeks.clear();
         clock.sample_export(&export);
@@ -251,6 +258,7 @@ mod tests {
         assert_eq!(clock.position_seconds(song), None);
     }
 
+    #[cfg(feature = "video-export")]
     #[test]
     fn export_bypasses_audio_smoothing_for_exact_preroll_repeated_and_backward_times() {
         let settings = VisualSettings::default();

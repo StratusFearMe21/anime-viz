@@ -23,9 +23,10 @@ pub use audio::{Audio, resample_planar};
 pub use beat_this::{BeatDbnOptions, BeatLogits, BeatThis, BeatTimes, infer_beats, track_beats};
 pub use drums::{DrumNote, DrumTranscriber, DrumTranscription, transcribe_drums};
 pub use error::Error;
+pub use oscili_media::midi::SongSection;
 pub use progress::{NoProgress, ProgressReporter, ProgressTask};
 pub use separation::{BsRoformer, MODEL_SAMPLE_RATE, STEM_NAMES, StemAudio};
-pub use songformer::{SongFormer, SongSection, analyze_song_sections};
+pub use songformer::{SongFormer, analyze_song_sections};
 pub use transcription::{PianoEvent, PianoTranscription, Transkun, transcribe_piano};
 pub use tsumugi::{
     Tsumugi, TsumugiInstrument, TsumugiNote, TsumugiTranscription, transcribe_tsumugi,

@@ -1,4 +1,5 @@
 /target
+/dist/
 /.venv-dance/
 __pycache__/
 /tools/.venv*/

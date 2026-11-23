@@ -5445,12 +5445,14 @@ dependencies = [
  "clap",
  "databake",
  "fdk-aac",
- "fixed-resample",
+ "getrandom 0.4.3",
  "gpu-video",
  "indicatif",
+ "js-sys",
  "lyon_tessellation",
  "midly",
  "mp4",
+ "oscili-media",
  "oscili-process",
  "palette",
  "rand",
@@ -5459,7 +5461,21 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
+]
+
+[[package]]
+name = "oscili-media"
+version = "0.1.0"
+dependencies = [
+ "fixed-resample",
+ "gcd",
+ "midi-reader-writer",
+ "midly",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5471,15 +5487,13 @@ dependencies = [
  "clap",
  "color-eyre",
  "eyre",
- "fixed-resample",
- "gcd",
  "hound",
  "indicatif",
- "midi-reader-writer",
  "midly",
  "ogg",
  "opus",
  "ort",
+ "oscili-media",
  "rayon",
  "rodio",
  "serde_json",

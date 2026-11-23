@@ -1,16 +1,23 @@
 # Working on Oscili
 
-Oscili is a native Bevy music visualizer. It plays a user-selected song, reads a
-same-basename MIDI companion, and synchronizes geometric note shapes and an
-interpolated outline dancer to the audio. This guide covers the whole workspace.
+Oscili is a Bevy music visualizer for desktop and browser. It plays a user-selected
+song, reads a same-basename MIDI companion, and synchronizes geometric note shapes
+and an interpolated outline dancer to the audio. This guide covers the whole workspace.
 Use the source for exact implementation details and [README.md](README.md) for
 user-facing documentation. Keep both documents aligned when changing behavior.
 
 ## Build and run
 
 - `oscili-bevy` is the default workspace member (Rust 2024). The workspace also
-  contains the standalone `oscili-process` library and CLI. The Bevy `process`
-  subcommand exposes the same offline ONNX Runtime commands.
+  contains the standalone `oscili-process` library and CLI. The default
+  `processing` feature adds the Bevy `process` subcommand and its ONNX Runtime
+  dependencies. The app and processor use `oscili-media` for MIDI, and enable
+  its `resample` feature for offline PCM conversion.
+- The default `video-export` feature adds the `render` subcommand and its direct
+  dependencies. Both `video-export` and `processing` enable `cli`. The `cli`
+  feature adds `clap` and global `--config` support. With `--no-default-features`,
+  the app opens directly using `oscili.toml` from the working directory, with
+  the built-in defaults as a fallback.
 - `rust-toolchain.toml` selects **nightly**, with rustfmt and Clippy. Nightly and
   the unstable parallel compiler frontend are explicit user requirements;
   retain them.
@@ -84,10 +91,22 @@ RUSTFLAGS="-Z threads=22" cargo +nightly clippy --all-targets --features "bevy/d
 cargo build --release
 ```
 
+Use `--no-default-features` to check playback without the CLI, or add `cli`
+to check `--config` on its own.
 Use `--offline` when the dependencies are cached; omit it when fetching missing
 dependencies intentionally. Add `--workspace` for workspace-wide checks, and keep `Cargo.lock` changes intentional. Documentation-only edits
-do not need a Bevy rebuild. Oscili is a native windowed visualizer; the terminal
-game's `text::tests` filter and Q/T controls do not apply here.
+do not need a Bevy rebuild.
+
+Use `rustup target add --toolchain nightly wasm32-unknown-unknown` to add the
+browser target. `RUSTFLAGS="-Z threads=22" trunk serve` runs Oscili on localhost,
+and `RUSTFLAGS="-Z threads=22" trunk build --release` writes `dist/web/` for
+static hosting. The Trunk entry point selects `oscili-bevy` with default Cargo
+features off, using Bevy's WebGL2 backend on Wasm. The scene's
+shaders, dancer clip and default settings are embedded in the Wasm bundle.
+Trunk compresses the release bundle and its loader decompresses it in the
+browser. Serve via HTTPS when deploying, and use Trunk's `--public-url` for
+subpaths. Start the Bevy app from the page's button click so browser user
+activation applies when Bevy opens its audio output.
 
 ## Source map
 
@@ -102,20 +121,23 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `crates/oscili-process/src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
 | `src/background/render.rs`, `src/background/background.wesl` | Shared span instance buffers, one background draw, procedural quad expansion and stepped Oklab edge shading |
-| `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
+| `src/player.rs`, `src/player/browser.rs` | Native and browser pickers, audio/MIDI loading, MIDI tempo selection, transport, and playback replacement and completion |
 | `src/playback_clock.rs` | Shared source-song clock: audio-corrected Bevy elapsed time for playback, exact frame time for export |
-| `crates/oscili-process/src/midi.rs` | MIDI merging, companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
+| `crates/oscili-media/src/midi.rs` | MIDI merging, companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
+| `crates/oscili-media/src/resample.rs` | Shared delay-compensated FFT conversion for interleaved and planar PCM |
+| `crates/oscili-process/src/midi.rs` | Compatibility re-exports and delta validation for transcription writers |
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
 | `src/visualizer.rs` | Track colors, bass/drum classification, incoming/outgoing triangles, optional center-hit diamonds and expanding bass/drum outlines with distance-based stroke tapering |
 | `src/note_outline.rs` | Cached Lyon outlines/analytic outgoing triangles and per-note material uniforms |
 | `src/note_outline.wesl` | Vertex expansion of cached centerlines with fixed logical-pixel stroke extrusion |
 | `src/dancer.rs` | Embedded clip validation, interpolated animation/beat target, musical clock and bass lightness response |
-| `src/dancer/render.rs`, `src/dancer/dancer.wesl` | Cached baked stroke meshes, shared immutable point buffer, GPU interpolation and logical-pixel stroke expansion |
+| `src/dancer/render.rs`, `src/dancer/dancer.wesl` | Cached baked stroke meshes, shared immutable integer texture, GPU interpolation and logical-pixel stroke expansion |
 | `src/bloom.rs` | Single HDR scene camera, whole-scene bloom, compositing and live bloom amount |
 | `src/settings.rs` | Playback/visual settings resource and panel |
 | `src/settings/model.rs` | Shared settings fields/enums, rendering adapters and validation, included by build.rs |
 | `src/settings/persistence.rs` | Working-directory TOML loading and background atomic saves |
+| `src/settings/browser_persistence.rs` | Browser settings stored in local storage |
 | `build.rs`, `oscili.toml` | Bake the complete repository TOML into typed built-in settings defaults |
 | `tools/export_beat_this_onnx.py` | Beat This! final0 waveform-to-beat-logits export to ONNX |
 | `crates/oscili-process/src/beat_this/` | Joint beat and downbeat DBN and Beat This! parity tests |
@@ -137,15 +159,16 @@ game's `text::tests` filter and Q/T controls do not apply here.
 
 ## Loading and playback
 
-- Global `--config FILE` selects a TOML visual settings file for native playback
+- With `cli` enabled, global `--config FILE` selects a TOML file for native playback
   and `render`, before or after the subcommand. Validate explicit files before
   initializing a window, audio device or GPU; missing, unreadable and invalid
   explicit files are fatal. Resolve paths from the startup working directory
   without changing it. Pass the prepared settings to `VisualSettingsPlugin`
   without reading them again, and save back to the selected file. With no flag,
   retain the working-directory `oscili.toml` loading and fallback behavior.
-- `render FILE [--resolution WIDTHxHEIGHT] [--scale-factor FACTOR] [--fps FPS]
-  [--audio-bitrate RATE] [--video-bitrate RATE] [-o/--output PATH]` exports MP4,
+- With `video-export` enabled, `render FILE [--resolution WIDTHxHEIGHT]
+  [--scale-factor FACTOR] [--fps FPS] [--audio-bitrate RATE] [--video-bitrate RATE]
+  [-o/--output PATH]` exports MP4,
   default 1920x1080, 60 FPS, 192K AAC, 10M H.264, out.mp4. Bitrates follow FFmpeg's bits/s convention:
   decimal K/k, M and G suffixes, fractional values such as 2.5M, or raw
   numbers. Require finite positive values fitting u32, rounded to whole bits/s.
@@ -257,7 +280,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Atomically replace the output only after successful finalization, with owned
   temporary artifacts in its parent directory. Preserve input media and previous outputs.
 
-- `oscili-bevy process COMMAND` reuses every named command and its arguments
+- With `processing` enabled, `oscili-bevy process COMMAND` reuses every named command and its arguments
   from `oscili-process COMMAND`. `oscili-bevy process FILE` is shorthand for
   `oscili-bevy process process FILE`, which runs the full native pipeline.
   `oscili-bevy process --help` lists the shared commands.
@@ -583,6 +606,14 @@ game's `text::tests` filter and Q/T controls do not apply here.
   working directory cannot be resolved, retain the platform's default directory.
   Construction of the macOS dialog must happen on the main thread:
   `toolbar` has `NonSendMarker` for this reason. Preserve it.
+- On Wasm, File → Play… accepts one audio file and an optional same-basename
+  MIDI in a single selection. Read selected bytes in the browser and reuse
+  Bevy's `AudioSource`, the shared MIDI parser and the source-song clock.
+  Browser seeks recreate the Bevy sink with a `PlaybackSettings` start position
+  because a blocking sink seek would wait on the same browser event loop. Base
+  the new sink's source-time anchor on the destination, retaining the song
+  entity and its MIDI data for active seeks. Keep browser frame schedules single
+  threaded and store settings in browser local storage.
 - `AssetPlugin` defaults to `UnapprovedPathMode::Deny`. Only the explicitly chosen
   absolute file path uses `load_builder().override_unapproved()`; do not globally
   allow arbitrary asset paths.
@@ -1118,14 +1149,15 @@ dancer's musical phase from the shared playback clock, including pause, seek and
   Each transition's `stroke_layout` stores canonical point neighbors, paired
   side vertices and triangle indices. Validate those connections against the
   matched paths before GPU upload; strokes must never connect to other paths.
-  Upload one immutable shared point buffer and cache silhouette/full-outline
-  meshes per transition at startup. The shader interpolates matched centerlines,
+  Upload one immutable `Rgba32Uint` point texture and cache silhouette/full-outline
+  meshes per transition at startup. Each record uses two adjacent texels for
+  endpoint float bits and topology words. The shader interpolates matched centerlines,
   skips coincident neighbors, expands fixed logical-pixel strokes with bounded
   miters and flat open caps, and applies incoming/outgoing detail fades. Closed
   paths wrap across the seam. Full outline selects the detailed cached mesh.
   Keep `NoFrustumCulling`: mesh positions encode point references, not bounds.
   Pose, width, sizing, flash, palette and visibility edits must not retessellate
-  or rewrite geometry/point buffers. Update only mesh selection, transform,
+  or rewrite geometry or the point texture. Update only mesh selection, transform,
   visibility and changed material uniforms. Retain the current camera layers.
 - Bass/drum hits briefly increase only OKHSL lightness, retaining the current
   palette hue and base saturation. Add `0.8 * strength * (1 - baseline_lightness)`
@@ -1235,7 +1267,10 @@ Defaults documented below describe the configuration rather than a second source
 of values. The resizable window has
 scrollable categories, numeric bounds, unit labels, RGB pickers and hexadecimal
 palette inputs. `RenderingCapabilities` limits MSAA choices to the intersection
-supported by the HDR color and 2D depth attachment formats.
+supported by the active color and 2D depth attachment formats. On WebGL2, check
+per-format sample counts and floating-point render target support. Use an SDR
+camera when the HDR target is unavailable, and enable bloom when its target is
+supported.
 
 Appearance settings apply live. Capture timing when each animation phase starts:
 moving-region travel, bass/diamond expansion and outgoing travel
@@ -1506,7 +1541,7 @@ uses the shared Metal/VideoToolbox or Vulkan Video device to check exact
 output and logical dimensions at a fractional scale, frozen output, scene artwork,
 multiple frames in flight and a known midtone, then writes `/tmp/oscili-export-smoke.png`
 and `/tmp/oscili-export-color.mp4` for independent color inspection. It requires
-hardware H.264 support. Run with the required nightly flags/features and
+hardware H.264 support. Run with the required nightly flags, `video-export`, and
 `-- --ignored --exact --nocapture`; on Linux use
 `MESA_VK_DEVICE_SELECT=10de:28a0! ANV_DEBUG=video-decode,video-encode`. Run it
 on a Mac to verify the Metal plane imports, GPU-to-VideoToolbox synchronization,
