@@ -18,6 +18,10 @@ use lyon_tessellation::{
 
 use crate::visualizer::BassShape;
 
+#[cfg(test)]
+#[path = "note_overlap_regression.rs"]
+mod overlap_regression;
+
 pub struct NoteOutlinePlugin;
 
 impl Plugin for NoteOutlinePlugin {

@@ -17,28 +17,26 @@ use bevy::{
     winit::{WINIT_WINDOWS, WinitSettings},
 };
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
 
 mod audio_decode;
 mod background;
 mod bloom;
 mod dancer;
 mod export;
-mod midi;
 mod midi_playback;
 mod note_outline;
 mod playback_clock;
 mod player;
-mod process;
 mod scene_theme;
 mod settings;
-mod stem_loudness;
 mod visualizer;
 
 use background::PitchBackgroundPlugin;
 use bloom::SceneBloomPlugin;
 use dancer::DancerPlugin;
 use midi_playback::{MidiNoteEntity, MidiPlaybackPlugin};
+use oscili_process::{cli as processing, midi};
 use player::{MusicPlayer, MusicPlayerPlugin};
 use scene_theme::SceneThemePlugin;
 use settings::{LoadedSettings, SettingsUi, VisualSettings, VisualSettingsPlugin};
@@ -55,11 +53,33 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    Process {
-        file: PathBuf,
-    },
+    /// Run the full processing pipeline or an individual inference command.
+    Process(ProcessCommand),
     /// Render a song and its MIDI companion to an MP4 with audio.
     Render(export::RenderOptions),
+}
+
+#[derive(Args, Debug)]
+#[command(version, arg_required_else_help = true, subcommand_negates_reqs = true)]
+struct ProcessCommand {
+    #[command(subcommand)]
+    command: Option<processing::Command>,
+    #[command(flatten)]
+    pipeline: Option<processing::ProcessArgs>,
+}
+
+impl ProcessCommand {
+    fn into_command(self) -> clap::error::Result<processing::Command> {
+        match (self.command, self.pipeline) {
+            (Some(command), None) => Ok(command),
+            (None, Some(args)) => Ok(processing::Command::Process(args)),
+            (Some(_), Some(_)) => Err(clap::Error::raw(
+                ErrorKind::ArgumentConflict,
+                "pipeline arguments cannot be combined with a processing subcommand",
+            )),
+            (None, None) => unreachable!("Clap requires a pipeline song file or subcommand"),
+        }
+    }
 }
 
 fn main() {
@@ -78,9 +98,10 @@ fn main() {
     };
 
     match cli.command {
-        Some(Command::Process { file }) => {
-            if let Err(error) = process::process_song(&file) {
-                eprintln!("Processing failed: {error}");
+        Some(Command::Process(command)) => {
+            let command = command.into_command().unwrap_or_else(|error| error.exit());
+            if let Err(error) = processing::run(command) {
+                eprintln!("Processing failed: {error:#}");
                 std::process::exit(1);
             }
         }
@@ -307,5 +328,72 @@ mod cli_tests {
             assert_eq!(cli.config, Some(PathBuf::from("show.toml")));
         }
         assert!(Cli::try_parse_from(["oscili", "--config"]).is_err());
+    }
+
+    #[test]
+    fn process_accepts_both_full_pipeline_spellings() {
+        for mut arguments in [
+            vec!["oscili", "process"],
+            vec!["oscili", "process", "process"],
+        ] {
+            arguments.extend(["--models-dir", "models", "song.wav", "--threads", "2"]);
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            let Some(Command::Process(command)) = cli.command else {
+                panic!("expected the processing command");
+            };
+            let processing::Command::Process(args) = command.into_command().unwrap() else {
+                panic!("expected the full pipeline");
+            };
+            assert_eq!(args.file, PathBuf::from("song.wav"));
+            assert_eq!(args.models_dir, PathBuf::from("models"));
+            assert_eq!(args.threads.unwrap().get(), 2);
+        }
+    }
+
+    #[test]
+    fn process_accepts_global_config_before_a_nested_command() {
+        let cli = Cli::try_parse_from([
+            "oscili",
+            "process",
+            "--config",
+            "show.toml",
+            "beats",
+            "song.wav",
+            "--model",
+            "beats.onnx",
+            "--logits",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("show.toml")));
+        let Some(Command::Process(command)) = cli.command else {
+            panic!("expected the processing command");
+        };
+        let processing::Command::Beats(args) = command.into_command().unwrap() else {
+            panic!("expected beat tracking");
+        };
+        assert_eq!(args.input, PathBuf::from("song.wav"));
+        assert_eq!(args.model, PathBuf::from("beats.onnx"));
+        assert!(args.logits);
+    }
+
+    #[test]
+    fn process_rejects_a_pipeline_file_with_a_nested_command() {
+        let cli = Cli::try_parse_from([
+            "oscili",
+            "process",
+            "pipeline.wav",
+            "beats",
+            "song.wav",
+            "--model",
+            "beats.onnx",
+        ])
+        .unwrap();
+        let Some(Command::Process(command)) = cli.command else {
+            panic!("expected the processing command");
+        };
+        assert_eq!(
+            command.into_command().unwrap_err().kind(),
+            ErrorKind::ArgumentConflict
+        );
     }
 }

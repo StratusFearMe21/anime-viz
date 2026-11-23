@@ -2,6 +2,7 @@
 
 use bevy::{
     asset::RenderAssetUsages,
+    camera::{ImageRenderTarget, RenderTarget},
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems,
@@ -24,7 +25,7 @@ use gpu_video::{
 use super::Resolution;
 
 pub(super) struct FrameCapture {
-    pub image: Handle<Image>,
+    image: Handle<Image>,
 }
 
 #[derive(Resource)]
@@ -101,6 +102,16 @@ impl FrameCapture {
                 .before(RenderGraphSystems::Render),
         );
         Ok(Self { image })
+    }
+
+    pub fn attach_to_cameras(&self, app: &mut App, scale_factor: f32) {
+        let world = app.world_mut();
+        for mut target in world.query::<&mut RenderTarget>().iter_mut(world) {
+            *target = RenderTarget::Image(ImageRenderTarget {
+                handle: self.image.clone(),
+                scale_factor,
+            });
+        }
     }
 
     pub fn set_output(&self, app: &mut App, output: Option<VideoTexture>) {
@@ -263,4 +274,38 @@ fn convert_frame(
     );
     queue.submit([encoder.finish()]);
     conversion.ready = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::render::{camera::camera_system, texture::ManualTextureViews};
+
+    #[test]
+    fn capture_scale_changes_the_logical_camera_viewport() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin::default(), WindowPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<ManualTextureViews>()
+            .add_systems(PostUpdate, camera_system);
+        let image = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::new_target_texture(
+                320,
+                180,
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ));
+        let camera = app.world_mut().spawn(Camera2d).id();
+        FrameCapture { image }.attach_to_cameras(&mut app, 1.25);
+        app.update();
+
+        let camera = app.world().get::<Camera>(camera).unwrap();
+        assert_eq!(
+            camera.logical_viewport_size(),
+            Some(Vec2::new(256.0, 144.0))
+        );
+        assert_eq!(camera.physical_viewport_size(), Some(UVec2::new(320, 180)));
+    }
 }

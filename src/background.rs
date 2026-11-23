@@ -967,7 +967,7 @@ mod tests {
 
     #[test]
     fn fades_follow_the_retained_tempo_map_and_skip_expired_catch_up_notes() {
-        let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
+        let mut playback = MidiPlayback::new(MidiSequence::from_tempo_changes(&[
             (0.0, 120.0),
             (0.5, 240.0),
             (1.0, 60.0),

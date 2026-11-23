@@ -267,8 +267,10 @@ impl MidiPlayback {
     #[cfg(test)]
     pub fn set_visual_bpm(&mut self, bpm: f64) {
         let data = Arc::make_mut(&mut self.data);
-        Arc::make_mut(&mut data.sequence).set_visual_bpm(bpm);
         if bpm.is_finite() && bpm > 0.0 {
+            for note in &mut Arc::make_mut(&mut data.sequence).notes {
+                note.approach_seconds = note.seconds - 60.0 / bpm;
+            }
             for note in &mut data.approaches {
                 note.approach_seconds = note.seconds - 60.0 / bpm;
             }

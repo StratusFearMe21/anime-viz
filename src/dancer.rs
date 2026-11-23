@@ -812,7 +812,7 @@ mod tests {
     #[test]
     fn seeking_restores_absolute_dance_phase_across_tempos_in_both_directions() {
         let song = Entity::from_bits(1);
-        let playback = MidiPlayback::new(crate::midi::MidiSequence::with_test_tempos(&[
+        let playback = MidiPlayback::new(crate::midi::MidiSequence::from_tempo_changes(&[
             (0.0, 120.0),
             (1.0, 60.0),
         ]));
@@ -1111,7 +1111,7 @@ mod tests {
         let song = app
             .world_mut()
             .spawn(MidiPlayback::new(
-                crate::midi::MidiSequence::with_test_tempos(&[(0.0, 120.0), (1.0, 60.0)]),
+                crate::midi::MidiSequence::from_tempo_changes(&[(0.0, 120.0), (1.0, 60.0)]),
             ))
             .id();
         let dancer = app.world_mut().spawn(OutlineDancer::default()).id();

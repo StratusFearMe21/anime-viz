@@ -8,8 +8,9 @@ user-facing documentation. Keep both documents aligned when changing behavior.
 
 ## Build and run
 
-- The root package and sole active workspace member is `oscili-bevy` (Rust 2024).
-  Beat tracking is an offline Python tool, not a native Rust/C++ dependency.
+- `oscili-bevy` is the default workspace member (Rust 2024). The workspace also
+  contains the standalone `oscili-process` library and CLI. The Bevy `process`
+  subcommand exposes the same offline ONNX Runtime commands.
 - `rust-toolchain.toml` selects **nightly**, with rustfmt and Clippy. Nightly and
   the unstable parallel compiler frontend are explicit user requirements;
   retain them.
@@ -37,9 +38,8 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   or `fixed-resample` dependencies; Symphonia is Rodio's internal backend.
   Consult APIs/examples for the locked Bevy version.
 - Use the normal native Bevy platform toolchain (Xcode Command Line Tools on
-  macOS). Python is only used offline: Beat This! beat tracking, dance extraction,
-  SongFormer markers, and transcription. The app does not compile or link the
-  retired native tempo bindings. Initialize `tools/tsumugi` before processing songs.
+  macOS). Python is used by the offline model exporters, reference tools and dance
+  extraction. Initialize `tools/tsumugi` when exporting the Tsumugi models.
 - Development code uses optimization level 1; dependencies use level 3. Initial
   Bevy builds are slow and disk-heavy. Do not routinely clean `target`; the prior
   request to clean it was part of initial environment setup.
@@ -69,7 +69,6 @@ user-facing documentation. Keep both documents aligned when changing behavior.
 Run from the workspace root:
 
 ```sh
-GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive tools/tsumugi
 RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug"
 ```
 
@@ -93,18 +92,18 @@ game's `text::tests` filter and Q/T controls do not apply here.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/audio_decode.rs` | Offline Rodio PCM decoding for stem analysis and export rate conversion |
+| `src/audio_decode.rs` | Offline Rodio PCM decoding and rate conversion for video export |
 | `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
 | `src/export.rs`, `src/export/` | Offline CLI frame stepping, offscreen HDR capture, GPU H.264, FDK AAC and MP4 muxing |
 | `src/export/options.rs` | CLI encoder controls, supported AAC rates and video-option validation |
 | `src/export/size.rs` | Target file-size parsing and approximate video bitrate budgeting |
-| `src/process.rs` | Offline six-stem transcription, Tsumugi sync/inference, velocity post-processing, Beat This!/SongFormer analysis and merge orchestration |
-| `src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
+| `crates/oscili-process/src/process.rs` | Native six-stem separation, transcription, velocity prediction, beat and section analysis, and companion creation |
+| `crates/oscili-process/src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
 | `src/background/render.rs`, `src/background/background.wesl` | Shared span instance buffers, one background draw, procedural quad expansion and stepped Oklab edge shading |
 | `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
 | `src/playback_clock.rs` | Shared source-song clock: audio-corrected Bevy elapsed time for playback, exact frame time for export |
-| `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
+| `crates/oscili-process/src/midi.rs` | MIDI merging, companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
 | `src/visualizer.rs` | Track colors, bass/drum classification, incoming/outgoing triangles, optional center-hit diamonds and expanding bass/drum outlines with distance-based stroke tapering |
@@ -117,12 +116,20 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/settings/model.rs` | Shared settings fields/enums, rendering adapters and validation, included by build.rs |
 | `src/settings/persistence.rs` | Working-directory TOML loading and background atomic saves |
 | `build.rs`, `oscili.toml` | Bake the complete repository TOML into typed built-in settings defaults |
-| `tools/track_beats.py` | Offline Beat This! tracking, minimum-105-BPM DBN postprocessing and JSON output |
+| `tools/export_beat_this_onnx.py` | Beat This! final0 waveform-to-beat-logits export to ONNX |
+| `crates/oscili-process/src/beat_this/` | Joint beat and downbeat DBN and Beat This! parity tests |
 | `tools/extract_dance.py` | Offline video-to-vector animation authoring |
-| `tools/mark_song_segments.py` | Offline SongFormer inference and tempo-aware MIDI segment markers |
-| `tools/predict_stem_velocity.py` | Explicit Tsumugi MIDI/audio stem pairing and velocity-only template export |
-| `tools/run_inference.py` | Per-stage Python environments, explicit device adapters and fresh-process accelerator fallback |
-| `tools/inference_device.py` | NVIDIA memory discovery, SongFormer VRAM gate and runtime device checks |
+| `tools/export_bs_roformer_onnx.py` | Standalone BS-Roformer-SW checkpoint export to ONNX |
+| `tools/export_transkun_onnx.py` | Standalone Transkun V2 waveform-to-events export to ONNX |
+| `tools/export_mdx23c_onnx.py` | Standalone MDX23C DrumSep waveform-to-stems export to ONNX |
+| `tools/export_adtof_onnx.py` | Standalone ADTOF Plus Frame_RNN onset export to ONNX |
+| `tools/export_tsumugi_onnx.py` | Tsumugi V1 waveform-to-notes ONNX export with optional per-note velocities |
+| `tools/export_tsumugi_velocity_onnx.py` | Tsumugi per-stem waveform and note queries to MIDI velocities in ONNX |
+| `tools/export_songformer_onnx.py` | SongFormer waveform-to-section-logits export to ONNX |
+| `crates/oscili-process/` | Native separation, transcription, Beat This! inference, and SongFormer analysis library and CLI |
+| `crates/oscili-process/src/cli.rs`, `crates/oscili-process/src/cli/run.rs` | Shared CLI arguments and command execution, exposed by the `cli` feature |
+| `crates/oscili-process/src/progress.rs` | Inference progress traits, no-op reporter, and optional indicatif integration |
+| `crates/oscili-process/src/tsumugi_velocity.rs`, `crates/oscili-process/src/tsumugi_velocity/` | Native per-stem velocity inference and byte-preserving MIDI updates |
 | `tools/render_loudest_stems.py` | Offline audio mix of the melodic stems selected by processed MIDI loudest markers |
 | `tools/tsumugi/` | Pinned upstream uv project for specialized transcription and velocity prediction |
 | `assets/animations/anime-dancer.json` | Baked animation and fixed stroke connectivity embedded in the executable with `include_str!` |
@@ -136,9 +143,9 @@ game's `text::tests` filter and Q/T controls do not apply here.
   without changing it. Pass the prepared settings to `VisualSettingsPlugin`
   without reading them again, and save back to the selected file. With no flag,
   retain the working-directory `oscili.toml` loading and fallback behavior.
-- `render FILE [--resolution WIDTHxHEIGHT] [--fps FPS] [--audio-bitrate RATE]
-  [--video-bitrate RATE] [-o/--output PATH]` exports MP4, default 1920x1080,
-  60 FPS, 192K AAC, 5M H.264, out.mp4. Bitrates follow FFmpeg's bits/s convention:
+- `render FILE [--resolution WIDTHxHEIGHT] [--scale-factor FACTOR] [--fps FPS]
+  [--audio-bitrate RATE] [--video-bitrate RATE] [-o/--output PATH]` exports MP4,
+  default 1920x1080, 60 FPS, 192K AAC, 10M H.264, out.mp4. Bitrates follow FFmpeg's bits/s convention:
   decimal K/k, M and G suffixes, fractional values such as 2.5M, or raw
   numbers. Require finite positive values fitting u32, rounded to whole bits/s.
   By default audio is a total-stream CBR rate passed unchanged to FDK and the MP4 AAC config;
@@ -187,9 +194,13 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Require even dimensions
   2–16384 within GPU limits and integer FPS 1–240. Reuse the native scene plugins
   and saved appearance settings without Winit, AudioPlugin, egui toolbars or an
-  audio device. A virtual primary window at scale 1 supplies logical dimensions;
-  the single HDR scene camera renders to one Rgba8UnormSrgb output target. Preserve bloom,
-  layers and compositing. Clear the offscreen target before the camera each frame.
+  audio device. `--scale-factor` accepts a finite positive number of output pixels
+  per logical pixel. By default, divide the shorter output edge by 1080 and round
+  to the nearest 0.5 with a minimum of 0.5 (1.0 at 1080p, 1.5 at 1440p, 2.0 at 4K).
+  Apply the same scale to the virtual primary window and the HDR camera's image
+  target so layout and projection use the same logical dimensions. Keep the
+  Rgba8UnormSrgb capture image and encoded frames at the requested output resolution.
+  Preserve bloom, layers and compositing. Clear the offscreen target before the camera each frame.
   Disable pipelined rendering only for export; keep frame pixels on the GPU.
   `ExportClock` feeds the shared `PlaybackClock` at exact `frame / fps` source seconds,
   with fixed real-time deltas. Native playback reads Bevy AudioSink positions and completes
@@ -245,6 +256,17 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Atomically replace the output only after successful finalization, with owned
   temporary artifacts in its parent directory. Preserve input media and previous outputs.
 
+- `oscili-bevy process COMMAND` reuses every named command and its arguments
+  from `oscili-process COMMAND`. `oscili-bevy process FILE` is shorthand for
+  `oscili-bevy process process FILE`, which runs the full native pipeline.
+  `oscili-bevy process --help` lists the shared commands.
+  Share one indicatif `MultiProgress` on stderr for overall pipeline progress
+  and model tasks. Advance the overall bar after each completed step, including
+  cache hits. Treat each instrument stem and its velocity prediction as one
+  overall step. Use a `ProgressReporter` for all inference, with known chunk or
+  window counts for bars and no length for spinners. Clear unfinished tasks on
+  failure and keep provider diagnostics on stderr. Library callers can use
+  `NoProgress` without enabling the `indicatif` or `cli` features.
 - The CLI `process <file>` merges piano, drums, guitar, vocals, other and bass into
   `songs/<basename>/<basename>.mid` beside the copied song after successful
   processing. `midi::merge_transcriptions` preserves independent source timing
@@ -265,10 +287,12 @@ game's `text::tests` filter and Q/T controls do not apply here.
   into one named Piano/Drums track, retaining source instruments and controllers.
   Piano source channels are remapped onto distinct melodic channels; more
   than 15 melodic channels is an explicit merge error. Preserve source velocities.
-  Cached transcriptions are reused;
-  the merged companion is regenerated. `Process` invokes
-  the `beats` stage of `tools/run_inference.py` (which runs `track_beats.py` in
-  the locked tools project) for validated beat timestamp JSON. Build a standard
+  Reuse current stem and transcription caches. Serialize new stems as float32
+  WAV and recognize cached stems in the song's original format. Keep raw MIDI
+  and velocity MIDI separate, with downstream caches refreshed when their
+  source files are newer. Serialize cache updates within a song directory and
+  publish each file atomically. Run native Beat This! on the copied full song
+  with the default DBN options. Build a standard
   MIDI tempo map from adjacent beat intervals at PPQ 1920, replacing source tempos.
   Convert original seconds through this complete map, preserving note/controller/
   marker times within half a tick. Align detected beats to integer quarter notes,
@@ -278,22 +302,20 @@ game's `text::tests` filter and Q/T controls do not apply here.
   events only in the first track. Deduplicate stem signatures while preserving
   genuine changes; supply 4/4 at tick zero if absent. Conflicting simultaneous
   signatures are a merge error. Beat analysis reruns with cached stems; failures
-  leave the previous merged companion untouched. Before merging,
-  `Process` also invokes
-  the `sections` stage of `tools/run_inference.py`, which runs
-  `mark_song_segments.py SONG --json` on the copied full song.
-  It parses the returned start/end/label array and passes sections to the merge,
-  which inserts a dedicated Marker meta-event track using the shared clock.
-  Section analysis runs again even when transcriptions are cached; failures
-  leave the previous merged MIDI untouched. The source tools project must be
-  available at the build's `CARGO_MANIFEST_DIR`.
+  leave the previous merged companion untouched. Run native SongFormer on the
+  copied full song and pass its sections to the merge, which inserts a dedicated
+  Marker meta-event track using the shared clock. Section analysis also reruns
+  with cached transcriptions. Replace the merged MIDI atomically after all
+  inference, analysis and merging succeed. Resolve `--models-dir` from the
+  startup working directory, defaulting to `tools/checkpoints`. See the model
+  filenames in [MIDI companions](README.md#midi-companions).
 - `Process` also reruns native stem loudness analysis before merging, using
   `rodio::Decoder` for decoding (WAV, FLAC, MP3 and Ogg) and `rayon` to decode and
   summarize only four stems (piano, guitar, other, bass) in parallel. Exclude
   drums and vocals from decoding, ranking, comparison duration and `loudest`
   marker selection; retain original source stem indices for MIDI routing.
   All six stems still undergo transcription and merging. `LOUDNESS_INTERVAL_BEATS`
-  in `src/process.rs` controls the comparison interval, default `1.0` quarter-note
+  in `crates/oscili-process/src/process.rs` controls the comparison interval, default `1.0` quarter-note
   beat; fractional intervals are supported down to one merged MIDI tick and
   at least one native audio sample. Use the same rounded tempo map
   as the merged MIDI, including beat-length changes, starting at time zero without
@@ -335,51 +357,206 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Preserve leading silence. Hold the mix and one stem in memory. Protect all
   inputs and atomically replace the destination only after successful rendering.
   Missing/malformed markers require reprocessing. Tests use generated audio/MIDI
-  without downloads: `uv run --project tools --extra xpu --locked python -m
+  without downloads: `uv run --project tools --locked python -m
   unittest discover -s tools -p 'test_render_loudest_stems.py'`.
-- `src/process.rs` launches all inference through a lightweight
-  `uv run --no-project --python 3.11 python tools/run_inference.py --stage STAGE -- ...`.
-  `inference_device.py` queries `nvidia-smi` for free/total VRAM independently
-  of Torch wheel selection; failed/missing queries defer to the worker's probe.
-  Check CUDA free memory in the actual PyTorch runtime, honor device visibility,
-  and prefer the visible device with most free memory. Prefer CUDA,
-  then available Intel XPU, Apple MPS, CPU. Only SongFormer (`sections`) has a
-  CUDA VRAM gate: it ALWAYS requires strictly more than 8 GiB FREE CUDA VRAM,
-  including direct script calls and explicit CUDA selection. Every other stage
-  attempts available CUDA regardless of reported memory, including failed memory
-  queries, with no VRAM threshold or reserve. An `OSCILI_VRAM_GIB` JSON object
-  can raise the `sections` budget but cannot lower its 8 GiB floor; require
-  strictly more than the configured budget. Legacy overrides for other stages
-  are ignored. Accelerator OOM, unsupported operations and unavailable
-  devices retry in fresh processes; unrelated errors stop processing. Stream
-  diagnostics to stderr and preserve analysis JSON on stdout. Use separate
-  ignored `tools/.venv-inference` for SongFormer/Beat This! CUDA/MPS and the tools `xpu`
-  environment for XPU. Tsumugi XPU uses an ephemeral pinned-version Torch and
-  Torchaudio overlay without modifying the submodule. Missing XPU wheels permit
-  fallback. ADToF supports CUDA/CPU only. Explicitly pass the drum
-  device to both MDX separation and ADToF transcription; ADToF's public API
-  requires the exact `cuda` or `cpu` spelling. Stage separation in a temporary
-  directory before promoting successful audio. Device tests run without models
-  or GPUs using `tools/test_inference_device.py`.
-- `src/process.rs` syncs the pinned `tools/tsumugi` project with `uv sync --locked`
-  on every processing run, then invokes its modules with
-  `uv run --locked --no-sync python` from the submodule directory. Use upstream's
-  `guitar_v1_5`, `vocal_harmony_v1_5`, `other_v1_5`, and `bass_v2` for the matching
-  separated stems. Keep Transkun for piano and ADToF for drums. Only the four
-  Tsumugi outputs undergo velocity prediction; **piano/drum velocities must not
-  be re-predicted**. `tools/predict_stem_velocity.py` calls upstream's explicit
-  stem mapping API with `template_midi_path`, avoiding track-name stem guesses
-  and preserving note structure. Empty-note MIDI is copied without prediction.
-  Raw `.mid` and derived `.velocity.mid` files are cached separately. Missing
-  stems trigger separation across all six stems. A new Tsumugi transcription
-  invalidates its velocity result. Validate temporary MIDI before renaming it
-  into the cache; failed subprocesses must not leave a reusable partial MIDI.
-- Tsumugi is pinned at `eba1c7d05e4d6a53cc4e8916d742d9623a3fdc38` in the user's
-  submodule addition. Keep the gitlink, upstream sources, dependencies and lockfile
-  unchanged for routine app integration. Its separate Python 3.12 environment
-  receives an explicit device from the Python dispatcher, independent of
-  SongFormer's environment. Checkpoints auto-download to its ignored
-  `checkpoints/` directory.
+- `uv run --python 3.12 --script tools/export_beat_this_onnx.py --verify` exports
+  Beat This!'s official `final0` checkpoint in a standalone CPU environment.
+  The single-file FP32 opset 17 graph defaults to
+  `tools/checkpoints/beat-this-final0.onnx`. It takes dynamic 22,050 Hz mono PCM
+  and returns beat and downbeat logits at 50 Hz. Preserve the upstream log-mel
+  frontend, 1,500-frame windows, six-frame borders and `keep_first` stitching.
+  Decode, downmix and resample audio before inference and run DBN postprocessing
+  on the returned logits. Run `--verify` against upstream PyTorch when changing
+  the exporter. See the [tensor format](tools/README.md#export-beat-this-final0-to-onnx).
+- Run native Beat This! inference with `RUSTFLAGS="-Z threads=22" cargo +nightly
+  run -p oscili-process -- beats SONG --model MODEL.onnx`. It writes `beats` and
+  `downbeats` in seconds as JSON to stdout. Use `--logits` for `frame_rate`,
+  `beat_logits` and `downbeat_logits`. The library exposes `track_beats`,
+  `BeatThis::track`, and `BeatLogits::decode` with `BeatDbnOptions`. Raw inference
+  uses `infer_beats` and `BeatThis::infer`. Use the caller-owned ONNX Runtime
+  environment and shared provider order. Validate `final0` metadata and float
+  tensor shapes, downmix and resample with Rodio, and require at least 513 samples
+  at 22,050 Hz. Pass the full waveform through the graph's built-in windowing.
+  Decode the 50 Hz logits on CPU following Beat This! and madmom. Keep candidate
+  meters 3 and 4, 105–215 BPM, transition lambda 100, observation lambda 16,
+  num tempi 60, no peak correction, and threshold 0 by default. Round the
+  maximum interval down to enforce the requested tempo floor. Expose these
+  parameters through the CLI and library.
+- `uv run --python 3.12 --script tools/export_bs_roformer_onnx.py CHECKPOINT`
+  exports the local python-audio-separator `BS-Roformer-SW.ckpt` with its matching
+  YAML. Use the script's isolated CPU dependencies. The FP32 opset 17 graph
+  includes STFT, the six trained masks and inverse STFT. It takes one fixed
+  44.1 kHz stereo chunk, using `model.stft_hop_length * (inference.dim_t - 1)`
+  samples by default. Keep the YAML stem order in the output and ONNX metadata.
+  Whole-song chunking and overlap blending are the caller's responsibility.
+  Run `--verify` against the original PyTorch model when changing the exporter.
+- `uv run --python 3.12 --script tools/export_transkun_onnx.py --verify`
+  exports the bundled Transkun V2 checkpoint in an isolated CPU environment.
+  The single-file FP32 opset 17 graph takes one fixed-size PCM chunk (mono or
+  stereo), plus per-pitch start frames. It includes signal preprocessing,
+  the transformer, backward Semi-CRF Viterbi decoding, and the event attribute
+  heads. Outputs carry note and pedal intervals, velocities, fractional-frame
+  refinements, and onset and offset flags. Keep audio decoding, overlapping
+  chunk assembly, and MIDI writing in the caller. Run `--verify` against upstream
+  PyTorch when changing the exporter.
+- `uv run --python 3.12 --script tools/export_mdx23c_onnx.py --verify` exports
+  the five-stem MDX23C DrumSep checkpoint used by ADTOF Plus for kit separation.
+  Use the same cached checkpoint and YAML as the upstream `stems_from_kit` stage.
+  The single-file FP32 opset 17 graph defaults to
+  `tools/checkpoints/mdx23c-drumsep.onnx` and preserves the centered Hann STFT,
+  trained network, inverse STFT and YAML stem order. Pass one fixed 44.1 kHz
+  stereo chunk of 523,776 samples with the default YAML. Keep whole-track
+  padding and overlap blending in the caller. Run `--verify` against upstream
+  PyTorch when changing the exporter. See the
+  [tensor format](tools/README.md#export-mdx23c-drumsep-to-onnx).
+- `uv run --python 3.12 --script tools/export_adtof_onnx.py --verify` exports the
+  bundled ADTOF Frame_RNN checkpoint in an isolated CPU environment. The
+  single-file FP32 opset 17 graph defaults to `tools/checkpoints/adtof-plus.onnx`.
+  It takes a nonempty mono 44.1 kHz PCM stem of variable length and returns
+  five onset activations per frame at 100 FPS. Preserve the upstream centered
+  Hann STFT, log-frequency filterbank, pitch order and peak thresholds.
+  Kit and stem separation, peak picking, velocity mapping and MIDI writing run
+  in the caller. Run `--verify` against upstream PyTorch when changing the
+  exporter. See the [tensor format](tools/README.md#export-adtof-plus-to-onnx).
+- Run native drum transcription with `RUSTFLAGS="-Z threads=22" cargo +nightly
+  run -p oscili-process -- transcribe-drums DRUMS --drumsep-model MDX23C.onnx
+  --adtof-model ADTOF.onnx --output DRUMS.mid`. The input is one isolated
+  mono or stereo drum stem. `transcribe_drums` and reusable
+  `DrumTranscriber::transcribe` take `Audio` and use caller-owned ONNX Runtime
+  environments. Validate both models' metadata and tensor shapes. Resample
+  once with Rodio, duplicate mono for DrumSep, and use the configured overlap,
+  reflected track borders and tail padding. Blend and downmix the component
+  stems before full-stem ADTOF inference. Pick onsets with the upstream 100 Hz
+  threshold and local-maximum rules. Use native Hann-windowed PCM energy for
+  velocities and hi-hat/cymbal sustain checks. Preserve the original timeline
+  and clip notes to the input duration. Write one General MIDI percussion
+  track on zero-based MIDI channel 9. The CLI protects all inputs and
+  publishes MIDI atomically.
+- `tools/export_tsumugi_onnx.py --type TYPE` uses the pinned Tsumugi project's
+  locked uv environment with ONNX and ONNX Runtime overlays. Official V1
+  variants use upstream names and cache checkpoints in `tools/tsumugi/checkpoints`.
+  The single-file FP32 opset 17 export defaults to `tools/checkpoints/tsumugi-TYPE.onnx`
+  and takes one fixed-size stereo PCM window, a valid sample count, and per-track
+  start frames. Retain the harmonic CQT, Semi-CRF Viterbi decode, boundary flags,
+  timing refinements and instrument logits. `--velocity-model FILE` combines
+  it with a matching-rate standalone velocity ONNX export and writes
+  `tsumugi-TYPE-with-velocity.onnx` by default. Accept a scalar stem class input
+  or embed the class from the velocity model's metadata with `--stem STEM`,
+  recording the class name and ID and adding `-STEM` to the default filename.
+  Return one MIDI velocity per window-local interval. Convert
+  refined frames to seconds and use the top-scoring instrument's representative
+  program and percussion flag. Trim velocity audio to the valid samples, with
+  padding up to the velocity model's CQT minimum. Keep whole-song stitching and
+  MIDI writing in the caller. For whole-song velocity parity, predict velocities
+  on finalized notes in the standalone predictor's nonoverlapping windows. Run
+  `--verify` against upstream PyTorch and compare the combined velocities with
+  the standalone graph. See the [tensor format](tools/README.md#export-tsumugi-to-onnx).
+- `tools/export_tsumugi_velocity_onnx.py` uses the same locked Tsumugi project
+  and exports the official `best_velocity_model.pth` checkpoint to
+  `tools/checkpoints/tsumugi-velocity.onnx` by default. The FP32 opset 17 graph
+  takes one stereo stem window and its existing note queries, with variable
+  sample and note counts. Preserve the harmonic CQT, absolute energy features,
+  note-conditioned logits, and upstream rounding to MIDI velocities. Keep
+  audio decoding, window assembly, and MIDI updates in the caller. Run
+  `--verify` against upstream PyTorch on full and short windows when changing
+  the exporter. See the [tensor format](tools/README.md#export-tsumugi-velocity-prediction-to-onnx).
+- `tools/export_songformer_onnx.py` exports the pinned Hugging Face
+  `ASLP-lab/SongFormer` checkpoint on CPU with the locked tools `models` group.
+  Keep both pretrained audio encoders, the 30-second local and 420-second
+  global contexts, and the upstream section classifier and label mask in the
+  FP32 opset 17 graph. The graph takes a dynamic 24 kHz mono PCM window and
+  emits section and boundary logits. Keep audio decoding, whole-song window
+  assembly and segment postprocessing in the caller. Keep the external weights
+  beside the ONNX file and run `--verify` against upstream PyTorch when changing
+  the exporter. See the [tensor format](tools/README.md#export-songformer-to-onnx).
+- Run native SongFormer section analysis with `RUSTFLAGS="-Z threads=22" cargo
+  +nightly run -p oscili-process -- sections SONG --model MODEL.onnx`. Keep its
+  external data file beside the graph. The CLI writes the `start`/`end`/`label`
+  JSON array to stdout and progress to stderr. The library exposes
+  `analyze_song_sections` and `SongFormer::load` with the shared ONNX Runtime
+  provider order. Use `SongFormer::analyze` to reuse the session, `load_cpu`
+  to select CPU, or `from_session` to supply a configured session. Downmix and
+  resample with the shared Rodio audio path, validate the model metadata and
+  dynamic float tensors, then assemble logits at the upstream frame offsets.
+  Average overlapping class logits and use the latest boundary logits. Retain
+  upstream peak picking, section labels, and edge rules. Preserve time zero
+  and close the final section at the source duration. Pad short inputs to the
+  minimum model length and extend the final section over any undersized tail.
+- Run native Tsumugi transcription with `RUSTFLAGS="-Z threads=22" cargo +nightly
+  run -p oscili-process -- transcribe-tsumugi AUDIO --model MODEL.onnx --output AUDIO.mid`.
+  `transcribe_tsumugi` and reusable `Tsumugi::transcribe` accept `Audio` and use
+  a caller-owned ONNX Runtime environment. Validate V1 metadata and tensor shapes.
+  Resample with Rodio, duplicate mono, and use half-window overlap with the last
+  full window aligned to the end. Pad short inputs, skip windows below the
+  upstream −72 dBFS RMS threshold, and update forced starts from closed intervals.
+  Stitch by pitch and slot before assigning instruments, retaining the first
+  segment's highest-scoring class and velocity. Accept combined ONNX exports
+  with a stem class embedded by `--stem`. Validate the stem metadata and one
+  velocity in `1..=127` per output interval. Use fixed velocity 100 for
+  transcription-only exports. Preserve leading silence and clip to the input
+  duration. The library returns timed notes and writes instrument MIDI tracks.
+  The CLI publishes MIDI atomically.
+- Run native Tsumugi velocity prediction with `RUSTFLAGS="-Z threads=22" cargo
+  +nightly run -p oscili-process -- predict-velocity STEM --midi TEMPLATE.mid
+  --stem NAME --model MODEL.onnx --output STEM.velocity.mid`.
+  `predict_tsumugi_velocity` and `TsumugiVelocity::predict` accept `Audio`,
+  template MIDI bytes and an explicit stem name, returning updated MIDI bytes.
+  Use the caller-owned ONNX Runtime environment and shared provider policy.
+  Validate dynamic model tensors and the checkpoint's window and class metadata.
+  Resample with Rodio, duplicate mono, use nonoverlapping windows and pad only
+  below the minimum CQT length. Query paired notes by MIDI onset, duration,
+  pitch, program and channel-9 percussion flag. Use the full tempo or SMPTE
+  clock, with independent timing and cumulative offsets for sequential tracks.
+  Apply model velocities only to matched Note On bytes inside the audio and
+  preserve the rest of the original MIDI byte for byte. The CLI protects its
+  inputs and publishes the destination atomically. See [native velocity
+  prediction](README.md#predict-midi-velocities-with-onnx-runtime).
+- Run native piano transcription with `RUSTFLAGS="-Z threads=22" cargo +nightly
+  run -p oscili-process -- transcribe PIANO --model MODEL.onnx --output PIANO.mid`.
+  `transcribe_piano` and reusable `Transkun::transcribe` accept `Audio` and use
+  a caller-owned ONNX Runtime environment. Expose `load_cpu` for CPU-only
+  callers and `from_session` for applications that configure their own providers.
+  Validate the exported metadata and I/O shapes. Resample to the model rate
+  with Rodio's `UniformSourceIterator` and retain mono/stereo channels.
+  Follow upstream chunk padding, hop alignment, per-pitch Viterbi start frames,
+  and boundary stitching. If a custom export is too short for the configured
+  segment hop, use a hop-aligned half-chunk step.
+  Keep leading silence and clip events to the source audio duration. Write
+  note velocities and sustain/soft pedal controls to a single MIDI piano track.
+  The CLI protects its inputs and publishes MIDI atomically after success.
+- Run native separation with `RUSTFLAGS="-Z threads=22" cargo +nightly run -p
+  oscili-process -- SONG --model MODEL.onnx --output-dir DIR`. `BsRoformer`
+  validates the exported graph's tensor shapes and metadata.
+  `load_cpu` pins the Python parity test to CPU. `Audio` carries interleaved
+  finite mono or stereo PCM. Decode with Rodio and use `UniformSourceIterator`
+  to convert the complete track to 44.1 kHz. Duplicate mono and average the
+  output channels for mono stems. Use a half-chunk hop and blend with Hamming
+  weights, aligning the last window to the end and padding tracks shorter than
+  one chunk. Restore the exact source rate and frame count. The CLI writes six
+  float32 WAVs with Oscili stem names. Keep `thiserror` in the library and
+  `eyre`/`color-eyre` in the optional `cli` feature.
+- The default ONNX Runtime session policy applies to all native models in
+  `oscili-process`. On macOS, enable the `ort` CoreML feature and try CoreML
+  followed by CPU. On supported Linux and Windows builds, try CUDA, then
+  OpenVINO, then CPU. Keep CUDA TF32 disabled. Register the standalone OpenVINO
+  plugin from `OSCILI_OPENVINO_EP` or beside the executable, or use devices
+  from a plugin already registered on the caller's environment. Prefer an
+  OpenVINO GPU to an OpenVINO CPU and request FP32. Keep the bundled CUDA
+  runtime usable with the plugin. If an accelerator fails to open the model or
+  run a chunk, try the next provider in a fresh session. Retry only the failed
+  chunk and reuse the replacement session. Validate the model metadata and
+  tensor shapes on replacement. Caller-supplied sessions and `load_cpu` retain
+  their explicit provider selection.
+- The native pipeline uses Transkun for piano, MDX23C DrumSep and ADTOF
+  for drums, and Tsumugi's `guitar_v1_5`, `vocal_harmony_v1_5`, `other_v1_5`,
+  and `bass_v2` variants for the matching stems. Reuse the native Tsumugi
+  velocity session for those four stem audio and MIDI pairs. Preserve
+  piano and drum transcription velocities. Validate MIDI before publishing
+  it to the cache.
+- Tsumugi is pinned at `eba1c7d05e4d6a53cc4e8916d742d9623a3fdc38`.
+  Keep the gitlink, upstream sources, dependencies and lockfile unchanged.
+  Use its Python environment for model exports and parity tools. The
+  exporters download checkpoints to its ignored `checkpoints/` directory.
 - File → Play… opens an asynchronous native picker for MP3, WAV, Ogg/Vorbis, and
   FLAC, starting in `std::env::current_dir()` at the time it is opened. If the
   working directory cannot be resolved, retain the platform's default directory.
@@ -473,23 +650,12 @@ These clocks have different jobs; preserve that distinction:
    directly from `ExportClock`, including negative preroll, without smoothing.
    `Time<Real>` also schedules native visual preroll.
 
-`tools/track_beats.py` uses Beat This!'s `final0` model and upstream DBN
-postprocessing with a 105 BPM floor, upstream `max_bpm=215`, `correct=False` and
-`threshold=0`. Round the maximum interval down to whole frames before configuring
-madmom: at 50 Hz this allows at most 28 frames (0.56 seconds, about 107.1 BPM),
-preventing its nearest-frame rounding from admitting 103.4 BPM beats.
-Disabling peak correction retains the decoded tempo bounds;
-retaining quiet frames avoids gaps in the grid. Load the complete untrimmed audio,
-reject empty/silent/nonfinite samples, and emit
-`{"beats": [seconds, ...], "device": ...}` with diagnostics on stderr.
-Require at least two finite, nonnegative, strictly increasing beats; intervals
-must respect the 105 BPM minimum. Keep tests independent of model downloads.
-
-Neural inference uses the common CUDA → XPU → MPS → CPU device dispatcher,
-without a VRAM gate. Postprocess logits on CPU to avoid accelerator float64
-limitations. `--model PATH` selects local weights; the default checkpoint uses
-Torch's download/cache mechanism. No Python or audio beat analysis runs during
-playback. This processes live-performance recordings, not live microphone input.
+Native Beat This! uses the `final0` ONNX model and CPU DBN postprocessing with
+a 105 BPM floor, a 215 BPM maximum, peak correction off, and threshold zero.
+Round the maximum interval down to whole frames. At 50 Hz this allows at most
+28 frames (0.56 seconds, about 107.1 BPM). Retain quiet frames so the beat grid
+covers the complete track. Companion generation requires at least two finite,
+nonnegative, strictly increasing beats that respect the 105 BPM minimum.
 
 `MidiSequence::bpm` retains the first explicit Tempo for metadata, and `tempos`
 stores a shared `BeatTimeline` with integrated beat positions. `VisualBeatClock`
@@ -975,6 +1141,11 @@ camera output needs restoring. The background's phase sort key and shader world
 Z must match, and its depth test must respect opaque foreground meshes.
 Artwork and guides use meshes, without gizmo drawing or stacked camera passes.
 No offscreen-image resize plumbing is needed for this setup.
+After Bevy's `Transparent2d` phase sort and before batching, break equal-Z ties
+by persistent main-world entity, then render entity. Bevy 0.20 removes and
+reinserts changed materials with `swap_remove`; its Z-only stable sort otherwise
+lets coplanar note shapes change overlap order during tapering, fading and
+palette edits. Keep Z as the primary key and retain the existing world depths.
 Note mesh assets change only when tessellation width or curved-path resolution changes.
 Run outline mesh/material synchronization only for changed `NoteOutline` components;
 new components count as changed. Writers must keep comparing before assigning.
@@ -1133,32 +1304,12 @@ twelve pitch classes and ten palette identities remain fixed.
 
 ## Song segment markers
 
-The separate `tools/mark_song_segments.py SONG MIDI` CLI runs the Hugging Face
-`ASLP-lab/SongFormer` model and atomically edits the MIDI in place, or writes
-`--output PATH`. The `tools` uv project selects Python 3.11 and manages all offline
-tool dependencies in `tools/pyproject.toml` and `tools/uv.lock`. From the workspace
-root, use `uv sync --project tools --locked`, then
-`uv run --project tools python tools/mark_song_segments.py SONG MIDI`.
-It writes standard Marker meta
-events at segment starts using the original tempo map or SMPTE clock, preserves
-existing musical events and user markers, and replaces its dedicated
-`Oscili SongFormer segments` track on reruns. Type 0 becomes type 1; type 2 is
-rejected. Model loading follows upstream's custom-code inference interface.
-`SONG --json` instead prints validated start/end/label objects to stdout without
-requiring or touching a MIDI. All model progress goes to stderr in this mode.
-`--json` rejects MIDI and `--output` arguments. Rust's `Process` consumes this
-JSON and converts section starts directly from seconds to the merged MIDI clock;
-convert section seconds with the new merged clock, preserving their original time.
-Keep Transformers pinned to 4.51.1: version 5 ignores `low_cpu_mem_usage=False`
-and fails while initializing MuQ's audio filters with mixed CPU/meta tensors.
-For Intel GPUs, use `uv sync --project tools --extra xpu --locked` and retain
-`--extra xpu` when running commands. The optional extra selects official XPU
-Torch/Torchaudio/Torchvision/Triton wheels; unrelated dependencies use PyPI.
-`--device auto` tries CUDA with strictly more than 8 GiB free VRAM, then XPU,
-MPS and CPU; explicit CUDA also enforces that floor. `--device xpu[:N]`
-explicitly selects an Intel GPU and validates availability before loading the model.
-Tests run with `uv run --project tools python -m unittest discover -s tools -p 'test_mark_song_segments.py'`
-and exercise MIDI handling without model downloads.
+Native SongFormer analysis returns section starts, ends and labels in source
+seconds. The `sections` command writes these as JSON. The full pipeline converts
+section starts through its merged MIDI clock and writes them as standard Marker
+meta events on the `Oscili SongFormer segments` track. The CPU exporter and
+parity test use the locked `models` group in the tools uv project. Keep
+Transformers pinned to 4.51.1 so MuQ's audio filters initialize on CPU.
 
 Playback parses section Marker events only from the dedicated named track into
 `MidiSequence::stages`, preserving original tempo-map, sequential and SMPTE
@@ -1236,18 +1387,93 @@ Inspect previews across all frames and the loop seam after authoring changes;
 keep asset schema, source metadata and Rust validation compatible. The engine
 does not decode video or run Python at runtime.
 
-## Tempo dependency
+## Python tools
 
-`beat-this==1.1.0` and `madmom` at commit
-`27f032e8947204902c675e5e341a3faf5dc86dae` are locked in the tools uv project.
-The pinned madmom source supports Python 3.11 and NumPy 2; its old PyPI release
-is incompatible. Beat This! is MIT licensed. Essentia, TensorFlow and the extra
-CUDA 11/cuDNN 8 wheels have been removed. The Tsumugi project and Python 3.12
-lockfile remain independent. Do not reintroduce runtime tempo analysis.
+The tools uv project's base dependencies support dance extraction and loudest
+stem rendering. Its `models` group provides CPU dependencies for SongFormer
+export and parity tests, plus `beat-this==1.1.0` and madmom at
+`27f032e8947204902c675e5e341a3faf5dc86dae` for Beat This! parity. The pinned
+madmom source supports Python 3.11 and NumPy 2. The Tsumugi project and its
+Python 3.12 lockfile are managed separately.
 
 ## Validation and workspace care
 
-Export unit tests cover CLI bounds/defaults, encoder option conflicts/propagation,
+The ignored `beat_this::tests::matches_upstream_beat_this_on_piano` test uses
+the public `BeatThis::load_cpu` and `BeatThis::infer` methods on
+`crates/oscili-process/tests/fixtures/piano.wav`. It feeds the same 22,050 Hz
+mono PCM to upstream PyTorch. Both logit tensors
+must have the same frame count and agree within `1e-4` absolute error at every
+frame. Compare native beat and downbeat times exactly with the pinned madmom
+reference under default and custom DBN options. Run the [README command](README.md#track-beats-with-onnx-runtime).
+
+The ignored `songformer::tests::matches_upstream_songformer_on_earth` test
+feeds the same 24 kHz mono PCM from
+`crates/oscili-process/tests/fixtures/earth.wav` to the CPU library API and
+the pinned Hugging Face reference. Compare section counts and labels exactly
+and boundaries within one microsecond. The native final endpoint must equal
+the source duration; compare the upstream endpoint to that duration within one
+model frame. Run the [README command](README.md#analyze-song-sections-with-onnx-runtime).
+
+`oscili-process` has an ignored unit test
+`separation::tests::matches_python_audio_separator_on_bumper`. Set
+`OSCILI_BS_ROFORMER_MODEL_DIR` to the local checkpoint/YAML directory and
+`OSCILI_BS_ROFORMER_ONNX` to the matching export. Run the [README command](README.md#separate-stems-with-onnx-runtime)
+with FFmpeg on `PATH`. It invokes the upstream Python separator on CPU, matches
+fixed-chunk padding and tests overlap on the repeated fixture. Assert stereo
+44.1 kHz output with exact frame counts, per-channel peak error at most `1e-4`
+and relative RMS error at most `1e-3` for every stem. The Python reference uses
+temporary float32 WAVs and the existing local model files.
+
+Set `OSCILI_DRUMSEP_ONNX` and `OSCILI_ADTOF_ONNX` to the two drum exports for
+the ignored `drums::tests::transcribes_drum_fixture_with_both_models` test.
+It runs both CPU sessions on `bumper_drums.wav` and 48 kHz mono silence,
+checking timed percussion notes, MIDI output and reuse of the loaded models.
+Use the standalone crate's nightly flags with
+`-- --ignored --exact`.
+
+The ignored `drums::tests::matches_upstream_drum_models_on_bumper` parity test
+uses the same exports plus `OSCILI_DRUMSEP_MODEL_DIR` for the upstream DrumSep
+checkpoint and YAML. Run the [README command](README.md#transcribe-drums-with-onnx-runtime).
+Feed both CPU implementations the same Rodio-decoded fixture for DrumSep and
+the same separated mono PCM for ADTOF. Use upstream DrumSep with one window
+per batch to match the export. Require equal stem lengths and at most
+`1e-4` peak and `1e-3` relative RMS error per stem. Compare every ADTOF
+activation with absolute tolerance `2e-5` and relative tolerance `1e-4`,
+and compare the retained onset frames exactly.
+
+`OSCILI_TRANSKUN_ONNX` points to a local Transkun export for the ignored
+`transcription::tests::transcribes_silence_with_no_events` test. It exercises
+resampled mono audio and empty event tensors through the native library API.
+Run `transcription::tests::matches_upstream_transkun` with the default
+16-second export using the [README command](README.md#transcribe-piano-with-onnx-runtime).
+Decode `crates/oscili-process/tests/fixtures/piano.wav` once with Rodio. The
+Python helper calls the bundled V2 model's whole-song `transcribe` method
+on the same PCM used by the Rust library. The test compares counts, pitches,
+pedal IDs, and velocities exactly and bounds timing error at 0.25 ms.
+
+The ignored Tsumugi parity tests under `tsumugi::tests` use `bumper_other.wav`,
+`bumper_bass.wav`, and `bumper_guitar.wav` with the `default`, `bass`, and `guitar`
+combined exports. Repeat the guitar fixture at eight seconds to exercise
+overlapping native windows and the second upstream velocity window. Feed the
+same Rodio-resampled PCM to the library and pinned upstream PyTorch transcription
+followed by velocity prediction on finalized notes. Compare note counts, pitches,
+slots and instrument classes/programs exactly, bound onset/offset errors at
+0.25 ms and require a mean absolute velocity error at most one MIDI step.
+Allow per-note differences of one step in a single window or five across
+overlapping windows. Run the [README command](README.md#transcribe-with-tsumugi-and-onnx-runtime)
+with the combined exports and cached transcription and velocity checkpoints.
+
+The ignored `tsumugi_velocity::tests::matches_upstream_` tests generate the
+template MIDI from the same three Tsumugi transcription models and fixtures.
+Feed the same Rodio-resampled PCM and template MIDI to native CPU inference
+and the pinned upstream `best_velocity_model.pth` in PyTorch. Repeat the guitar
+fixture at the eight-second boundary to cover both windows with notes. Compare
+every rounded Note On velocity exactly and check all other bytes against the
+template. Run the [README command](README.md#predict-midi-velocities-with-onnx-runtime)
+with the transcription and velocity exports.
+
+Export unit tests cover CLI bounds/defaults, logical scale defaults and overrides,
+logical and physical camera viewport dimensions, encoder option conflicts/propagation,
 target-size units/conflicts/budget limits and AAC priming/padding size estimates,
 audio rate/channel conversion, all five FDK VBR qualities, bitrate parsing and propagation,
 AAC-LC rate limits, progressive MP4 box order, interleaved chunk offsets,
@@ -1256,8 +1482,8 @@ framing and AAC-LC round trips using the encoder's reported delay, including
 mono/stereo, leading silence and partial tails. The ignored GPU test
 `export::gpu::tests::offscreen_scene_captures_artwork_at_exact_size_and_frozen_time`
 uses the shared Metal/VideoToolbox or Vulkan Video device to check exact
-dimensions, frozen output, scene artwork, multiple frames in flight and a known
-midtone, then writes `/tmp/oscili-export-smoke.png`
+output and logical dimensions at a fractional scale, frozen output, scene artwork,
+multiple frames in flight and a known midtone, then writes `/tmp/oscili-export-smoke.png`
 and `/tmp/oscili-export-color.mp4` for independent color inspection. It requires
 hardware H.264 support. Run with the required nightly flags/features and
 `-- --ignored --exact --nocapture`; on Linux use
@@ -1293,19 +1519,14 @@ completion/reset, background layers and resizing; parser tests cover grouped mar
 same-time notes, tempo maps, SMPTE and sequential timing. Musical animation tests
 cover fractional/off-beat spans, faster/slower tempos, hitches, pauses, retained
 beat-count settings and effect completion after the song entity is removed.
-Beat-tracker tests exercise the real DBN minimum tempo and mock neural inference
-without model downloads. MIDI tests cover beat-map rounding/drift, changing tempos
-and preserved event seconds. Run the real tracker on sample audio after configuration changes.
+Beat-tracker tests exercise the DBN tempo floor without model downloads. MIDI
+tests cover beat-map rounding, drift, tempo changes and preserved event times.
+The Rust `process_cli` integration test checks cache reuse and preservation of
+the previous companion on failure. Run the full pipeline on sample audio when
+changing model integration.
 
-Offline Python tests run with
-`uv run --project tools --extra xpu python -m unittest discover -s tools -p 'test_*.py'`.
-To also exercise the real Process CLI with deterministic model subprocesses, first
-build the app with the required nightly flags/features, then set
-`OSCILI_PROCESS_BINARY="$PWD/target/debug/oscili-bevy"` on that test command.
-These integration cases verify all six inputs, untouched piano/drum velocities,
-four specialized model choices, four velocity runs, tempo-map embedding, native stem
-loudness markers from real WAV fixtures, cached reruns, and failure
-recovery without replacing the previous merged MIDI.
+Run the offline authoring tests with
+`uv run --project tools --locked python -m unittest discover -s tools -p 'test_*.py'`.
 
 For render changes, also run the native app and check File → Play with a matching
 audio/MIDI pair, playback preroll, scene palettes, drum shapes, Full outline, live
@@ -1356,6 +1577,13 @@ Screenshots go to a temporary `oscili-note-meshes-*` directory. CPU tests also
 check mesh triangle coverage/hollow centers, finite circle/heart extrusion,
 bounded shared caches, width/resolution invalidation and unchanged vertex/index
 buffers during motion, fading and palette changes.
+The ignored `note_outline::overlap_regression::native_overlapping_notes_keep_the_same_draw_order_during_material_updates`
+test overlaps red, green and blue translucent circles, diamonds and analytic
+triangles at Z = 0 through the native HDR pipeline. It requeues changing subsets
+of materials without changing shader output, checks the expected top color and
+requires twelve identical screenshots in a temporary `oscili-note-overlaps-*`
+directory. The CPU phase-order regression also covers material requeueing,
+despawning and preservation of scene depths across multiple views.
 On a Wayland tiling compositor that refuses the GPU test's resize, use
 `env -u WAYLAND_DISPLAY` for X11/XWayland resize verification.
 The ignored `player::tests::native_playback_frame_times` benchmark runs the normal

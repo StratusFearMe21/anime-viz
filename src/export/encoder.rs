@@ -395,7 +395,7 @@ mod tests {
         };
         assert_eq!(
             (average_bitrate, max_bitrate, virtual_buffer_size),
-            (5_000_000, 10_000_000, Duration::from_secs(2))
+            (10_000_000, 20_000_000, Duration::from_secs(2))
         );
 
         let options = parse_render(&[

@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/oscili-process"]
 default-members = ["."]
 resolver = "3"
 
@@ -27,7 +27,6 @@ bevy_egui = { version = "0.43", default-features = false, features = [
     "render",
     "picking",
 ] }
-midly = "0.5.3"
 palette = "0.7.7"
 rand = "0.10"
 rfd = "0.18"
@@ -35,13 +34,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.6.7", features = ["derive"] }
 rodio = { version = "0.22", default-features = false, features = ["flac", "mp3", "vorbis", "wav", "symphonia-simd"] }
-rayon = "1.12.0"
-biquad = "0.6.0"
 lyon_tessellation = "1.0.23"
 toml = "1.2.1"
 mp4 = "0.14.0"
 fdk-aac = "0.8.0"
 indicatif = "0.18.6"
+oscili-process = { version = "0.1.0", path = "crates/oscili-process", features = ["cli"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 gpu-video = "0.5"
@@ -56,6 +54,9 @@ wgpu = { version = "30", default-features = false, features = ["metal"] }
 databake = { version = "0.2.1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2.1"
+
+[dev-dependencies]
+midly = "0.5.3"
 
 # Optimize project code lightly for responsive development builds.
 [profile.dev]

@@ -5,11 +5,12 @@ use bevy::{
         CameraOutputMode, ClearColorConfig, CompositingSpace, Hdr, MsaaWriteback,
         visibility::RenderLayers,
     },
-    core_pipeline::{Core2d, Core2dSystems},
+    core_pipeline::{Core2d, Core2dSystems, core_2d::Transparent2d},
     post_process::bloom::{Bloom, BloomPrefilter},
     prelude::*,
     render::{
-        RenderApp,
+        Render, RenderApp, RenderSystems,
+        render_phase::{ViewSortedRenderPhases, sort_phase_system},
         render_resource::{
             BlendState, LoadOp, Operations, RenderPassColorAttachment, RenderPassDescriptor,
             StoreOp,
@@ -42,12 +43,31 @@ impl Plugin for SceneBloomPlugin {
                 Core2dSystems::PostProcess.before(bevy_egui::render::egui_pass),
             );
             render_app.add_systems(
+                Render,
+                stabilize_transparent_order
+                    .in_set(RenderSystems::PhaseSort)
+                    .after(sort_phase_system::<Transparent2d>)
+                    .before(RenderSystems::PrepareResourcesBatchPhases),
+            );
+            render_app.add_systems(
                 RenderGraph,
                 clear_window_surfaces
                     .in_set(RenderGraphSystems::Begin)
                     .before(RenderGraphSystems::Render),
             );
         }
+    }
+}
+
+fn stabilize_transparent_order(mut phases: ResMut<ViewSortedRenderPhases<Transparent2d>>) {
+    for phase in phases.values_mut() {
+        // Bevy 0.20 removes/reinserts changed materials with swap_remove. Its
+        // Z-only stable sort then preserves that changing queue order for our
+        // coplanar notes. Break ties by persistent main-world entity before
+        // batching, retaining Z as the primary key for all scene layers.
+        phase
+            .items
+            .sort_by_key(|_, item| (item.sort_key, item.entity.1, item.entity.0));
     }
 }
 
@@ -207,6 +227,113 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::post_process::bloom::BloomCompositeMode;
+    use bevy::{
+        math::FloatOrd,
+        render::{
+            render_phase::{DrawFunctionId, PhaseItemExtraIndex},
+            render_resource::CachedRenderPipelineId,
+            sync_world::MainEntity,
+            view::RetainedViewEntity,
+        },
+    };
+
+    #[test]
+    fn equal_depth_shapes_keep_their_order_when_requeued() {
+        let mut app = App::new();
+        app.init_resource::<ViewSortedRenderPhases<Transparent2d>>()
+            .add_systems(Update, stabilize_transparent_order);
+        let entities: Vec<_> = (0..10)
+            .map(|_| app.world_mut().spawn_empty().id())
+            .collect();
+        let views = [
+            RetainedViewEntity::new(entities[8].into(), None, 0),
+            RetainedViewEntity::new(entities[9].into(), None, 0),
+        ];
+        let mut notes = entities[2..6].to_vec();
+        notes.sort();
+        let expected: Vec<_> = [entities[0], entities[1]]
+            .into_iter()
+            .chain(notes)
+            .chain([entities[6], entities[7]])
+            .map(MainEntity::from)
+            .collect();
+        let item = |index: usize, revision| Transparent2d {
+            sort_key: FloatOrd(match index {
+                0 => -2.0,  // background
+                1 => -1.0,  // dancer
+                6 => 8.0,   // guide
+                7 => 100.0, // wipe
+                _ => 0.0,   // overlapping notes
+            }),
+            entity: (Entity::PLACEHOLDER, entities[index].into()),
+            pipeline: CachedRenderPipelineId::new(revision),
+            draw_function: DrawFunctionId(0),
+            batch_range: 0..1,
+            extracted_index: usize::MAX,
+            extra_index: PhaseItemExtraIndex::None,
+            indexed: true,
+        };
+        {
+            let mut phases = app
+                .world_mut()
+                .resource_mut::<ViewSortedRenderPhases<Transparent2d>>();
+            for view in views {
+                phases.prepare_for_new_frame(view);
+                for index in (0..8).rev() {
+                    phases.get_mut(&view).unwrap().add_retained(item(index, 0));
+                }
+            }
+        }
+        for revision in 0..16 {
+            {
+                let mut phases = app
+                    .world_mut()
+                    .resource_mut::<ViewSortedRenderPhases<Transparent2d>>();
+                for phase in phases.values_mut() {
+                    // Match material requeueing: swap-remove a different subset
+                    // each frame before Bevy's ordinary Z-only sort.
+                    for index in [2 + revision % 4, 2 + (revision + 1) % 4] {
+                        phase.remove(Entity::PLACEHOLDER, entities[index].into());
+                        phase.add_retained(item(index, revision));
+                    }
+                    phase.sort();
+                }
+            }
+            app.update();
+            let phases = app
+                .world()
+                .resource::<ViewSortedRenderPhases<Transparent2d>>();
+            for phase in phases.values() {
+                assert_eq!(
+                    phase.items.values().map(|i| i.entity.1).collect::<Vec<_>>(),
+                    expected,
+                    "material revision {revision} changed overlap order"
+                );
+            }
+        }
+        // Despawning a shape must also leave the relative order of survivors intact.
+        let removed = MainEntity::from(entities[3]);
+        for phase in app
+            .world_mut()
+            .resource_mut::<ViewSortedRenderPhases<Transparent2d>>()
+            .values_mut()
+        {
+            phase.remove(Entity::PLACEHOLDER, removed);
+            phase.sort();
+        }
+        app.update();
+        let expected: Vec<_> = expected.into_iter().filter(|e| *e != removed).collect();
+        for phase in app
+            .world()
+            .resource::<ViewSortedRenderPhases<Transparent2d>>()
+            .values()
+        {
+            assert_eq!(
+                phase.items.values().map(|i| i.entity.1).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn rendering_settings_update_the_scene_camera_and_keep_bloom_zero_dark() {

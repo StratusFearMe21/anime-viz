@@ -1,8 +1,6 @@
 /target
 /.venv-dance/
-/.venv-songformer/
 __pycache__/
-/tools/.venv/
-/tools/.venv-inference/
+/tools/.venv*/
 /tools/checkpoints/
 /songs

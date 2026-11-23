@@ -12,7 +12,6 @@ use super::Bitrate;
 use super::{ExportClock, RenderOptions, Resolution};
 use bevy::{
     app::PluginsState,
-    camera::RenderTarget,
     prelude::*,
     render::{
         RenderPlugin, pipelined_rendering::PipelinedRenderingPlugin, settings::RenderCreation,
@@ -48,6 +47,7 @@ pub(super) fn render_song(
     mut options: RenderOptions,
     settings: Option<LoadedSettings>,
 ) -> Result<(), String> {
+    let scale_factor = options.scale_factor();
     options.video_encoder.validate(options.video_bitrate)?;
     let source = options
         .file
@@ -91,7 +91,7 @@ pub(super) fn render_song(
         &context.queue,
     )?;
     eprintln!(
-        "Rendering {frames} frames at {}x{}, {} FPS to {}",
+        "Rendering {frames} frames at {}x{}, {} FPS, {scale_factor}× scale to {}",
         options.resolution.width,
         options.resolution.height,
         options.fps,
@@ -106,7 +106,12 @@ pub(super) fn render_song(
             |quality| format!("VBR quality {quality}"),
         )
     );
-    let mut app = render_app(options.resolution, context.render_creation, settings);
+    let mut app = render_app(
+        options.resolution,
+        scale_factor,
+        context.render_creation,
+        settings,
+    );
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
         std::thread::yield_now();
@@ -117,13 +122,7 @@ pub(super) fn render_song(
     // Startup constructs the scene camera. The virtual primary window
     // supplies logical sizing; only the shared offscreen image is rendered.
     app.update();
-    for mut target in app
-        .world_mut()
-        .query::<&mut RenderTarget>()
-        .iter_mut(app.world_mut())
-    {
-        *target = RenderTarget::Image(capture.image.clone().into());
-    }
+    capture.attach_to_cameras(&mut app, scale_factor);
     // Compile pipelines and upload the embedded dancer before advancing song time.
     for _ in 0..40 {
         app.update();
@@ -183,6 +182,7 @@ pub(super) fn render_song(
 
 fn render_app(
     resolution: Resolution,
+    scale_factor: f32,
     render_creation: RenderCreation,
     settings: Option<LoadedSettings>,
 ) -> App {
@@ -203,7 +203,7 @@ fn render_app(
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         resolution: WindowResolution::new(resolution.width, resolution.height)
-                            .with_scale_factor_override(1.0),
+                            .with_scale_factor_override(scale_factor),
                         ..default()
                     }),
                     exit_condition: ExitCondition::DontExit,
@@ -340,7 +340,7 @@ mod tests {
         );
         assert_eq!(options.fps, 60);
         assert_eq!(options.audio_bitrate.bits_per_second(), 192000);
-        assert_eq!(options.video_bitrate.bits_per_second(), 5000000);
+        assert_eq!(options.video_bitrate.bits_per_second(), 10_000_000);
         assert_eq!(options.output, Path::new("out.mp4"));
         let crate::Command::Render(options) = crate::Cli::try_parse_from([
             "oscili",
@@ -461,8 +461,9 @@ mod tests {
             width: 318,
             height: 180,
         };
+        let scale_factor = 0.75;
         let context = encoder::VideoContext::new().unwrap();
-        let mut app = render_app(size, context.render_creation, None);
+        let mut app = render_app(size, scale_factor, context.render_creation, None);
         while app.plugins_state() == PluginsState::Adding {
             bevy::tasks::tick_global_task_pools_on_main_thread();
             std::thread::yield_now();
@@ -471,17 +472,14 @@ mod tests {
         app.cleanup();
         let capture = capture::FrameCapture::new(&mut app, size).unwrap();
         app.update();
-        assert_eq!(
-            app.world_mut().query::<&Camera>().iter(app.world()).count(),
-            1
-        );
-        for mut target in app
+        let logical_size = app
             .world_mut()
-            .query::<&mut RenderTarget>()
-            .iter_mut(app.world_mut())
-        {
-            *target = RenderTarget::Image(capture.image.clone().into());
-        }
+            .query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
+            .single(app.world())
+            .unwrap()
+            .size();
+        assert_eq!(logical_size, Vec2::new(424.0, 240.0));
+        capture.attach_to_cameras(&mut app, scale_factor);
         let mut notes: Vec<_> = [36, 60]
             .into_iter()
             .flat_map(|key| {
@@ -527,6 +525,13 @@ mod tests {
         for _ in 0..40 {
             app.update();
         }
+        let camera = app
+            .world_mut()
+            .query::<&Camera>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(camera.logical_viewport_size(), Some(logical_size));
+        assert_eq!(camera.physical_viewport_size(), Some(UVec2::new(318, 180)));
         app.update();
         let first = capture.read_rgba(&mut app).unwrap();
         app.update();

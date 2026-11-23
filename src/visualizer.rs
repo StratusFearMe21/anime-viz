@@ -1238,7 +1238,7 @@ mod tests {
                 PrimaryWindow,
             ))
             .id();
-        let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
+        let mut playback = MidiPlayback::new(MidiSequence::from_tempo_changes(&[
             (0.0, 120.0),
             (0.5, 240.0),
             (1.0, 90.0),
@@ -1433,7 +1433,7 @@ mod tests {
             settings.shapes.min_despawn_radius = 0.0;
             settings.shapes.bass_end_factor = 0.001;
         }
-        let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
+        let mut playback = MidiPlayback::new(MidiSequence::from_tempo_changes(&[
             (0.0, 120.0),
             (0.5, 240.0),
             (1.0, 90.0),
@@ -2078,7 +2078,7 @@ mod tests {
                         color: Color::WHITE,
                         phase: GeometryPhase::Outgoing,
                     },
-                    MidiPlayback::new(crate::midi::MidiSequence::with_test_tempos(&[(0.0, bpm)]))
+                    MidiPlayback::new(crate::midi::MidiSequence::from_tempo_changes(&[(0.0, bpm)]))
                         .visual_beat_clock(),
                 ))
                 .id();
@@ -2619,7 +2619,7 @@ mod tests {
             {
                 let clip = OutlineClip::embedded();
                 let future = clip.target_at_beats(onset_beats);
-                let mut playback = MidiPlayback::new(MidiSequence::with_test_tempos(&[
+                let mut playback = MidiPlayback::new(MidiSequence::from_tempo_changes(&[
                     (0.0, 120.0),
                     (0.4, 60.0),
                     (0.8, 180.0),

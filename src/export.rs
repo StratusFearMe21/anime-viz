@@ -19,6 +19,9 @@ pub struct RenderOptions {
     /// Output dimensions in pixels (even WIDTHxHEIGHT).
     #[arg(long, default_value = "1920x1080")]
     pub resolution: Resolution,
+    /// Output pixels per logical pixel. Defaults to the shorter edge divided by 1080, rounded to the nearest 0.5 (minimum 0.5).
+    #[arg(long, value_name = "FACTOR", value_parser = parse_scale_factor)]
+    scale_factor: Option<f32>,
     /// Output frames per second.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub fps: u32,
@@ -33,10 +36,10 @@ pub struct RenderOptions {
         help_heading = "Audio encoding"
     )]
     pub audio_bitrate: Bitrate,
-    /// H.264 target bitrate in bits/s; decimal K/M/G suffixes are accepted (e.g. 5M).
+    /// H.264 target bitrate in bits/s; decimal K/M/G suffixes are accepted (e.g. 10M).
     #[arg(
         long,
-        default_value = "5M",
+        default_value = "10M",
         value_name = "BITRATE",
         help_heading = "Video encoding"
     )]
@@ -48,6 +51,24 @@ pub struct RenderOptions {
     /// Destination MP4, replaced only after a successful export.
     #[arg(short, long, default_value = "out.mp4")]
     pub output: PathBuf,
+}
+
+impl RenderOptions {
+    fn scale_factor(&self) -> f32 {
+        self.scale_factor.unwrap_or_else(|| {
+            let short_edge = self.resolution.width.min(self.resolution.height) as f32;
+            ((short_edge / 1080.0 * 2.0).round() * 0.5).max(0.5)
+        })
+    }
+}
+
+fn parse_scale_factor(value: &str) -> Result<f32, &'static str> {
+    let error = "Scale factor must be a finite positive number";
+    let scale = value.parse::<f32>().map_err(|_| error)?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(error);
+    }
+    Ok(scale)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +167,34 @@ mod tests {
             unreachable!("render subcommand")
         };
         Ok(options)
+    }
+
+    #[test]
+    fn render_scale_defaults_follow_the_shorter_output_edge() {
+        assert_eq!(parse_render(&[]).unwrap().scale_factor(), 1.0);
+        for (resolution, scale_factor) in [
+            ("320x180", 0.5),
+            ("1280x720", 0.5),
+            ("1440x2560", 1.5),
+            ("2560x1440", 1.5),
+            ("3440x1440", 1.5),
+            ("3840x2160", 2.0),
+            ("7680x4320", 4.0),
+        ] {
+            let options = parse_render(&["--resolution", resolution]).unwrap();
+            assert_eq!(options.scale_factor(), scale_factor, "{resolution}");
+        }
+    }
+
+    #[test]
+    fn render_scale_accepts_fractional_overrides_and_rejects_invalid_factors() {
+        let options =
+            parse_render(&["--resolution", "3840x2160", "--scale-factor", "0.75"]).unwrap();
+        assert_eq!(options.scale_factor(), 0.75);
+        assert_eq!(options.resolution, "3840x2160".parse().unwrap());
+        for invalid in ["0", "-1", "NaN", "inf", "1e999", "1e-999", "bad"] {
+            assert!(parse_render(&[&format!("--scale-factor={invalid}")]).is_err());
+        }
     }
 
     #[test]
