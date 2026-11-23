@@ -47,7 +47,7 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct ProcessArgs {
-    /// Mono or stereo WAV, FLAC, MP3 or Ogg/Vorbis song.
+    /// Mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus song.
     pub file: PathBuf,
     /// Directory containing the exported pipeline models.
     #[arg(long, default_value = "tools/checkpoints")]
@@ -59,7 +59,7 @@ pub struct ProcessArgs {
 
 #[derive(Args, Debug)]
 pub struct SeparateArgs {
-    /// Mono or stereo WAV, FLAC, MP3 or Ogg/Vorbis input.
+    /// Mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus input.
     pub input: PathBuf,
     /// Model exported by tools/export_bs_roformer_onnx.py.
     #[arg(long)]
@@ -74,7 +74,7 @@ pub struct SeparateArgs {
 
 #[derive(Args, Debug)]
 pub struct TranscribeArgs {
-    /// Mono or stereo WAV, FLAC, MP3 or Ogg/Vorbis input.
+    /// Mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus input.
     pub input: PathBuf,
     /// ONNX model for the selected transcription engine.
     #[arg(long)]
@@ -89,7 +89,7 @@ pub struct TranscribeArgs {
 
 #[derive(Args, Debug)]
 pub struct PredictVelocityArgs {
-    /// Isolated mono or stereo stem in WAV, FLAC, MP3 or Ogg/Vorbis.
+    /// Isolated mono or stereo stem in WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus.
     pub input: PathBuf,
     /// MIDI transcription on the same timeline as the audio.
     #[arg(long)]
@@ -110,7 +110,7 @@ pub struct PredictVelocityArgs {
 
 #[derive(Args, Debug)]
 pub struct TranscribeDrumsArgs {
-    /// Isolated mono or stereo drum stem in WAV, FLAC, MP3 or Ogg/Vorbis.
+    /// Isolated mono or stereo drum stem in WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus.
     pub input: PathBuf,
     /// Five-stem MDX23C model exported by tools/export_mdx23c_onnx.py.
     #[arg(long)]
@@ -128,7 +128,7 @@ pub struct TranscribeDrumsArgs {
 
 #[derive(Args, Debug)]
 pub struct SectionsArgs {
-    /// Mono or stereo WAV, FLAC, MP3 or Ogg/Vorbis input.
+    /// Mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus input.
     pub input: PathBuf,
     /// Graph exported by tools/export_songformer_onnx.py, beside its external weights.
     #[arg(long)]
@@ -140,7 +140,7 @@ pub struct SectionsArgs {
 
 #[derive(Args, Debug)]
 pub struct BeatsArgs {
-    /// Mono or stereo WAV, FLAC, MP3 or Ogg/Vorbis input.
+    /// Mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus input.
     pub input: PathBuf,
     /// Model exported by tools/export_beat_this_onnx.py.
     #[arg(long)]

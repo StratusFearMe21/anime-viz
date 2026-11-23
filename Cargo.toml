@@ -1,5 +1,11 @@
 [workspace]
-members = [".", "crates/oscili-media", "crates/oscili-process", "crates/oscili-web"]
+members = [
+    ".",
+    "crates/oscili-media",
+    "crates/oscili-process",
+    "crates/oscili-web",
+    "crates/oscili-web-schema",
+]
 default-members = ["."]
 resolver = "3"
 

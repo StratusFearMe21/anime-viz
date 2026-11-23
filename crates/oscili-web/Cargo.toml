@@ -8,16 +8,20 @@ axum = { version = "0.8.9", features = ["macros"] }
 clap = { version = "4.6.9", features = ["derive", "env"] }
 color-eyre = { version = "0.6.5", features = ["tracing-error"] }
 dotenvy = "0.15.7"
-oscili-process = { version = "0.1.0", path = "../oscili-process", default-features = false }
+futures-util = "0.3"
+image = "0.25.10"
+oscili-process = { version = "0.1.0", path = "../oscili-process", default-features = false, features = ["cli"] }
+oscili-web-schema = { version = "0.1.0", path = "../oscili-web-schema" }
+percent-encoding = "2"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
 supports-color = "3.0.2"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal"] }
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["fs", "rt-multi-thread", "macros", "signal", "sync"] }
 toml = "1.2.2"
-tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["trace", "catch-panic", "compression-br", "compression-gzip"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["trace", "catch-panic", "compression-br", "compression-gzip", "fs"] }
 tracing = "0.1.44"
 tracing-error = "0.2.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-utoipa = { version = "6.0.0", features = ["axum_extras", "non_strict_integers"] }
-utoipa-axum = "0.3.0"
-utoipa-scalar = { version = "0.4.0", features = ["axum"] }
+url = "2"

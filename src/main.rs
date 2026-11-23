@@ -313,16 +313,13 @@ fn toolbar(
     );
 
     egui::Panel::top("toolbar").show(&mut viewport, |ui| {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui
-                    .add_enabled(!player.is_busy(), egui::Button::new("Play…"))
-                    .clicked()
-                {
-                    player.open_song_dialog();
-                    ui.close();
-                }
-            });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!player.is_busy(), egui::Button::new("Play…"))
+                .clicked()
+            {
+                player.open_song_dialog();
+            }
             ui.separator();
             if ui.button("Settings").clicked() {
                 settings.panel.open = !settings.panel.open;

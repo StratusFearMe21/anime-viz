@@ -14,6 +14,18 @@ pub enum Error {
         #[source]
         source: rodio::decoder::DecoderError,
     },
+    #[error("read Ogg packets from {}", path.display())]
+    ReadOggAudio {
+        path: PathBuf,
+        #[source]
+        source: ogg::OggReadError,
+    },
+    #[error("decode Ogg Opus audio {}", path.display())]
+    DecodeOpus {
+        path: PathBuf,
+        #[source]
+        source: rusty_opus::Error,
+    },
     #[error("invalid audio: {0}")]
     InvalidAudio(&'static str),
     #[error("audio buffer is too large")]

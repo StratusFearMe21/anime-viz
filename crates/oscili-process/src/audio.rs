@@ -1,11 +1,18 @@
-use std::{borrow::Cow, fs::File, io::BufReader, num::NonZeroU32, path::Path};
+use std::{
+    borrow::Cow,
+    fs::File,
+    io::{BufRead, BufReader, Seek},
+    num::NonZeroU32,
+    path::Path,
+};
 
+use ogg::reading::PacketReader;
 use rodio::{Decoder, Source};
 
 pub(crate) use oscili_media::resample::zeroed_samples;
 use oscili_media::resample::{self, ResampleError};
 
-use crate::Error;
+use crate::{Error, opus};
 
 /// Interleaved, finite float PCM with one or two channels.
 #[derive(Debug)]
@@ -36,17 +43,30 @@ impl Audio {
         })
     }
 
-    /// Decode a WAV, FLAC, MP3 or Ogg/Vorbis file with Rodio.
+    /// Decode mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, or Ogg Opus.
+    /// Ogg Opus is identified by its stream header and decoded at 48 kHz.
     pub fn open(path: &Path) -> Result<Self, Error> {
         let read_error = |source| Error::ReadAudio {
             path: path.into(),
             source,
         };
         let file = File::open(path).map_err(read_error)?;
+        let length = file.metadata().map_err(read_error)?.len();
+        let mut reader = BufReader::new(file);
+        if reader.fill_buf().map_err(read_error)?.starts_with(b"OggS") {
+            let mut packets = PacketReader::new(&mut reader);
+            if let Some(header) = opus::read_packet(&mut packets, path)?
+                && header.data.starts_with(opus::OPUS_HEAD)
+            {
+                return opus::decode(packets, header, path);
+            }
+            reader.rewind().map_err(read_error)?;
+        }
+
         let mut builder = Decoder::builder()
-            .with_byte_len(file.metadata().map_err(read_error)?.len())
+            .with_byte_len(length)
             .with_gapless(true)
-            .with_data(BufReader::new(file));
+            .with_data(reader);
         if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
             builder = builder.with_hint(extension);
         }

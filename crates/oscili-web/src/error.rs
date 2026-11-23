@@ -6,15 +6,8 @@ use std::{
 
 use axum::{Json, body::Body, http::StatusCode, response::IntoResponse};
 use color_eyre::eyre::{Report, eyre};
-use serde::{
-    Deserialize, Serialize,
-    ser::{SerializeSeq, SerializeStruct},
-};
+use oscili_web_schema::{ErrorReport, SpanFrame};
 use tower_http::catch_panic::ResponseForPanic;
-use tracing_error::SpanTrace;
-use utoipa::ToSchema;
-
-use crate::Placeholder;
 
 pub trait WithReason<O, E, R> {
     fn with_reason(self, reason: impl Into<Cow<'static, str>>) -> Result<O, Error<E, R>>;
@@ -74,115 +67,26 @@ impl<E: Display, R> Display for Error<E, R> {
     }
 }
 
-#[derive(ToSchema, Debug, Deserialize, Serialize)]
-struct Frame<'a> {
-    module_path: Option<Cow<'a, str>>,
-    name: Cow<'a, str>,
-    file: Option<Cow<'a, str>>,
-    line: Option<u32>,
-    fields: Cow<'a, str>,
-}
-
-struct SerializeChain<'a>(&'a Report);
-
-impl Serialize for SerializeChain<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
+pub(super) fn error_report(error: &Report) -> ErrorReport {
+    let chain = error.chain().map(ToString::to_string).collect();
+    let mut spantrace = Vec::new();
+    if let Some(trace) = error
+        .handler()
+        .downcast_ref::<color_eyre::Handler>()
+        .and_then(color_eyre::Handler::span_trace)
     {
-        let chain = self.0.chain();
-        let mut seq = serializer.serialize_seq(Some(chain.len()))?;
-        for error in chain {
-            seq.serialize_element(&format!("{}", error))?;
-        }
-        seq.end()
-    }
-}
-
-#[derive(ToSchema, Debug, Deserialize)]
-#[schema(examples(EyreErrorWrapper::placeholder))]
-pub struct EyreErrorWrapper<'a> {
-    #[serde(skip)]
-    error: Option<Report>,
-    chain: Vec<Cow<'a, str>>,
-    spantrace: Vec<Frame<'a>>,
-}
-
-impl EyreErrorWrapper<'_> {
-    pub fn placeholder() -> Self {
-        Self {
-            error: None,
-            chain: vec![Cow::Borrowed("Uh oh!"), Cow::Borrowed("Something happened")],
-            spantrace: vec![Frame {
-                module_path: Some(Cow::Borrowed("path::to::something")),
-                name: Cow::Borrowed("thing"),
-                file: Some(Cow::Borrowed(file!())),
-                line: Some(line!()),
-                fields: Cow::Borrowed("foo=bar this=that"),
-            }],
-        }
-    }
-}
-
-impl From<Report> for EyreErrorWrapper<'_> {
-    fn from(value: Report) -> Self {
-        Self {
-            error: Some(value),
-            chain: Vec::new(),
-            spantrace: Vec::new(),
-        }
-    }
-}
-
-struct SerializeSpantrace<'a>(&'a SpanTrace);
-
-impl Serialize for SerializeSpantrace<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut result = Ok(());
-        let mut seq = serializer.serialize_seq(None)?;
-        self.0.with_spans(|span, fields| {
-            if let Err(e) = seq.serialize_element(&Frame {
-                module_path: span.module_path().map(Cow::Borrowed),
-                name: Cow::Borrowed(span.name()),
-                file: span.file().map(Cow::Borrowed),
+        trace.with_spans(|span, fields| {
+            spantrace.push(SpanFrame {
+                module_path: span.module_path().map(str::to_owned),
+                name: span.name().to_owned(),
+                file: span.file().map(str::to_owned),
                 line: span.line(),
-                fields: Cow::Borrowed(fields),
-            }) {
-                result = Err(e);
-                false
-            } else {
-                true
-            }
+                fields: fields.to_owned(),
+            });
+            true
         });
-        result?;
-        seq.end()
     }
-}
-
-impl Serialize for EyreErrorWrapper<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut obj = serializer.serialize_struct("Error", 2)?;
-
-        if let Some(error) = &self.error {
-            obj.serialize_field("chain", &SerializeChain(error))?;
-            let handler: &color_eyre::Handler = error.handler().downcast_ref().unwrap();
-            obj.serialize_field(
-                "spantrace",
-                &SerializeSpantrace(handler.span_trace().unwrap()),
-            )?;
-        } else {
-            obj.serialize_field("chain", &self.chain)?;
-            obj.serialize_field("spantrace", &self.spantrace)?;
-        }
-
-        obj.end()
-    }
+    ErrorReport { chain, spantrace }
 }
 
 pub trait AsStatusCode {
@@ -195,22 +99,15 @@ impl AsStatusCode for StatusCode {
     }
 }
 
-impl Placeholder for EyreErrorWrapper<'_> {
-    fn placeholder() -> Self {
-        Self::placeholder()
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct EyreError {
-    #[serde(skip)]
     status_code: StatusCode,
-    error: EyreErrorWrapper<'static>,
+    error: Report,
 }
 
 impl IntoResponse for EyreError {
     fn into_response(self) -> axum::response::Response {
-        (self.status_code, Json(self.error)).into_response()
+        (self.status_code, Json(error_report(&self.error))).into_response()
     }
 }
 
@@ -223,10 +120,7 @@ where
         let status_code = value.source.status_code();
         let error: Report = value.into();
 
-        Self {
-            status_code,
-            error: EyreErrorWrapper::from(error),
-        }
+        Self { status_code, error }
     }
 }
 
@@ -255,7 +149,7 @@ o";
 
         EyreError {
             status_code: StatusCode::INTERNAL_SERVER_ERROR,
-            error: EyreErrorWrapper::from(eyre!("{}", error_string)),
+            error: eyre!("{}", error_string),
         }
         .into_response()
     }
@@ -267,9 +161,6 @@ pub trait WithStatusCode<T> {
 
 impl<T> WithStatusCode<T> for std::result::Result<T, Report> {
     fn with_status_code(self, status_code: StatusCode) -> Result<T, EyreError> {
-        self.map_err(|error| EyreError {
-            status_code,
-            error: error.into(),
-        })
+        self.map_err(|error| EyreError { status_code, error })
     }
 }

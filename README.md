@@ -32,13 +32,75 @@ GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive tools/tsumugi
 
 See [MIDI companions](#midi-companions) for the required models.
 
+## YouTube import API
+
+Start the API from the workspace root with `yt-dlp` and its audio
+post-processing tools (FFmpeg and FFprobe) on `PATH`. The API decodes the
+resulting Opus directly in `oscili-process`. Put the
+[processing models](#midi-companions) in `tools/checkpoints`, or set
+`--models-dir` or `OSCILI_MODELS_DIR` to use another directory.
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-web
+```
+
+Send one YouTube video URL as JSON to `POST /songs/youtube`.
+
+```sh
+curl -N http://localhost:3000/songs/youtube \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://www.youtube.com/watch?v=VIDEO_ID"}'
+```
+
+Replace `VIDEO_ID` with the video's ID. The response is an SSE stream with
+JSON data in each event.
+
+- `progress` reports the `download`, `postprocess`, and `process` stages.
+  Download updates include `percent` when available. Processing updates include
+  `task_id`, `task`, `completed`, `total` (null for indeterminate work), and
+  `status` (`started`, `running`, or `finished`).
+- `complete` is the final event on success. Its `opus_url` and `midi_url` are
+  paths relative to the server origin. Both files are immediately available by
+  GET, including byte-range requests.
+- `error` is the final event if a download or processing job fails. Its
+  `error.chain` describes the failure. Unsupported URLs return HTTP 400
+  before the stream starts, with the diagnostic report directly in the JSON body.
+
+Rust clients can depend on [`oscili-web-schema`](crates/oscili-web-schema)
+to share the JSON request, response, SSE payload, and diagnostic types with the
+server.
+Deserialize each SSE event's JSON data into `ImportProgress`,
+`ImportComplete`, or `ImportError` according to the event name.
+
+The API stores the downloaded audio as
+`songs/<basename>/<basename>.opus` under its working directory. The basename
+uses the YouTube title and video ID. The API writes these files beside the Opus.
+
+- `<basename>.mid` contains the synchronized MIDI companion.
+- `<basename>.json` contains the full YouTube `title` and `channel` and a
+  `thumbnail_url` relative to the server origin. The channel is `null` when
+  YouTube omits it. The thumbnail URL is `null` when the song has no thumbnail.
+- When available, the thumbnail is saved as `<basename>.jpg` and scaled to fit
+  within 320 × 320 pixels. It preserves the original aspect ratio and leaves
+  smaller images at their size. After import completes, GET on `thumbnail_url`
+  serves the JPEG as `image/jpeg`.
+
+Jobs continue if the client disconnects.
+
+`GET /songs` returns a JSON array of songs sorted by title. Each entry comes
+from its song directory's `<basename>.json` and includes `title`, `channel`,
+`thumbnail_url`, `opus_url`, and `midi_url`. The media URLs are relative to
+the server origin. A song appears once both media files are present. If there
+are no completed songs, the response is `[]`. Rust clients can deserialize the
+response as `Vec<SongListEntry>`.
+
 ## Run
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug"
 ```
 
-This opens the Oscili window. Choose **File → Play…**, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Bevy's native audio backend. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
+This opens the Oscili window. Click **Play…** in the toolbar, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Bevy's native audio backend. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
 
 Use `--no-default-features` for a playback-only build that opens the window
 directly and ignores command-line arguments. It loads the working directory's
@@ -138,7 +200,7 @@ counters are not required. `OSCILI_BENCHMARK_STAR=1` injects stage changes durin
 playback to visually check continuously animated star transitions; omit it for
 comparisons of the song's original workload.
 
-The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the toolbar and `rfd` for native file dialogs. Bevy's built-in `AudioSource` loader and Symphonia decoder handle playback, and `AudioSink` provides the playback position and transport controls. Format features select Symphonia for MP3, FLAC, Ogg/Vorbis and WAV; Bevy handles conversion to the audio device's sample rate and channels. Offline processing and export decode audio with Rodio's Symphonia backend. They convert sample rates with a shared `fixed-resample` FFT filter tuned toward SoXR HQ, with delay compensation and rounded frame counts.
+The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the toolbar and `rfd` for native file dialogs. Bevy's built-in `AudioSource` loader and Symphonia decoder handle playback, and `AudioSink` provides the playback position and transport controls. Format features select Symphonia for MP3, FLAC, Ogg/Vorbis and WAV; Bevy handles conversion to the audio device's sample rate and channels. Offline processing and export use Rodio's Symphonia backend for WAV, FLAC, MP3 and Ogg/Vorbis. Offline processing also decodes Ogg Opus directly. Both convert sample rates with a shared `fixed-resample` FFT filter tuned toward SoXR HQ, with delay compensation and rounded frame counts.
 
 ## Run or deploy with Trunk
 
@@ -155,7 +217,7 @@ to enable audio. The browser uses HDR and bloom when its graphics device
 supports the corresponding float render targets. Antialiasing options depend
 on the sample counts available for the active color and depth formats.
 
-Choose **File → Play…** and select one MP3, WAV, Ogg/Vorbis, or FLAC file. To
+Click **Play…** in the toolbar and select one MP3, WAV, Ogg/Vorbis, or FLAC file. To
 enable MIDI visuals, select its same-basename `.mid` or `.midi` in the same
 dialog. Files are read locally in the browser. **Save settings** uses browser
 storage. Song processing and MP4 export are available from the desktop CLI.
@@ -328,7 +390,9 @@ successful encoding and muxing. A failed export preserves the previous output.
 ## MIDI companions
 
 The standalone CLI and the Bevy app share the same native ONNX Runtime pipeline.
-Both accept mono or stereo WAV, FLAC, MP3 and Ogg/Vorbis. The `processing`
+Both accept mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, and Ogg Opus. The
+Ogg Opus decoder supports one logical stream with channel mapping family 0 and
+returns 48 kHz PCM with header gain and gapless trimming. The `processing`
 Cargo feature adds the Bevy app's `process` subcommand and is enabled by default.
 
 ```sh
@@ -488,7 +552,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- beats song.fla
   --model tools/checkpoints/beat-this-final0.onnx > beats.json
 ```
 
-The command accepts mono or stereo WAV, FLAC, MP3, and Ogg/Vorbis, then downmixes
+The command accepts mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, and Ogg Opus, then downmixes
 and resamples with `fixed-resample`. It requires at least 513 samples at 22,050 Hz after
 conversion. The JSON contains `beats` and `downbeats` in seconds from the start
 of the input. Use `--logits` to print JSON with `frame_rate` (50), `beat_logits`,
@@ -677,7 +741,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- sections song.
 ```
 
 Keep the model's external `.data` file beside the graph. The command accepts
-mono or stereo WAV, FLAC, MP3, and Ogg/Vorbis and outputs an array of `start`,
+mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, and Ogg Opus and outputs an array of `start`,
 `end`, and `label` objects in original audio seconds. Progress goes to stderr.
 The final section ends at the source audio duration.
 [Default execution provider order](#onnx-runtime-execution-providers).
@@ -712,7 +776,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- transcribe-tsu
 ```
 
 Pass a Tsumugi export through `--model`. The CLI reads mono or stereo WAV,
-FLAC, MP3, and Ogg/Vorbis. It resamples to the model rate, stitches overlapping
+FLAC, MP3, Ogg/Vorbis, and Ogg Opus. It resamples to the model rate, stitches overlapping
 predictions on the source timeline, and atomically writes one MIDI track per
 predicted instrument. If there are more than 15 melodic instruments, the MIDI
 uses additional ports. Transcription-only exports write velocity 100. A
@@ -802,7 +866,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- transcribe \
   piano.flac --model tools/checkpoints/transkun-2.0.onnx --output piano.mid
 ```
 
-The CLI accepts WAV, FLAC, MP3, and Ogg/Vorbis. It resamples to the model rate
+The CLI accepts WAV, FLAC, MP3, Ogg/Vorbis, and Ogg Opus. It resamples to the model rate
 with `fixed-resample`, decodes overlapping chunks, and writes piano notes and pedal changes
 at their original song times. The destination is replaced atomically after
 successful inference and MIDI serialization. Transcription and separation
@@ -839,7 +903,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- \
   separate song.flac --model tools/checkpoints/BS-Roformer-SW.onnx --output-dir stems
 ```
 
-The CLI accepts mono or stereo WAV, FLAC, MP3 and Ogg/Vorbis files. It converts
+The CLI accepts mono or stereo WAV, FLAC, MP3, Ogg/Vorbis, and Ogg Opus files. It converts
 the full track to 44.1 kHz with Rodio and blends overlapping inference chunks.
 It writes six float32 WAVs named `song_(bass)_BS-Roformer-SW.wav` and so on,
 preserving the input rate, channel count and frame count, including for 48 kHz

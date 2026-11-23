@@ -42,7 +42,11 @@ pub fn run(command: Command) -> Result<()> {
         }));
     let subscriber = tracing_subscriber::registry().with(diagnostics);
     tracing::subscriber::with_default(subscriber, || match command {
-        Command::Process(args) => process_song(args, &progress),
+        Command::Process(args) => {
+            let destination = process_song(args, &progress)?;
+            println!("Merged MIDI: {}", destination.display());
+            Ok(())
+        }
         Command::Transcribe(args) => transcribe(args, TranscriptionEngine::Transkun, &progress),
         Command::TranscribeTsumugi(args) => {
             transcribe(args, TranscriptionEngine::Tsumugi, &progress)

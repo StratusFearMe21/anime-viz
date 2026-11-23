@@ -40,8 +40,12 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   decoder, PCM source or consumed-sample counter. Use `AudioSink::position()`
   as the cursor, converting sink-time seconds to original source-song seconds
   through the current speed and rate/seek anchors. Bevy/Rodio handles device
-  rate/channel conversion. Offline decoding calls Rodio 0.22, using its
-  internal Symphonia backend. Do not add a direct `symphonia` dependency.
+  rate/channel conversion. Offline WAV, FLAC, MP3 and Ogg/Vorbis decoding
+  calls Rodio 0.22, using its internal Symphonia backend. `oscili-process`
+  detects Ogg Opus by its stream header and decodes one mono or stereo
+  mapping-family-0 stream at 48 kHz with `ogg` and `rusty-opus`. Apply the
+  Opus header gain, pre-skip and final granule trim to preserve the source
+  timeline. Do not add a direct `symphonia` dependency.
   Offline rate conversion uses `fixed-resample`
   with a delay-compensated linear-phase FFT filter tuned toward SoXR HQ.
   Consult APIs/examples for the locked Bevy version.
@@ -108,15 +112,35 @@ browser. Serve via HTTPS when deploying, and use Trunk's `--public-url` for
 subpaths. Start the Bevy app from the page's button click so browser user
 activation applies when Bevy opens its audio output.
 
+Run the HTTP API from the workspace root with
+`RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-web`.
+The `oscili-web-schema` library defines the shared JSON request, response, SSE
+payload, and diagnostic types for Rust clients. Keep it independent of the HTTP
+server and processing pipeline.
+`POST /songs/youtube` accepts a JSON YouTube URL and streams named SSE events.
+Keep the Opus in `songs/<basename>/<basename>.opus` and store `<basename>.json`
+with the full YouTube title and channel and a nullable `thumbnail_url` relative
+to the server origin. When a thumbnail is available, save `<basename>.jpg`
+scaled to fit 320 × 320 pixels, preserving aspect ratio and avoiding upscaling.
+Use `oscili_process::process_song` with a progress reporter to decode the Opus
+and produce the MIDI companion in the same directory. Successful completion
+returns URLs for the Opus and MIDI. Serve the matching Opus, MIDI, and optional
+JPEG with byte-range support for completed songs. `GET /songs` reads each song
+directory's same-basename JSON and returns a title-sorted array of metadata and
+media URLs for songs with both Opus and MIDI files. Keep the raw metadata files,
+partial downloads, and processing caches private. See
+[YouTube import API](README.md#youtube-import-api) for the client contract.
+
 ## Source map
 
 | Path | Responsibility |
 | --- | --- |
 | `src/audio_decode.rs` | Offline PCM decoding and rate conversion for video export |
-| `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
+| `src/main.rs` | App/plugin composition, Play and Settings buttons, status and playback controls |
 | `src/export.rs`, `src/export/` | Offline CLI frame stepping, offscreen HDR capture, GPU H.264, FDK AAC and MP4 muxing |
 | `src/export/options.rs` | CLI encoder controls, supported AAC rates and video-option validation |
 | `src/export/size.rs` | Target file-size parsing and approximate video bitrate budgeting |
+| `crates/oscili-process/src/opus.rs` | Offline Ogg Opus packet decoding with header gain and gapless trimming |
 | `crates/oscili-process/src/process.rs` | Native six-stem separation, transcription, velocity prediction, beat and section analysis, and companion creation |
 | `crates/oscili-process/src/stem_loudness.rs` | Parallel native eligible stem decoding, per-beat K-weighted energy ranking and loudest-pair changes |
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
@@ -339,8 +363,8 @@ activation applies when Bevy opens its audio output.
   startup working directory, defaulting to `tools/checkpoints`. See the model
   filenames in [MIDI companions](README.md#midi-companions).
 - `Process` also reruns native stem loudness analysis before merging, using
-  `rodio::Decoder` for decoding (WAV, FLAC, MP3 and Ogg) and `rayon` to decode and
-  summarize only four stems (piano, guitar, other, bass) in parallel. Exclude
+  `Audio::open` for decoding (WAV, FLAC, MP3, Ogg/Vorbis and Ogg Opus) and
+  `rayon` to decode and summarize only four stems (piano, guitar, other, bass) in parallel. Exclude
   drums and vocals from decoding, ranking, comparison duration and `loudest`
   marker selection; retain original source stem indices for MIDI routing.
   All six stems still undergo transcription and merging. `LOUDNESS_INTERVAL_BEATS`
@@ -601,12 +625,13 @@ activation applies when Bevy opens its audio output.
   Keep the gitlink, upstream sources, dependencies and lockfile unchanged.
   Use its Python environment for model exports and parity tools. The
   exporters download checkpoints to its ignored `checkpoints/` directory.
-- File → Play… opens an asynchronous native picker for MP3, WAV, Ogg/Vorbis, and
-  FLAC, starting in `std::env::current_dir()` at the time it is opened. If the
-  working directory cannot be resolved, retain the platform's default directory.
+- The toolbar's Play… button opens an asynchronous native picker for MP3, WAV,
+  Ogg/Vorbis, and FLAC. It starts in `std::env::current_dir()` at the time it is
+  opened. If the working directory cannot be resolved, retain the platform's
+  default directory.
   Construction of the macOS dialog must happen on the main thread:
   `toolbar` has `NonSendMarker` for this reason. Preserve it.
-- On Wasm, File → Play… accepts one audio file and an optional same-basename
+- On Wasm, Play… accepts one audio file and an optional same-basename
   MIDI in a single selection. Read selected bytes in the browser and reuse
   Bevy's `AudioSource`, the shared MIDI parser and the source-song clock.
   Browser seeks recreate the Bevy sink with a `PlaybackSettings` start position
@@ -1584,7 +1609,7 @@ changing model integration.
 Run the offline authoring tests with
 `uv run --project tools --locked python -m unittest discover -s tools -p 'test_*.py'`.
 
-For render changes, also run the native app and check File → Play with a matching
+For render changes, also run the native app and check Play… with a matching
 audio/MIDI pair, playback preroll, scene palettes, drum shapes, Full outline, live
 width/fade controls, and resizing. Check bloom at 0%, 50% and 100% with the black
 background, crisp toolbar, and dancer behind notes. Verify that bass/drum hits

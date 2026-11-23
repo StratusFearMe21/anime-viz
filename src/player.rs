@@ -337,7 +337,7 @@ impl MusicPlayer {
             };
             format!("{state}: {}", song_name(&current.path))
         } else {
-            "Choose File > Play to load a song.".into()
+            "Click Play… to load a song.".into()
         }
     }
 }

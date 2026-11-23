@@ -66,7 +66,8 @@ struct Stem {
     audio: PathBuf,
 }
 
-pub(crate) fn process_song(args: ProcessArgs, progress: &dyn ProgressReporter) -> Result<()> {
+/// Run the full song processing workflow and return the path to the published MIDI companion.
+pub fn process_song(args: ProcessArgs, progress: &dyn ProgressReporter) -> Result<PathBuf> {
     let name = args.file.file_name().unwrap_or(args.file.as_os_str());
     // Preparation, separation, each instrument stem, beats, sections, loudness, and MIDI output.
     let total = progress.start(
@@ -170,8 +171,7 @@ pub(crate) fn process_song(args: ProcessArgs, progress: &dyn ProgressReporter) -
     })?;
     total.inc(1);
     total.finish();
-    println!("Merged MIDI: {}", destination.display());
-    Ok(())
+    Ok(destination)
 }
 
 struct Pipeline<'a> {

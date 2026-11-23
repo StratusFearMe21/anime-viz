@@ -1,6 +1,6 @@
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::path::PathBuf;
 
-use axum::{Json, routing::get};
 use clap::Parser;
 use color_eyre::{
     config::Theme,
@@ -17,23 +17,22 @@ use tower_http::{
 };
 use tracing::Level;
 use tracing_error::ErrorLayer;
-use utoipa_axum::router::OpenApiRouter;
 
 mod cli_level_filter;
 mod error;
+mod routes;
+mod youtube;
 
 use cli_level_filter::CliLevelFilter;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-use utoipa::openapi::{Info, License, OpenApi};
-use utoipa_scalar::{Scalar, Servable};
 
 #[inline]
 const fn default_listen_addr() -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 3000, 0, 0))
 }
 
-pub trait Placeholder {
-    fn placeholder() -> Self;
+fn default_models_dir() -> PathBuf {
+    PathBuf::from("tools/checkpoints")
 }
 
 #[derive(Parser, Deserialize)]
@@ -46,6 +45,10 @@ struct Cli {
     #[clap(short, long, env = "LISTEN_ADDR")]
     #[serde(default = "default_listen_addr")]
     addr: SocketAddr,
+    /// Directory containing the processing pipeline's ONNX models.
+    #[clap(long, env = "OSCILI_MODELS_DIR")]
+    #[serde(default = "default_models_dir")]
+    models_dir: PathBuf,
 }
 
 impl Default for Cli {
@@ -53,59 +56,14 @@ impl Default for Cli {
         Self {
             log_level: CliLevelFilter::default(),
             addr: default_listen_addr(),
+            models_dir: default_models_dir(),
         }
     }
 }
 
-pub fn fill_in_openapi(api: &mut OpenApi) {
-    api.info = Info::builder()
-        .title(env!("CARGO_PKG_NAME"))
-        .description(option_env!("CARGO_PKG_DESCRIPTION"))
-        .version(env!("CARGO_PKG_VERSION"))
-        .license(
-            option_env!("CARGO_PKG_LICENSE")
-                .map(|license| License::builder().identifier(Some(license)).build()),
-        )
-        .contact(None)
-        .build();
-    // api.components.as_mut().map(|components| {
-    // components.security_schemes.insert(
-    //     "bearer_jwt".to_owned(),
-    //     SecurityScheme::Http(
-    //         Http::builder()
-    //             .scheme(HttpAuthScheme::Bearer)
-    //             .bearer_format("JWT")
-    //             .build(),
-    //     ),
-    // );
-    // components.security_schemes.insert(
-    //     "basic_auth".to_owned(),
-    //     SecurityScheme::Http(
-    //         Http::builder()
-    //             .scheme(HttpAuthScheme::Basic)
-    //             // .bearer_format("JWT")
-    //             .build(),
-    //     ),
-    // );
-    // });
-}
-
 #[derive(Clone)]
-struct ApiState;
-
-macro_rules! app_routes {
-    ($state:ty) => {{
-        let (router, mut api) = []
-            .into_iter()
-            .fold(OpenApiRouter::<$state>::new(), |router, routes| {
-                router.routes(routes)
-            })
-            .split_for_parts();
-
-        fill_in_openapi(&mut api);
-
-        (router, api)
-    }};
+struct ApiState {
+    models_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -140,15 +98,7 @@ async fn main() -> eyre::Result<()> {
         .with(tracing_subscriber::fmt::layer().with_ansi(color))
         .init();
 
-    let (router, api) = app_routes!(ApiState);
-
-    let app = router
-        // .route("/", get(|| async { "up" }))
-        .merge(Scalar::with_url("/timekeeper/openapi", api))
-        .route(
-            "/timekeeper/openapi/json",
-            get(async move || Json(app_routes!(ApiState).1)),
-        )
+    let app = routes::router()
         .layer(
             ServiceBuilder::new()
                 .layer(CatchPanicLayer::custom(error::PanicHandler))
@@ -158,7 +108,9 @@ async fn main() -> eyre::Result<()> {
                         .make_span_with(DefaultMakeSpan::new().level(Level::INFO)),
                 ),
         )
-        .with_state(ApiState);
+        .with_state(ApiState {
+            models_dir: config.models_dir,
+        });
 
     let listener = TcpListener::bind(config.addr)
         .await
