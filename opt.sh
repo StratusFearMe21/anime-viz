@@ -43,6 +43,6 @@ else
   *)
   esac
   
-  brotli -f "$file"
-  rm -rf "$file"
+  brotli -kf "$file"
+  gzip -kf "$file"
 fi
