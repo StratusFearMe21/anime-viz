@@ -138,10 +138,11 @@ uv run --python 3.12 --script tools/export_bs_roformer_onnx.py \
   /tmp/audio-separator-models/BS-Roformer-SW.ckpt --verify
 ```
 
-The YAML and output default to the checkpoint's path with `.yaml` and `.onnx`
-extensions. Override either path with `--config` or `--output`. The converter
-checks the ONNX graph before replacing the destination. Add `--verify` to
-compare all six outputs on a deterministic waveform in ONNX Runtime and PyTorch.
+By default, the converter reads `BS-Roformer-SW.yaml` beside the checkpoint and
+writes `tools/checkpoints/BS-Roformer-SW.onnx`. Override the paths with `--config`
+and `--output`. The converter checks the ONNX graph before replacing the
+destination. Add `--verify` to compare all six outputs on a deterministic
+waveform in ONNX Runtime and PyTorch.
 
 The single-file FP32 opset 17 model includes the Fourier transforms and takes
 one fixed-length, 44.1 kHz stereo waveform per call.
@@ -283,13 +284,15 @@ assembles the note queries, and writes velocities back to MIDI.
 Run the exporter from the repository root in its standalone uv CPU environment.
 
 ```sh
-uv run --python 3.12 --script tools/export_transkun_onnx.py --verify
+uv run --python 3.12 --script tools/export_transkun_onnx.py \
+  --output tools/checkpoints/transkun-2.0.onnx --verify
 ```
 
 The exporter uses the Transkun 2.0.1 package's bundled `2.0.pt` weights and
 `2.0.conf` configuration. To use another V2 checkpoint, pass its `.pt` path
-and select its matching `.conf` with `--config`. Use `--output` to override
-`transkun-2.0.onnx` in the working directory. The exporter checks the graph
+and select its matching `.conf` with `--config`. The exporter defaults to
+`tools/checkpoints/BS-Roformer-SW.onnx`. The explicit `--output` above saves the
+model where the piano stage looks for it. The exporter checks the graph
 before replacing the destination. `--verify` compares intervals, velocities,
 and boundary flags exactly against PyTorch and allows 0.005 frames of timing
 error for differences in floating-point evaluation (about 0.12 ms at 44.1 kHz).

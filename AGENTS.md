@@ -384,14 +384,18 @@ game's `text::tests` filter and Q/T controls do not apply here.
   parameters through the CLI and library.
 - `uv run --python 3.12 --script tools/export_bs_roformer_onnx.py CHECKPOINT`
   exports the local python-audio-separator `BS-Roformer-SW.ckpt` with its matching
-  YAML. Use the script's isolated CPU dependencies. The FP32 opset 17 graph
-  includes STFT, the six trained masks and inverse STFT. It takes one fixed
+  YAML. The output defaults to `tools/checkpoints/BS-Roformer-SW.onnx`. Use the
+  script's isolated CPU dependencies. The FP32 opset 17 graph includes STFT,
+  the six trained masks and inverse STFT. It takes one fixed
   44.1 kHz stereo chunk, using `model.stft_hop_length * (inference.dim_t - 1)`
   samples by default. Keep the YAML stem order in the output and ONNX metadata.
   Whole-song chunking and overlap blending are the caller's responsibility.
   Run `--verify` against the original PyTorch model when changing the exporter.
-- `uv run --python 3.12 --script tools/export_transkun_onnx.py --verify`
-  exports the bundled Transkun V2 checkpoint in an isolated CPU environment.
+- `uv run --python 3.12 --script tools/export_transkun_onnx.py
+  --output tools/checkpoints/transkun-2.0.onnx --verify` exports the bundled
+  Transkun V2 checkpoint to the path used by the piano stage. The exporter runs
+  in an isolated CPU environment and defaults to `tools/checkpoints/BS-Roformer-SW.onnx`
+  when `--output` is omitted.
   The single-file FP32 opset 17 graph takes one fixed-size PCM chunk (mono or
   stereo), plus per-pitch start frames. It includes signal preprocessing,
   the transformer, backward Semi-CRF Viterbi decoding, and the event attribute

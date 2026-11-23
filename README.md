@@ -485,12 +485,12 @@ python-audio-separator. The converter runs in its own CPU environment.
 
 ```sh
 uv run --python 3.12 --script tools/export_bs_roformer_onnx.py \
-  /tmp/audio-separator-models/BS-Roformer-SW.ckpt \
-  --output tools/checkpoints/BS-Roformer-SW.onnx --verify
+  /tmp/audio-separator-models/BS-Roformer-SW.ckpt --verify
 ```
 
-The converter reads the YAML and writes `BS-Roformer-SW.onnx` beside the
-checkpoint by default. Use `--config` and `--output` to select other paths.
+By default, the converter reads the YAML beside the checkpoint and writes
+`tools/checkpoints/BS-Roformer-SW.onnx`. Use `--config` and `--output` to select
+other paths.
 `--verify` compares all six stem waveforms against PyTorch in ONNX Runtime.
 See [the ONNX input and output format](tools/README.md#export-bs-roformer-sw-to-onnx)
 for chunk sizes, tensor shapes and stem order.
@@ -506,7 +506,8 @@ uv run --python 3.12 --script tools/export_transkun_onnx.py \
   --output tools/checkpoints/transkun-2.0.onnx --verify
 ```
 
-The default output is `transkun-2.0.onnx`. See the
+Use the explicit output above for the piano stage. The exporter defaults to
+`tools/checkpoints/BS-Roformer-SW.onnx`. See the
 [export options and tensor format](tools/README.md#export-transkun-to-onnx).
 
 ## Export MDX23C DrumSep to ONNX
@@ -751,7 +752,7 @@ Run native transcription on a mono or stereo piano stem using the exported model
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- transcribe \
-  piano.flac --model transkun-2.0.onnx --output piano.mid
+  piano.flac --model tools/checkpoints/transkun-2.0.onnx --output piano.mid
 ```
 
 The CLI accepts WAV, FLAC, MP3, and Ogg/Vorbis. It resamples to the model rate
@@ -774,7 +775,7 @@ the same samples to both implementations. Event counts, pitches, pedal IDs,
 and velocities must match exactly. Onsets and offsets must agree within 0.25 ms.
 
 ```sh
-OSCILI_TRANSKUN_ONNX=/path/to/transkun-2.0.onnx \
+OSCILI_TRANSKUN_ONNX="$PWD/tools/checkpoints/transkun-2.0.onnx" \
 RUSTFLAGS="-Z threads=22" cargo +nightly test -p oscili-process --no-default-features --lib \
   transcription::tests::matches_upstream_transkun -- --ignored --exact --nocapture
 ```
@@ -788,7 +789,7 @@ BS-Roformer-SW model. Run it from the workspace root.
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- \
-  separate song.flac --model /tmp/audio-separator-models/BS-Roformer-SW.onnx --output-dir stems
+  separate song.flac --model tools/checkpoints/BS-Roformer-SW.onnx --output-dir stems
 ```
 
 The CLI accepts mono or stereo WAV, FLAC, MP3 and Ogg/Vorbis files. It converts
@@ -816,7 +817,7 @@ and ONNX export, plus FFmpeg on `PATH`.
 
 ```sh
 OSCILI_BS_ROFORMER_MODEL_DIR=/tmp/audio-separator-models \
-OSCILI_BS_ROFORMER_ONNX=/tmp/BS-Roformer-SW.onnx \
+OSCILI_BS_ROFORMER_ONNX="$PWD/tools/checkpoints/BS-Roformer-SW.onnx" \
 RUSTFLAGS="-Z threads=22" cargo +nightly test -p oscili-process --no-default-features --lib \
   separation::tests::matches_python_audio_separator_on_bumper -- --ignored --exact --nocapture
 ```

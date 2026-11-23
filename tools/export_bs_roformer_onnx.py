@@ -25,6 +25,7 @@ import tempfile
 
 
 STEMS = ("bass", "drums", "other", "vocals", "guitar", "piano")
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "BS-Roformer-SW.onnx"
 
 
 def load_config(path):
@@ -208,6 +209,7 @@ def export_model(checkpoint, config_path, output, chunk_samples, verify):
     waveform = 0.1 * torch.randn((1, 2, chunk_samples), generator=torch.Generator().manual_seed(0))
 
     print(f"Exporting one stereo chunk of {chunk_samples} samples at 44,100 Hz.", flush=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".bs-roformer-", dir=output.parent) as directory:
         staged = Path(directory) / "model.onnx"
         with torch.no_grad():
@@ -234,13 +236,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, help="Local BS-Roformer-SW.ckpt")
     parser.add_argument("--config", type=Path, help="Matching YAML (default: beside the checkpoint)")
-    parser.add_argument("-o", "--output", type=Path, help="Output ONNX (default: beside the checkpoint)")
+    parser.add_argument(
+        "-o", "--output", type=Path, default=DEFAULT_OUTPUT,
+        help="Output ONNX (default: tools/checkpoints/BS-Roformer-SW.onnx)",
+    )
     parser.add_argument("--chunk-samples", type=int, help="Fixed input chunk length (default: from the YAML)")
     parser.add_argument("--verify", action="store_true", help="Compare outputs against PyTorch in ONNX Runtime")
     args = parser.parse_args(argv)
 
     config = args.config or args.checkpoint.with_suffix(".yaml")
-    output = args.output or args.checkpoint.with_suffix(".onnx")
+    output = args.output
     for path in (args.checkpoint, config):
         if not path.is_file():
             parser.error(f"input file does not exist: {path}")

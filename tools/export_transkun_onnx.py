@@ -35,6 +35,7 @@ from torch.nn import functional as F
 
 OUTPUT_NAMES = ("intervals", "velocities", "timing_offsets", "boundary_flags")
 TIMING_TOLERANCE_FRAMES = 5e-3
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "BS-Roformer-SW.onnx"
 
 
 class RealFFT(torch.autograd.Function):
@@ -259,6 +260,7 @@ def export_model(checkpoint, config, output, samples, verify):
     starts = torch.zeros(len(model.targetMIDIPitch), dtype=torch.long)
 
     print(f"Exporting a {samples:,}-sample chunk at {model.fs:,} Hz ({wrapper.frames} frames).", flush=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".transkun-", dir=output.parent) as directory:
         staged = Path(directory) / "model.onnx"
         # The TorchScript exporter preserves the decoder's tensor loops as ONNX Loop nodes.
@@ -294,7 +296,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", nargs="?", type=Path, help="Local V2 .pt (default: bundled 2.0.pt)")
     parser.add_argument("--config", type=Path, help="Matching V2 .conf (default: bundled 2.0.conf)")
-    parser.add_argument("-o", "--output", type=Path, help="Output ONNX (default: transkun-2.0.onnx)")
+    parser.add_argument(
+        "-o", "--output", type=Path, default=DEFAULT_OUTPUT,
+        help="Output ONNX (default: tools/checkpoints/BS-Roformer-SW.onnx)",
+    )
     parser.add_argument("--chunk-samples", type=int, help="Fixed chunk length (default: from model config)")
     parser.add_argument("--verify", action="store_true", help="Compare ONNX Runtime results against PyTorch")
     args = parser.parse_args(argv)
@@ -302,7 +307,7 @@ def main(argv=None):
     pretrained = files("transkun.pretrained")
     checkpoint = args.checkpoint or Path(str(pretrained / "2.0.pt"))
     config = args.config or Path(str(pretrained / "2.0.conf"))
-    output = args.output or Path("transkun-2.0.onnx")
+    output = args.output
     if output.suffix.lower() != ".onnx":
         parser.error("output must have an .onnx extension")
     for path in (checkpoint, config):
