@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a Tsumugi V1 transcription checkpoint to a single ONNX model."""
+"""Export Tsumugi V1 transcription checkpoints as ONNX models."""
 
 import argparse
 from copy import deepcopy
@@ -511,8 +511,8 @@ def export_model(checkpoint, model_type, output, samples, verify, velocity_path=
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--type", choices=MODEL_CHECKPOINT_FILENAMES, default="default",
-                        help="Upstream model variant (default: %(default)s)")
+    parser.add_argument("--type", choices=MODEL_CHECKPOINT_FILENAMES, action="append",
+                        help="Upstream model variant. Repeat to export several (defaults to default)")
     parser.add_argument("--checkpoint", type=Path, help="Local checkpoint instead of the variant's official weights")
     parser.add_argument("-o", "--output", type=Path,
                         help="Output file (default: tools/checkpoints/tsumugi-TYPE[-with-velocity[-STEM]].onnx)")
@@ -526,29 +526,40 @@ def main(argv=None):
 
     if args.stem is not None and args.velocity_model is None:
         parser.error("--stem requires --velocity-model")
-    checkpoint = args.checkpoint or TSUMUGI_DIR / "checkpoints" / MODEL_CHECKPOINT_FILENAMES[args.type]
+    model_types = tuple(dict.fromkeys(args.type or ("default",)))
+    if len(model_types) > 1 and (args.checkpoint is not None or args.output is not None):
+        parser.error("--checkpoint and --output can only be used with one model variant")
+    if args.checkpoint is not None and not args.checkpoint.is_file():
+        parser.error(f"checkpoint does not exist: {args.checkpoint}")
+    if args.velocity_model is not None and not args.velocity_model.is_file():
+        parser.error(f"velocity ONNX model does not exist: {args.velocity_model}")
+
     suffix = "-with-velocity" if args.velocity_model is not None else ""
     if args.stem is not None:
         suffix += f"-{args.stem}"
-    output = args.output or TOOLS_DIR / "checkpoints" / f"tsumugi-{args.type}{suffix}.onnx"
-    if output.suffix.lower() != ".onnx":
-        parser.error("output must have an .onnx extension")
-    if args.checkpoint is not None and not checkpoint.is_file():
-        parser.error(f"checkpoint does not exist: {checkpoint}")
-    if args.velocity_model is not None and not args.velocity_model.is_file():
-        parser.error(f"velocity ONNX model does not exist: {args.velocity_model}")
-    for source in (checkpoint, args.velocity_model):
-        if source is not None and (source.resolve() == output.resolve() or (
-            output.exists() and source.exists() and output.samefile(source)
-        )):
-            parser.error(f"output would overwrite the model input: {source}")
+    exports = []
+    for model_type in model_types:
+        checkpoint = args.checkpoint or TSUMUGI_DIR / "checkpoints" / MODEL_CHECKPOINT_FILENAMES[model_type]
+        output = args.output or TOOLS_DIR / "checkpoints" / f"tsumugi-{model_type}{suffix}.onnx"
+        if output.suffix.lower() != ".onnx":
+            parser.error("output must have an .onnx extension")
+        for source in (checkpoint, args.velocity_model):
+            if source is not None and (source.resolve() == output.resolve() or (
+                output.exists() and source.exists() and output.samefile(source)
+            )):
+                parser.error(f"output would overwrite the model input: {source}")
+        exports.append((model_type, checkpoint, output))
+
     try:
-        if args.checkpoint is None:
-            _ensure_checkpoint(checkpoint, model_type=args.type)
-        export_model(checkpoint, args.type, output, args.chunk_samples, args.verify, args.velocity_model, args.stem)
+        for model_type, checkpoint, output in exports:
+            if args.checkpoint is None:
+                _ensure_checkpoint(checkpoint, model_type=model_type)
+            export_model(
+                checkpoint, model_type, output, args.chunk_samples, args.verify, args.velocity_model, args.stem,
+            )
+            print(f"Saved {output}", flush=True)
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {output}")
 
 
 if __name__ == "__main__":

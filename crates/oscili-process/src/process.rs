@@ -13,7 +13,7 @@ use ort::environment::Environment;
 use tempfile::NamedTempFile;
 
 use crate::{
-    Audio, BeatDbnOptions, BsRoformer, ProgressReporter, ProgressTask, TsumugiVelocity,
+    Audio, BeatDbnOptions, BsRoformer, ProgressReporter, ProgressTask, Tsumugi, TsumugiVelocity,
     analyze_song_sections,
     cli::{
         ProcessArgs,
@@ -21,7 +21,7 @@ use crate::{
     },
     midi::{MergedTempoMap, StemRouting, Transcription, merge_transcriptions},
     progress::with_spinner,
-    stem_loudness, track_beats, transcribe_drums, transcribe_piano, transcribe_tsumugi,
+    stem_loudness, track_beats, transcribe_drums, transcribe_piano,
 };
 
 /// Length of each offline stem loudness comparison, in quarter-note beats.
@@ -236,18 +236,25 @@ impl Pipeline<'_> {
         directory: &Path,
         velocity_model: &mut Option<TsumugiVelocity>,
     ) -> Result<Vec<u8>> {
-        let raw_midi = stem.audio.with_extension("mid");
-        let velocity_midi = stem.audio.with_extension("velocity.mid");
+        let raw_midi = match stem.transcriber {
+            Transcriber::Tsumugi(filename) => {
+                // Include the checkpoint name so MIDI from previous variants stays out of this pass.
+                let model = filename.trim_end_matches(".onnx");
+                stem.audio.with_extension(format!("{model}.mid"))
+            }
+            Transcriber::Piano => stem.audio.with_extension("mid"),
+            Transcriber::Drums => stem.audio.with_extension("adtof-plus.mid"),
+        };
+        let velocity_midi = matches!(stem.transcriber, Transcriber::Tsumugi(_))
+            .then(|| raw_midi.with_extension("velocity.mid"));
+
         let needs_transcription = !cache_is_current(&raw_midi, &stem.audio)?;
-        let predicts_velocity = matches!(stem.transcriber, Transcriber::Tsumugi(_));
-        let needs_velocity = predicts_velocity
-            && (needs_transcription || !cache_is_current(&velocity_midi, &raw_midi)?);
-        if !needs_transcription && !needs_velocity {
-            return read_midi(if predicts_velocity {
-                &velocity_midi
-            } else {
-                &raw_midi
-            });
+        if !needs_transcription {
+            match &velocity_midi {
+                None => return read_midi(&raw_midi),
+                Some(midi) if cache_is_current(midi, &raw_midi)? => return read_midi(midi),
+                Some(_) => {}
+            }
         }
 
         let audio = Audio::open(&stem.audio)?;
@@ -258,9 +265,11 @@ impl Pipeline<'_> {
         } else {
             read_midi(&raw_midi)?
         };
-        if !needs_velocity {
+
+        let Some(velocity_midi) = velocity_midi else {
             return Ok(raw);
-        }
+        };
+
         if velocity_model.is_none() {
             let model = self.model("tsumugi-velocity.onnx")?;
             *velocity_model = Some(with_spinner(
@@ -269,6 +278,7 @@ impl Pipeline<'_> {
                 || TsumugiVelocity::load(&model, &self.environment, self.threads),
             )?);
         }
+        // Resolve the source stem class through the velocity model's metadata.
         let predicted = velocity_model
             .as_mut()
             .expect("velocity model loaded")
@@ -297,14 +307,20 @@ impl Pipeline<'_> {
                 self.progress,
             )?
             .write_midi(&mut bytes)?,
-            Transcriber::Tsumugi(model) => transcribe_tsumugi(
-                audio,
-                &self.model(model)?,
-                &self.environment,
-                self.threads,
-                self.progress,
-            )?
-            .write_midi(&mut bytes)?,
+            Transcriber::Tsumugi(model) => {
+                let path = self.model(model)?;
+                let mut tsumugi = with_spinner(self.progress, "Load Tsumugi", || {
+                    Tsumugi::load(&path, &self.environment, self.threads)
+                })?;
+                ensure!(
+                    !tsumugi.predicts_velocity(),
+                    "{} must be a transcription-only Tsumugi model",
+                    path.display(),
+                );
+                tsumugi
+                    .transcribe(audio, self.progress)?
+                    .write_midi(&mut bytes)?;
+            }
         }
         Ok(bytes)
     }

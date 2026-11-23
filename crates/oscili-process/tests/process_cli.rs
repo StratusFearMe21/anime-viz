@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, FileTimes},
     path::Path,
     process::{Command, Output},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use midly::{Format, Header, MetaMessage, Smf, Timing, TrackEvent, TrackEventKind};
@@ -57,7 +57,8 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
     );
     assert_eq!(fs::read(&companion).unwrap(), previous);
 
-    // Any stage that attempts to recompute a cached result would fail before beat tracking.
+    let stem_modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    // Populate legacy MIDI caches and the current piano transcription.
     for name in STEM_NAMES {
         let stem = song_dir.join(format!("bumper_({name})_BS-Roformer-SW.wav"));
         fs::copy(&input, &stem).unwrap();
@@ -65,12 +66,45 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
             .write(true)
             .open(&stem)
             .unwrap()
-            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .set_times(FileTimes::new().set_modified(stem_modified))
             .unwrap();
         midi.save(stem.with_extension("mid")).unwrap();
         if !matches!(name, "piano" | "drums") {
             midi.save(stem.with_extension("velocity.mid")).unwrap();
+            midi.save(stem.with_extension("with-velocity.mid")).unwrap();
         }
+    }
+    // A drum cache using the previous loudness calculation needs regeneration.
+    let output = run(root, &input);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mdx23c-drumsep.onnx"), "{stderr}");
+    assert_eq!(fs::read(&companion).unwrap(), previous);
+    let drum_cache = song_dir.join("bumper_(drums)_BS-Roformer-SW.adtof-plus.mid");
+    midi.save(&drum_cache).unwrap();
+
+    // Current piano and drum transcriptions already carry their final velocities.
+    for (name, model) in [
+        ("guitar", "tsumugi-guitar_v1_5"),
+        ("vocals", "tsumugi-vocal_harmony_v1_5"),
+        ("other", "tsumugi-other_v1_5"),
+        ("bass", "tsumugi-bass_v2"),
+    ] {
+        let output = run(root, &input);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("{model}.onnx")), "{stderr}");
+        assert_eq!(fs::read(&companion).unwrap(), previous);
+
+        let raw = song_dir.join(format!("bumper_({name})_BS-Roformer-SW.{model}.mid"));
+        midi.save(&raw).unwrap();
+        let output = run(root, &input);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("tsumugi-velocity.onnx"), "{stderr}");
+        assert_eq!(fs::read(&companion).unwrap(), previous);
+
+        midi.save(raw.with_extension("velocity.mid")).unwrap();
     }
     let output = run(root, &input);
     assert!(!output.status.success());
@@ -78,16 +112,29 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
     assert!(stderr.contains("beat-this-final0.onnx"), "{stderr}");
     assert_eq!(fs::read(&companion).unwrap(), previous);
 
-    let velocity = song_dir.join("bumper_(guitar)_BS-Roformer-SW.velocity.mid");
-    File::options()
-        .write(true)
-        .open(velocity)
-        .unwrap()
-        .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
-        .unwrap();
-    let output = run(root, &input);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("tsumugi-velocity.onnx"), "{stderr}");
+    let guitar = song_dir.join("bumper_(guitar)_BS-Roformer-SW.tsumugi-guitar_v1_5.mid");
+    for (path, model) in [
+        (
+            guitar.with_extension("velocity.mid"),
+            "tsumugi-velocity.onnx",
+        ),
+        (guitar, "tsumugi-guitar_v1_5.onnx"),
+        (drum_cache, "mdx23c-drumsep.onnx"),
+        (
+            song_dir.join("bumper_(piano)_BS-Roformer-SW.mid"),
+            "transkun-2.0.onnx",
+        ),
+    ] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let output = run(root, &input);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(model), "{stderr}");
+    }
     assert_eq!(fs::read(companion).unwrap(), previous);
 }

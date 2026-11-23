@@ -341,13 +341,20 @@ mod tests {
                 (song.duration() - frames as f64 / f64::from(rate)).abs()
                     <= 0.5 / f64::from(expected_rate)
             );
-            for (channel, expected) in song.pcm.data.iter().zip([0.5, -0.25]) {
-                assert!(
-                    channel
-                        .iter()
-                        .all(|sample| (sample - expected).abs() < 1e-6)
-                );
+            let [left, right] = song.pcm.data.as_slice() else {
+                panic!("expected stereo PCM");
+            };
+            for (&l, &r) in left.iter().zip(right) {
+                assert!(l.is_finite());
+                assert!((r + 0.5 * l).abs() < 1e-6);
             }
+            // A band-limited filter responds to the steps at both file edges.
+            let edge = if rate == expected_rate { 0 } else { 512 };
+            assert!(
+                left[edge..left.len() - edge]
+                    .iter()
+                    .all(|sample| (sample - 0.5).abs() < 1e-6)
+            );
         }
     }
 
@@ -547,14 +554,15 @@ mod tests {
                 "round duration on the destination sample clock"
             );
             assert_eq!(audio.pcm.channels(), expected_channels);
-            assert!(
-                audio
-                    .pcm
-                    .data
-                    .iter()
-                    .flatten()
-                    .all(|sample| (sample - expected_sample).abs() < 1e-6)
-            );
+            let expected = DecodedAudio::new(
+                vec![vec![expected_sample; 105]],
+                NonZeroU32::new(44100).unwrap(),
+            )
+            .resample(NonZeroU32::new(32000).unwrap())
+            .unwrap();
+            for channel in &audio.pcm.data {
+                assert_eq!(channel, &expected.data[0]);
+            }
             assert_eq!(
                 audio.encoder.info().unwrap().inputChannels as usize,
                 expected_channels

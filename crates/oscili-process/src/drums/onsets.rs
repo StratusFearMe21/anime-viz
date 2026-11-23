@@ -8,16 +8,16 @@ use crate::{
     session::{InferenceSession, tensor_output, validate_outlets},
 };
 
-use super::{DrumNote, SAMPLE_RATE, STEMS};
-
-const HOP: usize = 441;
+use super::{
+    DrumNote, HOP, SAMPLE_RATE, STEMS,
+    loudness::{SILENCE_DB, frame_decibels},
+};
 const FPS: f64 = SAMPLE_RATE as f64 / HOP as f64;
 const PITCHES: [u8; STEMS.len()] = [35, 38, 47, 42, 49];
 const THRESHOLDS: [f32; STEMS.len()] = [0.22, 0.24, 0.32, 0.22, 0.30];
 const TOMS: usize = 2;
 const HI_HAT: usize = 3;
 const CYMBALS: usize = 4;
-const ENERGY_FLOOR_DB: f64 = -90.0;
 
 pub(super) fn inspect_model(session: &Session) -> Result<(), Error> {
     let invalid = Error::InvalidAdtofModel;
@@ -164,8 +164,8 @@ pub(super) fn append_notes(
     if peaks.iter().all(Vec::is_empty) {
         return;
     }
-    let energy = frame_energy(waveform);
-    let loudest = energy.iter().copied().fold(ENERGY_FLOOR_DB, f64::max);
+    let levels = frame_decibels(waveform);
+    let loudest = levels.iter().copied().fold(SILENCE_DB, f64::max);
     for (class, frames) in peaks.into_iter().enumerate() {
         for (index, &frame) in frames.iter().enumerate() {
             let start = frame as f64 / FPS;
@@ -175,15 +175,15 @@ pub(super) fn append_notes(
             let mut pitch = PITCHES[class];
             if matches!(class, HI_HAT | CYMBALS)
                 && let Some(&next) = frames.get(index + 1)
+                && let Some(tail) = levels.get(frame..next.min(frame + 15).min(levels.len()))
+                && !tail.is_empty()
             {
-                let end = next.min(frame.saturating_add(15));
-                let (quietest, strongest) = energy[frame..end].iter().fold(
-                    (f64::INFINITY, 0.0_f64),
-                    |(lo, hi), &sample| {
-                        let level = sample - ENERGY_FLOOR_DB;
-                        (lo.min(level), hi.max(level))
-                    },
-                );
+                let (quietest, strongest) =
+                    tail.iter()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &sample| {
+                            let level = sample - SILENCE_DB;
+                            (lo.min(level), hi.max(level))
+                        });
                 let sustained = quietest > 0.75 * strongest;
                 pitch = match class {
                     HI_HAT if sustained => 46,
@@ -195,50 +195,29 @@ pub(super) fn append_notes(
                 start_seconds: start,
                 end_seconds: ((frame + 1) as f64 / FPS).min(duration_seconds),
                 pitch,
-                velocity: velocity(&energy, loudest, frame, stem < TOMS),
+                velocity: velocity(&levels, loudest, frame, stem < TOMS),
             });
         }
     }
 }
 
-fn frame_energy(waveform: &[f32]) -> Vec<f64> {
-    const SIZE: usize = 1024;
-    let mut hann_squared = [0.0; SIZE];
-    for (squared, weight) in hann_squared.iter_mut().zip(apodize::hanning_iter(SIZE)) {
-        *squared = weight * weight;
-    }
-    (0..=waveform.len() / HOP)
-        .map(|frame| {
-            let sum = waveform[frame * HOP..]
-                .iter()
-                .zip(&hann_squared)
-                .map(|(&sample, &weight)| {
-                    let sample = f64::from(sample);
-                    weight * sample * sample
-                })
-                .sum::<f64>();
-            (10.0 * (sum / SIZE as f64).log10()).max(ENERGY_FLOOR_DB)
-        })
-        .collect()
-}
-
-fn velocity(energy: &[f64], loudest: f64, frame: usize, use_log_curve: bool) -> u8 {
-    if loudest <= ENERGY_FLOOR_DB {
+fn velocity(levels: &[f64], loudest: f64, frame: usize, use_log_curve: bool) -> u8 {
+    let start = frame.saturating_sub(2);
+    let end = (frame + 2).min(levels.len());
+    if loudest <= SILENCE_DB || start >= end {
         return 40;
     }
-    let start = frame.saturating_sub(2);
-    let end = (frame + 2).min(energy.len());
     let mut peak = start;
     for candidate in start + 1..end {
-        if energy[candidate] > energy[peak] {
+        if levels[candidate] > levels[peak] {
             peak = candidate;
         }
     }
-    let local = energy[peak.saturating_sub(1)..(peak + 2).min(energy.len())]
+    let local = levels[peak.saturating_sub(1)..(peak + 2).min(levels.len())]
         .iter()
         .copied()
-        .fold(ENERGY_FLOOR_DB, f64::max);
-    let normalized = (local - ENERGY_FLOOR_DB) / (loudest - ENERGY_FLOOR_DB);
+        .fold(SILENCE_DB, f64::max);
+    let normalized = (local - SILENCE_DB) / (loudest - SILENCE_DB);
     let mapped = if use_log_curve {
         normalized.clamp(0.33, 1.0).powf(1.75)
     } else {
@@ -266,7 +245,12 @@ mod tests {
 
     #[test]
     fn classifies_sustained_hi_hat_and_clips_the_final_note() {
-        let waveform = vec![0.1; HOP * 30 + HOP / 2];
+        let waveform = (0..HOP * 30 + HOP / 2)
+            .map(|sample| {
+                let phase = std::f32::consts::TAU * 5000.0 * sample as f32 / SAMPLE_RATE as f32;
+                0.1 * phase.sin()
+            })
+            .collect::<Vec<_>>();
         let mut peaks = [const { Vec::new() }; STEMS.len()];
         peaks[HI_HAT] = vec![5, 30];
         let mut notes = Vec::new();

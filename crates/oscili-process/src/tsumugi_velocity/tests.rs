@@ -26,26 +26,33 @@ fn prepares_channel_major_waveforms_and_pads_short_windows() {
 }
 
 #[test]
-#[ignore = "requires the default and velocity ONNX exports and the upstream velocity checkpoint"]
-fn matches_upstream_with_default_transcription() -> Result<(), Box<dyn std::error::Error>> {
-    compare_with_upstream("default", "other", false)
+#[ignore = "requires the other_v1_5 and velocity ONNX exports and the upstream velocity checkpoint"]
+fn matches_upstream_with_other_transcription() -> Result<(), Box<dyn std::error::Error>> {
+    compare_with_upstream("other_v1_5", "other", "bumper_other.wav", false)
 }
 
 #[test]
-#[ignore = "requires the bass and velocity ONNX exports and the upstream velocity checkpoint"]
+#[ignore = "requires the bass_v2 and velocity ONNX exports and the upstream velocity checkpoint"]
 fn matches_upstream_with_bass_transcription() -> Result<(), Box<dyn std::error::Error>> {
-    compare_with_upstream("bass", "bass", false)
+    compare_with_upstream("bass_v2", "bass", "bumper_bass.wav", false)
 }
 
 #[test]
-#[ignore = "requires the guitar and velocity ONNX exports and the upstream velocity checkpoint"]
+#[ignore = "requires the guitar_v1_5 and velocity ONNX exports and the upstream velocity checkpoint"]
 fn matches_upstream_with_guitar_transcription() -> Result<(), Box<dyn std::error::Error>> {
-    compare_with_upstream("guitar", "guitar", true)
+    compare_with_upstream("guitar_v1_5", "guitar", "bumper_guitar.wav", true)
+}
+
+#[test]
+#[ignore = "requires the vocal_harmony_v1_5 and velocity ONNX exports and the upstream velocity checkpoint"]
+fn matches_upstream_with_vocal_harmony_transcription() -> Result<(), Box<dyn std::error::Error>> {
+    compare_with_upstream("vocal_harmony_v1_5", "vocals", "bumper.wav", false)
 }
 
 fn compare_with_upstream(
     variant: &str,
     stem: &str,
+    fixture_name: &str,
     repeat: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -74,7 +81,7 @@ fn compare_with_upstream(
     assert_eq!(transcriber.model_type(), variant);
     let mut predictor = TsumugiVelocity::load_cpu(&velocity_onnx, environment, threads)?;
 
-    let fixture = Audio::open(&tests.join("fixtures").join(format!("bumper_{stem}.wav")))?;
+    let fixture = Audio::open(&tests.join("fixtures").join(fixture_name))?;
     let mut samples = resample(
         fixture.samples(),
         fixture.channels(),
@@ -189,7 +196,7 @@ fn compare_with_upstream(
         panic!("{variant} changed other MIDI data at byte {offset}");
     }
     println!(
-        "{variant} on bumper_{stem}.wav: {} velocities matched over {windows} windows ({changed} updates)",
+        "{variant} on {fixture_name}: {} velocities matched over {windows} windows ({changed} updates)",
         template_notes.len()
     );
     Ok(())

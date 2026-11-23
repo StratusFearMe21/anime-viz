@@ -119,6 +119,11 @@ impl Tsumugi {
         &self.session.model_ref().model_type
     }
 
+    #[cfg(feature = "cli")]
+    pub(crate) fn predicts_velocity(&self) -> bool {
+        self.session.model_ref().velocity.is_some()
+    }
+
     /// Instrument classes in the order declared by the model.
     pub fn instruments(&self) -> &[TsumugiInstrument] {
         &self.session.model_ref().instruments

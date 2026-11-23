@@ -130,7 +130,7 @@ counters are not required. `OSCILI_BENCHMARK_STAR=1` injects stage changes durin
 playback to visually check continuously animated star transitions; omit it for
 comparisons of the song's original workload.
 
-The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the toolbar and `rfd` for native file dialogs. Bevy's built-in `AudioSource` loader and Symphonia decoder handle playback, and `AudioSink` provides the playback position and transport controls. Format features select Symphonia for MP3, FLAC, Ogg/Vorbis and WAV; Bevy handles conversion to the audio device's sample rate and channels. Offline stem analysis and export call `rodio::Decoder`; export converts sample rates with `rodio::source::UniformSourceIterator`, preserving channel order and source duration. Rodio uses its internal Symphonia backend for all supported formats. Its rate converter uses linear interpolation rather than a sinc filter.
+The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the toolbar and `rfd` for native file dialogs. Bevy's built-in `AudioSource` loader and Symphonia decoder handle playback, and `AudioSink` provides the playback position and transport controls. Format features select Symphonia for MP3, FLAC, Ogg/Vorbis and WAV; Bevy handles conversion to the audio device's sample rate and channels. Offline processing and export decode audio with Rodio's Symphonia backend. They convert sample rates with a shared `fixed-resample` FFT filter tuned toward SoXR HQ, with delay compensation and rounded frame counts.
 
 ## Export MP4 video
 
@@ -264,7 +264,7 @@ server or audio output device is needed. Mono and stereo files are supported.
 Without `--audio-sample-rate`, the source sample rate is retained whenever AAC
 supports it, including 64, 88.2 and 96 kHz. Unsupported source rates are resampled
 to 48 kHz. Explicit rates are applied
-with the same native Rodio resampler. CBR limits are checked against the selected
+with the same `fixed-resample` converter. CBR limits are checked against the selected
 output rate and channel count. MP4 edit lists compensate for AAC encoder delay and
 padding to preserve synchronization and the original duration. Building FDK's
 bundled library requires a C/C++ compiler in addition to the native Bevy tools.
@@ -322,19 +322,24 @@ parallelism capped at eight.
 | Vocals | `tsumugi-vocal_harmony_v1_5.onnx` | [Tsumugi](#export-tsumugi-to-onnx) |
 | Other | `tsumugi-other_v1_5.onnx` | [Tsumugi](#export-tsumugi-to-onnx) |
 | Bass | `tsumugi-bass_v2.onnx` | [Tsumugi](#export-tsumugi-to-onnx) |
-| Guitar, vocal, other and bass velocities | `tsumugi-velocity.onnx` | [Tsumugi velocity](#export-tsumugi-velocity-prediction-to-onnx) |
+| Guitar, vocals, other, and bass velocities | `tsumugi-velocity.onnx` | [Tsumugi velocity](#export-tsumugi-velocity-prediction-to-onnx) |
 | Beats | `beat-this-final0.onnx` | [Beat This!](#export-beat-this-final0-to-onnx) |
 | Song sections | `songformer.onnx` and its external weights | [SongFormer](#export-songformer-to-onnx) |
 
 The command copies the source audio into `songs/<basename>/` under the
 working directory. New stems are stored as float32 WAVs. It also recognizes
 existing stems with the song's original extension. Existing stems are reused
-and separation runs when any are missing. Raw transcriptions are cached as
-`<song>_(<stem>)_BS-Roformer-SW.mid`. A separate velocity pass pairs each
-Tsumugi MIDI with its own stem audio and writes
-`<song>_(<stem>)_BS-Roformer-SW.velocity.mid`, preserving pitches, tracks and
-timing. Piano and drum transcriptions retain their original velocities. An
-updated stem or raw MIDI makes the corresponding downstream cache stale.
+and separation runs when any are missing. Piano transcriptions are cached as
+`<song>_(piano)_BS-Roformer-SW.mid`. Drum transcriptions using equal-loudness
+analysis are cached as `<song>_(drums)_BS-Roformer-SW.adtof-plus.mid`. Tsumugi
+caches each finalized transcription as `<song>_(<stem>)_BS-Roformer-SW.tsumugi-<variant>.mid` to
+distinguish different transcription models. The merge uses the piano and drum
+transcriptions with their original Transkun and ADTOF Plus pipeline velocities.
+For guitar, vocals, other, and bass, a separate velocity pass scores finalized
+notes in nonoverlapping eight-second audio windows, using the source stem's
+class ID from the velocity model's metadata. It writes a `.velocity.mid` copy
+of each of those transcriptions for the merge. Updated stem audio invalidates
+its transcription, and updated transcriptions invalidate their velocity cache.
 
 Beat This! tracks beats in the full song with the native DBN decoder's 105–215
 BPM range. SongFormer finds sections on the same timeline.
@@ -441,7 +446,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- beats song.fla
 ```
 
 The command accepts mono or stereo WAV, FLAC, MP3, and Ogg/Vorbis, then downmixes
-and resamples with Rodio. It requires at least 513 samples at 22,050 Hz after
+and resamples with `fixed-resample`. It requires at least 513 samples at 22,050 Hz after
 conversion. The JSON contains `beats` and `downbeats` in seconds from the start
 of the input. Use `--logits` to print JSON with `frame_rate` (50), `beat_logits`,
 and `downbeat_logits`. [Default execution provider order](#onnx-runtime-execution-providers).
@@ -549,8 +554,11 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- \
 
 The CLI resamples to 44.1 kHz, separates the kit with overlapping DrumSep
 windows, and runs ADTOF on each complete mono stem. It applies ADTOF's onset
-peak picker, uses Hann-windowed PCM energy for velocities and hi-hat/cymbal
-classification, and writes one General MIDI percussion track on channel 10.
+peak picker and reproduces Essentia's equal-loudness analysis for velocities
+and hi-hat and cymbal classification. The analysis applies the legacy
+ReplayGain setting, a Yulewalk and Butterworth filter cascade, and a normalized
+Hann window with Stevens' loudness power law. The CLI writes one General MIDI
+percussion track on channel 10.
 The output retains the input timeline, including leading silence. The CLI
 publishes MIDI atomically after a successful transcription.
 
@@ -565,9 +573,11 @@ The CPU parity test uses
 [`bumper_drums.wav`](crates/oscili-process/tests/fixtures/bumper_drums.wav).
 It compares all five blended mono DrumSep waveforms, then feeds the same
 separated PCM to both ADTOF implementations and compares frame activations and
-picked onsets. Set `OSCILI_DRUMSEP_MODEL_DIR` to the upstream checkpoint and
-YAML directory. The Python reference uses uv by default. Set
-`OSCILI_DRUMS_PYTHON` to use an interpreter with the reference script's dependencies.
+picked onsets. It also compares the loudness curve against Essentia and
+requires matching pitches and velocities on the shared onset frames. Set
+`OSCILI_DRUMSEP_MODEL_DIR` to the upstream checkpoint and YAML directory.
+The Python reference uses uv by default. Set `OSCILI_DRUMS_PYTHON` to use an
+interpreter with the reference script's dependencies, including Essentia.
 
 ```sh
 OSCILI_DRUMSEP_ONNX="$PWD/tools/checkpoints/mdx23c-drumsep.onnx" \
@@ -579,24 +589,20 @@ RUSTFLAGS="-Z threads=22" cargo +nightly test --offline -p oscili-process \
 
 ## Export Tsumugi to ONNX
 
-Export the four specialized checkpoints for the full `process` pipeline from
-the pinned Tsumugi submodule. The exporter downloads absent checkpoints.
+Export the four transcription checkpoints for `process` from the pinned
+Tsumugi submodule. The exporter downloads absent checkpoints.
 
 ```sh
-for variant in guitar_v1_5 vocal_harmony_v1_5 other_v1_5 bass_v2; do
-  uv run --project tools/tsumugi --locked --with onnx==1.23.2 --with onnxruntime==1.32.0 \
-    python tools/export_tsumugi_onnx.py --type "$variant" --verify
-done
+uv run --project tools/tsumugi --locked --with onnx==1.23.2 --with onnxruntime==1.32.0 \
+  python tools/export_tsumugi_onnx.py \
+    --type guitar_v1_5 --type vocal_harmony_v1_5 --type other_v1_5 --type bass_v2 --verify
 ```
 
-Each `tools/checkpoints/tsumugi-<variant>.onnx` file transcribes one stereo PCM
-window into note intervals, boundary flags, timing offsets, and instrument scores.
-See [export options and tensor format](tools/README.md#export-tsumugi-to-onnx).
-
-Pass `--velocity-model tools/checkpoints/tsumugi-velocity.onnx` to export a
-combined graph that returns one MIDI velocity per window-local note interval.
-Pass `--stem guitar` to embed the stem class at export time, or supply it as
-an input at inference time. See [combined export and tensor format](tools/README.md#return-velocities-with-note-intervals).
+Each `tools/checkpoints/tsumugi-<variant>.onnx` file returns note intervals,
+boundary flags, timing offsets, and instrument scores for one stereo PCM
+window. See the [transcription tensor format](tools/README.md#export-tsumugi-to-onnx)
+and [export the standalone velocity graph](#export-tsumugi-velocity-prediction-to-onnx)
+for the separate velocity pass.
 
 ## Export Tsumugi velocity prediction to ONNX
 
@@ -659,17 +665,17 @@ Set `OSCILI_SONGFORMER_ONNX` to use another copy of the export. Set
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- transcribe-tsumugi \
-  guitar.flac --model tools/checkpoints/tsumugi-guitar-with-velocity-guitar.onnx --output guitar.mid
+  guitar.flac --model tools/checkpoints/tsumugi-guitar_v1_5.onnx --output guitar.mid
 ```
 
-Select the `default`, `bass`, or `guitar` model through `--model`. The CLI reads
-mono or stereo WAV, FLAC, MP3, and Ogg/Vorbis. It resamples to the model rate,
-stitches overlapping predictions on the source timeline, and atomically writes
-one MIDI track per predicted instrument. If there are more than 15 melodic
-instruments, the MIDI uses additional ports. Use a combined export built with
-`--stem` for the isolated input stem. The library keeps the onset interval's
-predicted velocity when joining notes across windows. Transcription-only
-exports continue to use velocity 100.
+Pass a Tsumugi export through `--model`. The CLI reads mono or stereo WAV,
+FLAC, MP3, and Ogg/Vorbis. It resamples to the model rate, stitches overlapping
+predictions on the source timeline, and atomically writes one MIDI track per
+predicted instrument. If there are more than 15 melodic instruments, the MIDI
+uses additional ports. Transcription-only exports write velocity 100. A
+combined export built with `--stem` predicts velocities for the isolated stem.
+The library keeps the onset interval's predicted velocity when joining notes
+across windows.
 
 Library callers can use `oscili_process::transcribe_tsumugi` with `Audio` and a
 caller-owned ONNX Runtime environment. Use `Tsumugi::load` and
@@ -679,27 +685,25 @@ works with `default-features = false`. `TsumugiTranscription` exposes timed note
 with instrument names and General MIDI programs and writes MIDI to any
 `std::io::Write`.
 
-The CPU parity tests use `bumper_other.wav` for `default`, `bumper_bass.wav`
-for `bass`, and `bumper_guitar.wav` for `guitar`. Each test passes the same
-Rodio-resampled PCM to the combined Rust inference and the pinned upstream
-PyTorch transcription followed by velocity prediction on finalized notes.
-The guitar fixture also runs across window boundaries. The tests compare note
-counts, pitches, slots, and instruments exactly and allow up to 0.25 ms of onset
-or offset error. They allow one MIDI velocity step per note in a single window,
-up to five per note with overlapping windows, and a mean absolute error of at
-most one step.
+The CPU parity tests use the four standalone exports from `process` and the
+pinned upstream PyTorch checkpoints. They feed both implementations the same
+resampled PCM. Use `bumper_guitar.wav` for `guitar_v1_5`, `bumper.wav`
+for `vocal_harmony_v1_5`, `bumper_other.wav` for `other_v1_5`, and
+`bumper_bass.wav` for `bass_v2`. An additional guitar case exercises overlapping
+windows. The tests
+compare note counts, pitches, slots, and instrument names and programs exactly
+and allow up to 0.25 ms of onset or offset error.
 
 ```sh
 RUSTFLAGS="-Z threads=22" cargo +nightly test -p oscili-process --no-default-features --lib \
   tsumugi::tests::matches_upstream_ -- --ignored --nocapture --test-threads=1
 ```
 
-Use the eight-second [combined exports](tools/README.md#return-velocities-with-note-intervals)
-for `default` with `--stem other`, `bass` with `--stem bass`, and `guitar` with
-`--stem guitar`. Put them under `tools/checkpoints` or set
-`OSCILI_TSUMUGI_ONNX_DIR` to their directory. The reference uses both cached
-checkpoint types and the synced uv environment in `tools/tsumugi`. Set
-`OSCILI_TSUMUGI_PYTHON` to use an existing Python interpreter from that environment.
+Put the eight-second [standalone exports](#export-tsumugi-to-onnx) under
+`tools/checkpoints` or set `OSCILI_TSUMUGI_ONNX_DIR` to their directory. The
+reference uses the cached transcription checkpoints and the synced uv
+environment in `tools/tsumugi`. Set `OSCILI_TSUMUGI_PYTHON` to use an existing
+Python interpreter from that environment.
 
 ## Predict MIDI velocities with ONNX Runtime
 
@@ -724,13 +728,13 @@ multiple stems, `load_cpu` for CPU-only inference, or `from_session` for a
 caller-configured session. These APIs work with `default-features = false`.
 
 The implementation uses the MIDI tempo map or SMPTE clock and the model's
-nonoverlapping eight-second windows. It resamples to the model rate with Rodio,
+nonoverlapping eight-second windows. It resamples to the model rate with `fixed-resample`,
 duplicates mono, and zero-pads short windows only when needed to reach the
 model's minimum CQT input length.
 
-The CPU parity tests generate MIDI with the Tsumugi `default`, `bass`, and
-`guitar` models using the corresponding Bumper stems. Each test sends the same
-Rodio-resampled PCM and MIDI to native inference and upstream PyTorch. The
+The CPU parity tests generate MIDI with the same four standalone Tsumugi
+transcription models and Bumper fixtures. Each test sends the same
+resampled PCM and MIDI to native inference and upstream PyTorch. The
 guitar fixture is repeated at the eight-second boundary to put notes in a full
 window and a short tail. The tests require exact agreement on MIDI velocities
 and verify that all other MIDI bytes match the input template.
@@ -756,7 +760,7 @@ RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-process -- transcribe \
 ```
 
 The CLI accepts WAV, FLAC, MP3, and Ogg/Vorbis. It resamples to the model rate
-with Rodio, decodes overlapping chunks, and writes piano notes and pedal changes
+with `fixed-resample`, decodes overlapping chunks, and writes piano notes and pedal changes
 at their original song times. The destination is replaced atomically after
 successful inference and MIDI serialization. Transcription and separation
 share the same [execution provider order](#onnx-runtime-execution-providers).

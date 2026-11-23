@@ -1,4 +1,5 @@
 mod drumsep;
+mod loudness;
 mod midi;
 mod onsets;
 
@@ -15,6 +16,7 @@ use crate::{
 use drumsep::{DrumSepModel, STEMS};
 
 const SAMPLE_RATE: u32 = 44_100;
+const HOP: usize = 441;
 
 /// A percussion note on the original audio timeline.
 #[derive(Clone, Copy, Debug, PartialEq)]

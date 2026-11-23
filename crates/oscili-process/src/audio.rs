@@ -1,13 +1,14 @@
-use std::{
-    borrow::Cow,
-    fs::File,
-    io::BufReader,
-    num::{NonZeroU16, NonZeroU32},
-    path::Path,
-    time::Duration,
-};
+use std::{borrow::Cow, fs::File, io::BufReader, num::NonZeroU32, path::Path};
 
-use rodio::{Decoder, Source, source::UniformSourceIterator};
+use fixed_resample::{
+    LastPacketInfo, PacketResampler, Sequential,
+    audioadapter_buffers::direct::{InterleavedSlice, SequentialSliceOfVecs},
+    rubato::{
+        Fft, FixedSync, WindowFunction,
+        audioadapter::{Adapter, AdapterMut},
+    },
+};
+use rodio::{Decoder, Source};
 
 use crate::Error;
 
@@ -154,17 +155,15 @@ pub(crate) fn resample(
     target_rate: u32,
     target_frames: Option<usize>,
 ) -> Result<Vec<f32>, Error> {
-    let channels =
-        NonZeroU16::new(channels).ok_or(Error::InvalidAudio("channel count must be positive"))?;
     let source_rate =
         NonZeroU32::new(source_rate).ok_or(Error::InvalidAudio("sample rate must be positive"))?;
     let target_rate =
         NonZeroU32::new(target_rate).ok_or(Error::InvalidAudio("sample rate must be positive"))?;
-    let samples_per_frame = usize::from(channels.get());
-    if samples.is_empty() || !samples.len().is_multiple_of(samples_per_frame) {
+    let channels = usize::from(channels);
+    if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
         return Err(Error::InvalidAudio("expected complete sample frames"));
     }
-    let input_frames = samples.len() / samples_per_frame;
+    let input_frames = samples.len() / channels;
     let target_frames = match target_frames {
         Some(frames) => frames,
         None => {
@@ -175,64 +174,122 @@ pub(crate) fn resample(
         }
     };
     let capacity = target_frames
-        .checked_mul(samples_per_frame)
+        .checked_mul(channels)
         .ok_or(Error::AudioTooLarge)?;
 
-    // Rodio 0.22 multiplies the reduced source rate by the phase in u32.
-    let divisor = gcd::binary_nonzero_u32(source_rate, target_rate).get();
-    let from = source_rate.get() / divisor;
-    let to = target_rate.get() / divisor;
-    let last_phase = (target_frames.saturating_sub(1) as u64).min(u64::from(to - 1));
-    if u64::from(from) * last_phase > u64::from(u32::MAX) {
-        return Err(Error::Resample(format!(
-            "Rodio cannot safely convert {source_rate} Hz to {target_rate} Hz"
-        )));
-    }
-
-    let mut output = Vec::new();
-    output.try_reserve_exact(capacity)?;
-    // Repeat the final frame for interpolation lookahead and round-trip length correction.
-    let last_frame = &samples[samples.len() - samples_per_frame..];
-    let input = PcmSource {
-        samples: samples.iter().chain(last_frame.iter().cycle()).copied(),
-        channels,
-        sample_rate: source_rate,
-    };
-    output.extend(UniformSourceIterator::new(input, channels, target_rate).take(capacity));
+    let mut output = zeroed_samples(capacity)?;
+    let input = InterleavedSlice::new(samples, channels, input_frames)
+        .expect("input contains complete frames");
+    let mut destination = InterleavedSlice::new_mut(&mut output, channels, target_frames)
+        .expect("output allocated for complete frames");
+    resample_pcm(&input, &mut destination, source_rate, target_rate)?;
     Ok(output)
 }
 
-struct PcmSource<I> {
-    samples: I,
-    channels: NonZeroU16,
-    sample_rate: NonZeroU32,
+/// Resample planar PCM to a specified frame count while preserving channel order and alignment.
+pub fn resample_planar(
+    samples: &[Vec<f32>],
+    source_rate: NonZeroU32,
+    target_rate: NonZeroU32,
+    target_frames: usize,
+) -> Result<Vec<Vec<f32>>, Error> {
+    let channels = samples.len();
+    let frames = samples.first().map_or(0, Vec::len);
+    if frames == 0
+        || samples
+            .iter()
+            .any(|channel| channel.len() != frames || channel.iter().any(|v| !v.is_finite()))
+    {
+        return Err(Error::InvalidAudio(
+            "expected finite PCM with equal channel lengths",
+        ));
+    }
+    let input = SequentialSliceOfVecs::new(samples, channels, frames)
+        .expect("input channels contain complete frames");
+    let mut output = (0..channels)
+        .map(|_| zeroed_samples(target_frames))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut destination = SequentialSliceOfVecs::new_mut(&mut output, channels, target_frames)
+        .expect("output channels allocated for complete frames");
+    resample_pcm(&input, &mut destination, source_rate, target_rate)?;
+    Ok(output)
 }
 
-impl<I: Iterator<Item = f32>> Iterator for PcmSource<I> {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        self.samples.next()
+fn resample_pcm(
+    input: &dyn Adapter<f32>,
+    output: &mut dyn AdapterMut<f32>,
+    source_rate: NonZeroU32,
+    target_rate: NonZeroU32,
+) -> Result<(), Error> {
+    let frames = output.frames();
+    if frames == 0 {
+        return Ok(());
     }
-}
-
-impl<I: Iterator<Item = f32>> Source for PcmSource<I> {
-    fn current_span_len(&self) -> Option<usize> {
-        // The format is constant, so Rodio can keep one phase for the entire track.
-        None
+    if source_rate == target_rate {
+        let copied = frames.min(input.frames());
+        output.copy_from_other(input, 0, 0, copied);
+        for channel in 0..input.channels() {
+            let last = input.read_sample(channel, copied - 1).unwrap();
+            for frame in copied..frames {
+                output.write_sample(channel, frame, &last);
+            }
+        }
+        return Ok(());
     }
 
-    fn channels(&self) -> NonZeroU16 {
-        self.channels
+    // SoXR HQ is linear phase with a passband through about 91.4% of the lower
+    // Nyquist frequency. A 320-frame Blackman-Harris-squared FFT block at the
+    // lower rate gives a similar transition band in Rubato.
+    const LOWER_RATE_BLOCK_FRAMES: u64 = 320;
+    const MAX_FFT_FRAMES: u64 = 1 << 20;
+    let divisor = gcd::binary_nonzero_u32(source_rate, target_rate).get();
+    let input_unit = u64::from(source_rate.get() / divisor);
+    let output_unit = u64::from(target_rate.get() / divisor);
+    let lower_unit = input_unit.min(output_unit);
+    let max_units = MAX_FFT_FRAMES / input_unit.max(output_unit) / 2;
+    if max_units == 0 {
+        return Err(Error::Resample(format!(
+            "FFT block is too large for {source_rate} Hz to {target_rate} Hz"
+        )));
     }
+    // Use even FFT lengths so the group delay is an exact number of output frames.
+    let units =
+        ((LOWER_RATE_BLOCK_FRAMES / 2 + lower_unit / 2) / lower_unit).clamp(1, max_units) * 2;
+    let fft = Fft::new_custom(
+        input_unit as usize,
+        output_unit as usize,
+        (input_unit * units) as usize,
+        1,
+        input.channels(),
+        WindowFunction::BlackmanHarris2,
+        FixedSync::Both,
+    )
+    .map_err(|error| Error::Resample(error.to_string()))?;
 
-    fn sample_rate(&self) -> NonZeroU32 {
-        self.sample_rate
+    // Sequential packets let fixed-resample trim the filter delay before copying
+    // into either storage layout. Flush at EOF and retain the caller's frame count.
+    let mut resampler = PacketResampler::<f32, Sequential<f32>>::from_custom(Box::new(fft));
+    let mut written = 0;
+    resampler.process(
+        input,
+        None,
+        None,
+        |packet, packet_frames| {
+            let take = packet_frames.min(frames - written);
+            output.copy_from_other(packet, 0, written, take);
+            written += take;
+        },
+        Some(LastPacketInfo {
+            desired_output_frames: Some(frames as u64),
+        }),
+        true,
+    );
+    if written != frames {
+        return Err(Error::Resample(
+            "resampler returned an incomplete buffer".into(),
+        ));
     }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -274,20 +331,40 @@ mod tests {
     }
 
     #[test]
-    fn resampling_keeps_short_mono_clips_and_restores_the_requested_tail() {
+    fn resampling_keeps_short_clips_and_restores_the_requested_tail() {
         let converted = resample(&[1.5], 1, 192_000, 44_100, None).unwrap();
-        assert_eq!(converted, [1.5]);
+        assert_eq!(converted.len(), 1);
+        assert!(converted[0].is_finite() && converted[0] > 0.0);
 
         let stereo = [0.75, -0.5].repeat(6);
         let converted = resample(&stereo, 2, 192_000, 44_100, None).unwrap();
-        assert_eq!(converted, [0.75, -0.5]);
+        assert_eq!(converted.len(), 2);
         let restored = resample(&converted, 2, 44_100, 192_000, Some(6)).unwrap();
-        assert_eq!(restored, stereo);
+        assert_eq!(restored.len(), stereo.len());
+        for &[left, right] in restored.as_chunks::<2>().0 {
+            assert!((right + left * (2.0 / 3.0)).abs() < 1e-6);
+        }
     }
 
     #[test]
-    fn resampling_rejects_rates_that_would_overflow_rodio() {
-        let error = resample(&[0.0; 96_001], 1, 96_001, 48_000, None).unwrap_err();
+    fn resampling_rejects_oversized_fft_blocks() {
+        let error = resample(&[1.0], 1, u32::MAX, 48_000, None).unwrap_err();
         assert!(matches!(error, Error::Resample(_)));
+    }
+
+    #[test]
+    fn resampling_preserves_passband_and_rejects_aliasing() {
+        let make_tone = |hz: f64| {
+            (0..44_100)
+                .map(|n| (std::f64::consts::TAU * hz * f64::from(n) / 44_100.0).sin() as f32)
+                .collect::<Vec<_>>()
+        };
+        let expected = make_tone(1_000.0);
+        let passband = resample(&expected, 1, 44_100, 22_050, None).unwrap();
+        let stopband = resample(&make_tone(15_000.0), 1, 44_100, 22_050, None).unwrap();
+        for n in 512..passband.len() - 512 {
+            assert!((passband[n] - expected[2 * n]).abs() < 1e-4);
+            assert!(stopband[n].abs() < 1e-4);
+        }
     }
 }

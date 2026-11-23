@@ -33,9 +33,10 @@ user-facing documentation. Keep both documents aligned when changing behavior.
   decoder, PCM source or consumed-sample counter. Use `AudioSink::position()`
   as the cursor, converting sink-time seconds to original source-song seconds
   through the current speed and rate/seek anchors. Bevy/Rodio handles device
-  rate/channel conversion. Offline decoding and rate conversion also call
-  Rodio, using the same 0.22 version as Bevy. Do not add direct `symphonia`
-  or `fixed-resample` dependencies; Symphonia is Rodio's internal backend.
+  rate/channel conversion. Offline decoding calls Rodio 0.22, using its
+  internal Symphonia backend. Do not add a direct `symphonia` dependency.
+  Offline rate conversion uses `fixed-resample`
+  with a delay-compensated linear-phase FFT filter tuned toward SoXR HQ.
   Consult APIs/examples for the locked Bevy version.
 - Use the normal native Bevy platform toolchain (Xcode Command Line Tools on
   macOS). Python is used by the offline model exporters, reference tools and dance
@@ -92,7 +93,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/audio_decode.rs` | Offline Rodio PCM decoding and rate conversion for video export |
+| `src/audio_decode.rs` | Offline PCM decoding and rate conversion for video export |
 | `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
 | `src/export.rs`, `src/export/` | Offline CLI frame stepping, offscreen HDR capture, GPU H.264, FDK AAC and MP4 muxing |
 | `src/export/options.rs` | CLI encoder controls, supported AAC rates and video-option validation |
@@ -234,10 +235,10 @@ game's `text::tests` filter and Q/T controls do not apply here.
   validation with `MESA_VK_DEVICE_SELECT=10de:28a0!`
   and `ANV_DEBUG=video-decode,video-encode` per the user's instruction.
   Rodio decodes mono/stereo PCM, retaining AAC-supported source sample rates
-  and converting unsupported rates to 48 kHz with `UniformSourceIterator` unless
-  `--audio-sample-rate` explicitly selects another supported rate. Preserve
-  source alignment and rounded frame counts; convert each channel independently.
-  This converter uses linear interpolation, replacing the former sinc filter.
+  and converting unsupported rates to 48 kHz with the shared `fixed-resample`
+  path unless `--audio-sample-rate` explicitly selects another supported rate.
+  Preserve source alignment and rounded frame counts, with each channel
+  filtered independently.
   Encode AAC-LC with `fdk-aac`; its bundled
   native library needs a C/C++ compiler. The safe wrapper lacks EOF/flush: feed
   zero padding until output covers the original samples plus reported delay.
@@ -262,8 +263,8 @@ game's `text::tests` filter and Q/T controls do not apply here.
   `oscili-bevy process --help` lists the shared commands.
   Share one indicatif `MultiProgress` on stderr for overall pipeline progress
   and model tasks. Advance the overall bar after each completed step, including
-  cache hits. Treat each instrument stem and its velocity prediction as one
-  overall step. Use a `ProgressReporter` for all inference, with known chunk or
+  cache hits. Count each instrument stem's transcription as one overall step.
+  Use a `ProgressReporter` for all inference, with known chunk or
   window counts for bars and no length for spinners. Clear unfinished tasks on
   failure and keep provider diagnostics on stderr. Library callers can use
   `NoProgress` without enabling the `indicatif` or `cli` features.
@@ -288,9 +289,14 @@ game's `text::tests` filter and Q/T controls do not apply here.
   Piano source channels are remapped onto distinct melodic channels; more
   than 15 melodic channels is an explicit merge error. Preserve source velocities.
   Reuse current stem and transcription caches. Serialize new stems as float32
-  WAV and recognize cached stems in the song's original format. Keep raw MIDI
-  and velocity MIDI separate, with downstream caches refreshed when their
-  source files are newer. Serialize cache updates within a song directory and
+  WAV and recognize cached stems in the song's original format. Cache piano
+  as `.mid` and drums as `.adtof-plus.mid` for equal-loudness analysis. Cache
+  finalized Tsumugi transcriptions as `.tsumugi-<variant>.mid`. Merge the piano and drum caches with their
+  Transkun and ADTOF Plus pipeline velocities. Cache velocity predictions for
+  guitar, vocals, other, and bass by replacing the final `.mid` with
+  `.velocity.mid`. Refresh transcriptions when their stem audio is newer
+  and refresh velocity caches when their transcription changes.
+  Serialize cache updates within a song directory and
   publish each file atomically. Run native Beat This! on the copied full song
   with the default DBN options. Build a standard
   MIDI tempo map from adjacent beat intervals at PPQ 1920, replacing source tempos.
@@ -375,7 +381,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   `BeatThis::track`, and `BeatLogits::decode` with `BeatDbnOptions`. Raw inference
   uses `infer_beats` and `BeatThis::infer`. Use the caller-owned ONNX Runtime
   environment and shared provider order. Validate `final0` metadata and float
-  tensor shapes, downmix and resample with Rodio, and require at least 513 samples
+  tensor shapes, downmix and resample with `fixed-resample`, and require at least 513 samples
   at 22,050 Hz. Pass the full waveform through the graph's built-in windowing.
   Decode the 50 Hz logits on CPU following Beat This! and madmom. Keep candidate
   meters 3 and 4, 105–215 BPM, transition lambda 100, observation lambda 16,
@@ -431,15 +437,22 @@ game's `text::tests` filter and Q/T controls do not apply here.
   once with Rodio, duplicate mono for DrumSep, and use the configured overlap,
   reflected track borders and tail padding. Blend and downmix the component
   stems before full-stem ADTOF inference. Pick onsets with the upstream 100 Hz
-  threshold and local-maximum rules. Use native Hann-windowed PCM energy for
-  velocities and hi-hat/cymbal sustain checks. Preserve the original timeline
+  threshold and local-maximum rules. For velocities and hi-hat/cymbal
+  sustain, reproduce Essentia on the mono stem at 44.1 kHz. Apply
+  `EqloudLoader(replayGain=-3)` gain and clipping to the analysis signal,
+  then cascade a 10th-order Yulewalk filter and a second-order Butterworth
+  high-pass. Use symmetric normalized 1,024-sample Hann windows at a
+  441-sample hop from time zero, pad the final frame, and convert Stevens'
+  energy-to-the-power-of-0.67 loudness to dB. Preserve the original timeline
   and clip notes to the input duration. Write one General MIDI percussion
   track on zero-based MIDI channel 9. The CLI protects all inputs and
   publishes MIDI atomically.
 - `tools/export_tsumugi_onnx.py --type TYPE` uses the pinned Tsumugi project's
   locked uv environment with ONNX and ONNX Runtime overlays. Official V1
   variants use upstream names and cache checkpoints in `tools/tsumugi/checkpoints`.
-  The single-file FP32 opset 17 export defaults to `tools/checkpoints/tsumugi-TYPE.onnx`
+  Repeat `--type` to export several variants in one run. Custom checkpoints and
+  output paths apply to single-variant exports. The single-file FP32 opset 17
+  export defaults to `tools/checkpoints/tsumugi-TYPE.onnx`
   and takes one fixed-size stereo PCM window, a valid sample count, and per-track
   start frames. Retain the harmonic CQT, Semi-CRF Viterbi decode, boundary flags,
   timing refinements and instrument logits. `--velocity-model FILE` combines
@@ -480,7 +493,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   `analyze_song_sections` and `SongFormer::load` with the shared ONNX Runtime
   provider order. Use `SongFormer::analyze` to reuse the session, `load_cpu`
   to select CPU, or `from_session` to supply a configured session. Downmix and
-  resample with the shared Rodio audio path, validate the model metadata and
+  resample with the shared `fixed-resample` path, validate the model metadata and
   dynamic float tensors, then assemble logits at the upstream frame offsets.
   Average overlapping class logits and use the latest boundary logits. Retain
   upstream peak picking, section labels, and edge rules. Preserve time zero
@@ -521,7 +534,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   a caller-owned ONNX Runtime environment. Expose `load_cpu` for CPU-only
   callers and `from_session` for applications that configure their own providers.
   Validate the exported metadata and I/O shapes. Resample to the model rate
-  with Rodio's `UniformSourceIterator` and retain mono/stereo channels.
+  with `fixed-resample` and retain mono/stereo channels.
   Follow upstream chunk padding, hop alignment, per-pitch Viterbi start frames,
   and boundary stitching. If a custom export is too short for the configured
   segment hop, use a hop-aligned half-chunk step.
@@ -532,7 +545,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   oscili-process -- SONG --model MODEL.onnx --output-dir DIR`. `BsRoformer`
   validates the exported graph's tensor shapes and metadata.
   `load_cpu` pins the Python parity test to CPU. `Audio` carries interleaved
-  finite mono or stereo PCM. Decode with Rodio and use `UniformSourceIterator`
+  finite mono or stereo PCM. Decode with Rodio and use `fixed-resample`
   to convert the complete track to 44.1 kHz. Duplicate mono and average the
   output channels for mono stems. Use a half-chunk hop and blend with Hamming
   weights, aligning the last window to the end and padding tracks shorter than
@@ -551,12 +564,16 @@ game's `text::tests` filter and Q/T controls do not apply here.
   chunk and reuse the replacement session. Validate the model metadata and
   tensor shapes on replacement. Caller-supplied sessions and `load_cpu` retain
   their explicit provider selection.
-- The native pipeline uses Transkun for piano, MDX23C DrumSep and ADTOF
-  for drums, and Tsumugi's `guitar_v1_5`, `vocal_harmony_v1_5`, `other_v1_5`,
-  and `bass_v2` variants for the matching stems. Reuse the native Tsumugi
-  velocity session for those four stem audio and MIDI pairs. Preserve
-  piano and drum transcription velocities. Validate MIDI before publishing
-  it to the cache.
+- The native pipeline uses Transkun for piano and MDX23C DrumSep with ADTOF
+  for drums. Use the transcription-only `tsumugi-guitar_v1_5.onnx`,
+  `tsumugi-vocal_harmony_v1_5.onnx`, `tsumugi-other_v1_5.onnx`, and
+  `tsumugi-bass_v2.onnx` for guitar, vocals, other, and bass, respectively.
+  Keep Transkun's piano
+  velocities and the velocities from the ADTOF Plus drum pipeline. For the
+  four Tsumugi transcriptions, predict velocities after finalizing the notes
+  with a shared `tsumugi-velocity.onnx` session and resolve the source stem's
+  class ID from its metadata. Merge the velocity-adjusted MIDI for those stems.
+  Validate MIDI before publishing it to the cache.
 - Tsumugi is pinned at `eba1c7d05e4d6a53cc4e8916d742d9623a3fdc38`.
   Keep the gitlink, upstream sources, dependencies and lockfile unchanged.
   Use its Python environment for model exports and parity tools. The
@@ -1443,7 +1460,9 @@ the same separated mono PCM for ADTOF. Use upstream DrumSep with one window
 per batch to match the export. Require equal stem lengths and at most
 `1e-4` peak and `1e-3` relative RMS error per stem. Compare every ADTOF
 activation with absolute tolerance `2e-5` and relative tolerance `1e-4`,
-and compare the retained onset frames exactly.
+and compare the retained onset frames exactly. Compare the loudness curve
+against Essentia on the same mono PCM within `1e-3` dB and compare all
+assigned drum pitches and velocities exactly.
 
 `OSCILI_TRANSKUN_ONNX` points to a local Transkun export for the ignored
 `transcription::tests::transcribes_silence_with_no_events` test. It exercises
@@ -1455,21 +1474,19 @@ Python helper calls the bundled V2 model's whole-song `transcribe` method
 on the same PCM used by the Rust library. The test compares counts, pitches,
 pedal IDs, and velocities exactly and bounds timing error at 0.25 ms.
 
-The ignored Tsumugi parity tests under `tsumugi::tests` use `bumper_other.wav`,
-`bumper_bass.wav`, and `bumper_guitar.wav` with the `default`, `bass`, and `guitar`
-combined exports. Repeat the guitar fixture at eight seconds to exercise
-overlapping native windows and the second upstream velocity window. Feed the
-same Rodio-resampled PCM to the library and pinned upstream PyTorch transcription
-followed by velocity prediction on finalized notes. Compare note counts, pitches,
-slots and instrument classes/programs exactly, bound onset/offset errors at
-0.25 ms and require a mean absolute velocity error at most one MIDI step.
-Allow per-note differences of one step in a single window or five across
-overlapping windows. Run the [README command](README.md#transcribe-with-tsumugi-and-onnx-runtime)
-with the combined exports and cached transcription and velocity checkpoints.
+The ignored Tsumugi parity tests under `tsumugi::tests` use the `guitar_v1_5`,
+`vocal_harmony_v1_5`, `other_v1_5`, and `bass_v2` transcription-only exports with
+`bumper_guitar.wav`, `bumper.wav`, `bumper_other.wav`, and `bumper_bass.wav`
+respectively. Repeat the guitar fixture at eight seconds to exercise
+overlapping windows. Feed the same resampled PCM to native CPU inference
+and the pinned upstream PyTorch reference. Compare note counts, pitches, slots,
+and instrument classes and programs exactly. Bound onset and offset errors at
+0.25 ms. Run the [README command](README.md#transcribe-with-tsumugi-and-onnx-runtime)
+with the standalone exports and cached transcription checkpoints.
 
 The ignored `tsumugi_velocity::tests::matches_upstream_` tests generate the
-template MIDI from the same three Tsumugi transcription models and fixtures.
-Feed the same Rodio-resampled PCM and template MIDI to native CPU inference
+template MIDI from the same four Tsumugi transcription models and fixtures.
+Feed the same resampled PCM and template MIDI to native CPU inference
 and the pinned upstream `best_velocity_model.pth` in PyTorch. Repeat the guitar
 fixture at the eight-second boundary to cover both windows with notes. Compare
 every rounded Note On velocity exactly and check all other bytes against the

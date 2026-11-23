@@ -167,14 +167,16 @@ for the command.
 
 ```sh
 uv run --project tools/tsumugi --locked --with onnx==1.23.2 --with onnxruntime==1.32.0 \
-  python tools/export_tsumugi_onnx.py --type default --verify
+  python tools/export_tsumugi_onnx.py \
+    --type guitar_v1_5 --type vocal_harmony_v1_5 --type other_v1_5 --type bass_v2 --verify
 ```
 
-`--type` uses the upstream V1 checkpoint names, including `default`, `bass`,
-`guitar`, `bass_v2`, and `guitar_v1_5`. The exporter uses cached weights in
-`tools/tsumugi/checkpoints` and downloads missing official weights from Hugging
-Face. Pass `--checkpoint` to use a local V1 checkpoint. The output defaults to
-`tools/checkpoints/tsumugi-<type>.onnx`. Use `--output` to choose another file.
+Repeat `--type` to export several upstream V1 variants in one run. Without a
+`--type` argument, the exporter selects `default`. The exporter uses cached
+weights in `tools/tsumugi/checkpoints` and downloads missing official weights
+from Hugging Face. Transcription-only files default to
+`tools/checkpoints/tsumugi-<type>.onnx`. For a single variant, `--checkpoint`
+selects a local V1 checkpoint and `--output` selects another destination.
 The exporter checks the graph before publishing it. `--verify` also compares
 ONNX Runtime CPU results against upstream PyTorch for a full window, a padded
 window with forced start frames, and an empty window.
@@ -385,7 +387,7 @@ upstream thresholds `[0.22, 0.24, 0.32, 0.22, 0.30]`.
 
 Run inference on each full stem to preserve the bidirectional network's context.
 The caller handles file decoding, resampling, kit and stem separation, onset
-peak picking, energy-based velocities, hi-hat and cymbal classification, and
-MIDI assembly. See [ADTOF Plus](https://github.com/xavriley/adtof_plus_drum_transcription)
+peak picking, Essentia-style equal-loudness analysis for velocities and
+hi-hat and cymbal classification, and MIDI assembly. See [ADTOF Plus](https://github.com/xavriley/adtof_plus_drum_transcription)
 and [ADTOF PyTorch's peak picker](https://github.com/xavriley/ADTOF-pytorch/blob/85c192e78f716ea0b111cc8a5ee4a8f6a3a4f8a9/src/adtof_pytorch/post_processing.py).
 Run both exports together with [`oscili-process transcribe-drums`](../README.md#transcribe-drums-with-onnx-runtime).

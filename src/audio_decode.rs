@@ -1,13 +1,14 @@
-//! Offline PCM decoding and sample-rate conversion through Rodio.
+//! Offline PCM decoding and sample-rate conversion for video export.
 
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
-    num::{NonZeroU16, NonZeroU32},
+    num::NonZeroU32,
     path::Path,
 };
 
-use rodio::{Decoder, Source, buffer::SamplesBuffer, source::UniformSourceIterator};
+use oscili_process::resample_planar;
+use rodio::{Decoder, Source};
 
 const MAX_DECODED_BYTES: usize = 1_000_000_000;
 
@@ -32,12 +33,8 @@ impl DecodedAudio {
             return Ok(self);
         }
         let frames = self.data.first().map_or(0, Vec::len);
-        if frames == 0
-            || self.data.iter().any(|channel| {
-                channel.len() != frames || channel.iter().any(|sample| !sample.is_finite())
-            })
-        {
-            return Err("Cannot resample empty, nonfinite or inconsistent audio channels".into());
+        if frames == 0 {
+            return Err("Cannot resample empty audio".into());
         }
         let output_frames = (frames as u128 * u128::from(sample_rate.get())
             + u128::from(self.sample_rate.get()) / 2)
@@ -46,38 +43,13 @@ impl DecodedAudio {
         if output_frames == 0 || output_frames > max_frames as u128 {
             return Err("Resampled audio is empty or exceeds the 1 GB PCM limit".into());
         }
-        let output_frames = output_frames as usize;
-        // Rodio 0.22's converter multiplies reduced rate and phase in u32.
-        // Reject unusual ratios that would overflow before entering the iterator.
-        let (mut divisor, mut remainder) = (self.sample_rate.get(), sample_rate.get());
-        while remainder != 0 {
-            (divisor, remainder) = (remainder, divisor % remainder);
-        }
-        let from = self.sample_rate.get() / divisor;
-        let to = sample_rate.get() / divisor;
-        let last_phase = (output_frames as u64 - 1).min(u64::from(to - 1));
-        if u64::from(from) * last_phase > u64::from(u32::MAX) {
-            return Err(format!(
-                "Rodio cannot safely convert {} Hz to {} Hz",
-                self.sample_rate, sample_rate
-            ));
-        }
-        self.data = self
-            .data
-            .into_iter()
-            .map(|mut channel| {
-                // Supply interpolation lookahead, then trim to the rounded source
-                // duration so short tails neither disappear nor add playback time.
-                channel.push(channel[frames - 1]);
-                let source = SamplesBuffer::new(NonZeroU16::MIN, self.sample_rate, channel);
-                // Normalize spans without converting first: otherwise Rodio resets
-                // its interpolation phase every 32768 input samples.
-                let source = UniformSourceIterator::new(source, NonZeroU16::MIN, self.sample_rate);
-                UniformSourceIterator::new(source, NonZeroU16::MIN, sample_rate)
-                    .take(output_frames)
-                    .collect()
-            })
-            .collect();
+        self.data = resample_planar(
+            &self.data,
+            self.sample_rate,
+            sample_rate,
+            output_frames as usize,
+        )
+        .map_err(|error| error.to_string())?;
         self.sample_rate = sample_rate;
         Ok(self)
     }
@@ -310,7 +282,6 @@ mod tests {
             (48000, 96000, 1),
         ] {
             let mut data = vec![vec![0.0; frames]; 2];
-            // Align the impulse to integer-ratio downsampling so it is retained.
             let impulse = frames / 2 / 4 * 4;
             data[0][impulse] = 1.0;
             data[1][impulse] = -0.5;
@@ -344,7 +315,7 @@ mod tests {
     #[test]
     fn resampling_retains_short_tails_unclipped_gain_and_channel_separation() {
         for (from, to) in [(96000, 48000), (44100, 48000), (48000, 44100)] {
-            for frames in [1, 2, 137] {
+            for frames in [1, 2, 137, 1_025] {
                 let audio = DecodedAudio::new(
                     vec![vec![1.5; frames], vec![-2.0; frames]],
                     NonZeroU32::new(from).unwrap(),
@@ -352,25 +323,33 @@ mod tests {
                 .resample(NonZeroU32::new(to).unwrap())
                 .unwrap();
                 let expected = (frames as f64 * f64::from(to) / f64::from(from)).round() as usize;
-                for (channel, gain) in audio.data.iter().zip([1.5, -2.0]) {
-                    assert_eq!(channel.len(), expected);
-                    assert!(channel.iter().all(|sample| (sample - gain).abs() < 1e-6));
+                let [left, right] = audio.data.as_slice() else {
+                    panic!("expected stereo output");
+                };
+                assert_eq!(left.len(), expected);
+                assert_eq!(right.len(), expected);
+                for (&l, &r) in left.iter().zip(right) {
+                    assert!(l.is_finite());
+                    assert!((r + l * (4.0 / 3.0)).abs() < 1e-5);
+                }
+                if frames == 1_025 {
+                    assert!((left[expected / 2] - 1.5).abs() < 1e-5);
+                    assert!((right[expected / 2] + 2.0).abs() < 1e-5);
                 }
             }
         }
     }
 
     #[test]
-    fn resampling_rejects_unsafe_output_sizes_and_converter_arithmetic() {
+    fn resampling_checks_size_and_accepts_coprime_rates() {
         let error = DecodedAudio::new(vec![vec![0.5]], NonZeroU32::MIN)
             .resample(NonZeroU32::MAX)
             .err()
             .unwrap();
         assert!(error.contains("1 GB"));
-        let error = DecodedAudio::new(vec![vec![0.5; 96001]], NonZeroU32::new(96001).unwrap())
-            .resample(NonZeroU32::new(48000).unwrap())
-            .err()
+        let audio = DecodedAudio::new(vec![vec![0.5; 96_001]], NonZeroU32::new(96_001).unwrap())
+            .resample(NonZeroU32::new(48_000).unwrap())
             .unwrap();
-        assert!(error.contains("cannot safely convert"));
+        assert_eq!(audio.data[0].len(), 48_000);
     }
 }

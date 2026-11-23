@@ -19,7 +19,7 @@ mod transcription;
 mod tsumugi;
 mod tsumugi_velocity;
 
-pub use audio::Audio;
+pub use audio::{Audio, resample_planar};
 pub use beat_this::{BeatDbnOptions, BeatLogits, BeatThis, BeatTimes, infer_beats, track_beats};
 pub use drums::{DrumNote, DrumTranscriber, DrumTranscription, transcribe_drums};
 pub use error::Error;

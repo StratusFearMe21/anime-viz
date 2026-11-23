@@ -13,7 +13,7 @@ use super::*;
 use crate::{NoProgress, progress::tests::RecordingProgress};
 
 #[test]
-#[ignore = "requires both ONNX exports, the DrumSep checkpoint and upstream Python models"]
+#[ignore = "requires both ONNX exports, the DrumSep checkpoint, upstream Python models and Essentia"]
 fn matches_upstream_drum_models_on_bumper() -> Result<(), Box<dyn std::error::Error>> {
     let drumsep = env::var_os("OSCILI_DRUMSEP_ONNX").ok_or("set OSCILI_DRUMSEP_ONNX")?;
     let adtof = env::var_os("OSCILI_ADTOF_ONNX").ok_or("set OSCILI_ADTOF_ONNX")?;
@@ -72,10 +72,28 @@ fn matches_upstream_drum_models_on_bumper() -> Result<(), Box<dyn std::error::Er
 
     let peaks: HashMap<String, [Vec<usize>; STEMS.len()]> =
         serde_json::from_slice(&fs::read(work.path().join("peaks.json"))?)?;
+    let reference_notes: HashMap<String, Vec<(usize, u8, u8)>> =
+        serde_json::from_slice(&fs::read(work.path().join("notes.json"))?)?;
     let mut hit_count = 0;
+    let mut note_count = 0;
+    let mut pitch_differences = 0;
+    let mut velocity_differences = 0;
+    let mut total_velocity_error = 0;
+    let mut max_velocity_error = 0;
     for (index, (name, pcm)) in STEMS.into_iter().zip(stems).enumerate() {
         let reference = read_pcm(&work.path().join(format!("reference_{name}.f32")))?;
         compare_stem(name, &pcm, &reference);
+
+        let reference = read_pcm(&work.path().join(format!("{name}_loudness.f32")))?;
+        let levels = loudness::frame_decibels(&pcm);
+        assert_eq!(levels.len(), reference.len(), "{name} Essentia frame count");
+        let max_error = levels
+            .iter()
+            .zip(reference)
+            .map(|(&actual, expected)| (actual - f64::from(expected)).abs())
+            .fold(0.0_f64, f64::max);
+        println!("{name} Essentia loudness max abs {max_error:.3e} dB");
+        assert!(max_error <= 1e-3, "{name} Essentia loudness differs");
 
         let reference = read_pcm(&work.path().join(format!("{name}_activations.f32")))?;
         let picked = onsets::with_activations(&mut model.adtof, &pcm, index, |actual| {
@@ -84,12 +102,32 @@ fn matches_upstream_drum_models_on_bumper() -> Result<(), Box<dyn std::error::Er
         })?;
         assert_eq!(Some(&picked), peaks.get(name), "{name} ADTOF onset frames");
         hit_count += picked.iter().map(Vec::len).sum::<usize>();
+        let mut notes = Vec::new();
+        let duration = pcm.len() as f64 / f64::from(SAMPLE_RATE);
+        onsets::append_notes(&mut notes, &pcm, picked, index, duration);
+        let expected = &reference_notes[name];
+        assert_eq!(notes.len(), expected.len(), "{name} drum note count");
+        for (actual, &(frame, pitch, velocity)) in notes.iter().zip(expected) {
+            assert_eq!(actual.start_seconds, frame as f64 / 100.0, "{name} onset");
+            let velocity_error = actual.velocity.abs_diff(velocity);
+            pitch_differences += usize::from(actual.pitch != pitch);
+            velocity_differences += usize::from(velocity_error != 0);
+            total_velocity_error += usize::from(velocity_error);
+            max_velocity_error = max_velocity_error.max(velocity_error);
+        }
+        note_count += notes.len();
     }
     assert!(
         hit_count >= 8,
         "fixture must produce a nontrivial transcription"
     );
     println!("Matched {hit_count} retained ADTOF onsets across all five stems.");
+    assert!(note_count >= 8);
+    let mean_velocity_error = total_velocity_error as f64 / note_count as f64;
+    println!(
+        "{note_count} notes compared with Essentia: {pitch_differences} pitch differences, {velocity_differences} velocity differences (mean {mean_velocity_error:.3}, max {max_velocity_error})"
+    );
+    assert_eq!((pitch_differences, velocity_differences), (0, 0));
     Ok(())
 }
 
