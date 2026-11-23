@@ -66,9 +66,8 @@ JSON data in each event.
   `error.chain` describes the failure. Unsupported URLs return HTTP 400
   before the stream starts, with the diagnostic report directly in the JSON body.
 
-Rust clients can depend on [`oscili-web-schema`](crates/oscili-web-schema)
-to share the JSON request, response, SSE payload, and diagnostic types with the
-server.
+The Wasm player and server share their JSON request, response, SSE payload,
+and diagnostic types through [`oscili-web-schema`](crates/oscili-web-schema).
 Deserialize each SSE event's JSON data into `ImportProgress`,
 `ImportComplete`, or `ImportError` according to the event name.
 
@@ -85,14 +84,19 @@ uses the YouTube title and video ID. The API writes these files beside the Opus.
   smaller images at their size. After import completes, GET on `thumbnail_url`
   serves the JPEG as `image/jpeg`.
 
+The API removes the intermediate stem audio and MIDI caches after publishing
+the companion. Imports share one ONNX Runtime environment per server process.
 Jobs continue if the client disconnects.
 
 `GET /songs` returns a JSON array of songs sorted by title. Each entry comes
 from its song directory's `<basename>.json` and includes `title`, `channel`,
-`thumbnail_url`, `opus_url`, and `midi_url`. The media URLs are relative to
-the server origin. A song appears once both media files are present. If there
-are no completed songs, the response is `[]`. Rust clients can deserialize the
-response as `Vec<SongListEntry>`.
+`thumbnail_url`, `opus_url`, and `midi_url`. The catalog's existing `opus_url`
+field points to the song's audio in its original format. It accepts WAV, FLAC,
+MP3, Ogg Vorbis, and Ogg Opus (`.wav`, `.flac`, `.mp3`, `.ogg`, `.oga`, `.opus`),
+with case-insensitive audio extensions. The media URLs are relative to the
+server origin and support byte ranges. A song appears when its audio and MIDI
+are present, including when `thumbnail_url` is `null`. If there are no completed
+songs, the response is `[]`. Rust clients can deserialize it as `Vec<SongListEntry>`.
 
 ## Run
 
@@ -204,8 +208,9 @@ The project uses Bevy 0.20's native audio backend, with `bevy_egui` 0.43 for the
 
 ## Run or deploy with Trunk
 
-Install [Trunk](https://github.com/trunk-rs/trunk/releases) and add the browser
-target to the nightly toolchain. From the repository root, run
+Install [Trunk](https://github.com/trunk-rs/trunk/releases) and start the
+[YouTube import API](#youtube-import-api) on port 3000. From the repository root,
+add the browser target to nightly and start Trunk in a separate terminal.
 
 ```sh
 rustup target add --toolchain nightly wasm32-unknown-unknown
@@ -217,10 +222,15 @@ to enable audio. The browser uses HDR and bloom when its graphics device
 supports the corresponding float render targets. Antialiasing options depend
 on the sample counts available for the active color and depth formats.
 
-Click **Play…** in the toolbar and select one MP3, WAV, Ogg/Vorbis, or FLAC file. To
-enable MIDI visuals, select its same-basename `.mid` or `.midi` in the same
-dialog. Files are read locally in the browser. **Save settings** uses browser
-storage. Song processing and MP4 export are available from the desktop CLI.
+Click **Play…** in the toolbar to open the egui song library. The scrollable list
+shows titles, channels and available thumbnails. Select a song to load its
+audio and MIDI and start playback. To import a new song, click **Add Song**
+below the list, type or paste a YouTube link and click **Import**. The dialog
+stays open through download, processing, and media loading. It closes when the
+song is ready or shows an error if the import fails. Browser playback uses Web
+Audio to decode the song and starts automatically after the MIDI visual lead-in.
+**Save settings** uses browser storage. MP4 export is available from the desktop
+CLI.
 
 Build the static bundle with
 
@@ -228,10 +238,17 @@ Build the static bundle with
 RUSTFLAGS="-Z threads=22" trunk build --release
 ```
 
-Publish the contents of `dist/web/` to a static host over HTTPS. Trunk's
-generated loader decompresses the release bundle in the browser. For a
-subpath deployment, pass `--public-url` with the full path prefix, such as
-`--public-url /oscili/`.
+To serve the browser bundle and the song API together, run
+`RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-web` from the workspace
+root and open `http://localhost:3000/`. The server reads `dist/web/` from its
+working directory and serves existing `.gz` copies to clients that accept gzip.
+
+Publish the contents of `dist/web/` over HTTPS and route `/songs` and its
+subpaths on the same origin to the API. Forward the import event stream without
+buffering it. `trunk serve` proxies these routes to port 3000 for local
+development. Trunk's generated loader decompresses the release bundle in the
+browser. For a subpath deployment, pass `--public-url` with the full path prefix,
+such as `--public-url /oscili/`, and keep the API routes at the origin root.
 
 ## Export MP4 video
 
@@ -519,6 +536,12 @@ Beat tracking, section analysis, stem loudness analysis, and the merged MIDI are
 Processing replaces the companion atomically after a successful merge. Reprocess
 existing songs to regenerate their tempo map, sections and K-weighted `loudest`
 markers using the cached stems and transcriptions.
+
+The CLI keeps stem caches by default. Pass `--cleanup-stems` to delete the
+stem audio, transcriptions, and velocity MIDI caches used by the run after
+the merged companion is written. The copied song and merged MIDI remain
+available. A processing failure before publication leaves the caches available
+for a retry.
 
 Put a MIDI file beside the song with the same basename, for example `music/song.flac` and `music/song.mid`. The player tries `.mid`, `.midi`, `.MID`, and `.MIDI`, in that order. It loads the companion in the background alongside the audio before starting playback. That task also prepares release pairings, sorted note approaches, note counts and preroll timing. Restarts reuse those immutable tables and the loaded audio without repeating preparation. Missing or unreadable MIDI is reported in the window and the audio still plays.
 

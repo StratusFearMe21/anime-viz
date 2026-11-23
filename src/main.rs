@@ -315,7 +315,10 @@ fn toolbar(
     egui::Panel::top("toolbar").show(&mut viewport, |ui| {
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!player.is_busy(), egui::Button::new("Play…"))
+                .add_enabled(
+                    cfg!(target_arch = "wasm32") || !player.is_busy(),
+                    egui::Button::new("Play…"),
+                )
                 .clicked()
             {
                 player.open_song_dialog();
@@ -357,6 +360,8 @@ fn toolbar(
     // egui takes mutable values even when no control changes. Only notify the
     // rendering systems when the user actually edits a setting.
     settings.show(context, &mut player);
+    #[cfg(target_arch = "wasm32")]
+    player.show_song_library(context);
 
     Ok(())
 }

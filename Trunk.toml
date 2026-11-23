@@ -2,3 +2,6 @@
 target = "index.html"
 dist = "dist/web"
 locked = true
+
+[[proxy]]
+backend = "http://localhost:3000/songs"

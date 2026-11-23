@@ -41,7 +41,6 @@ bevy_egui = { version = "0.43", default-features = false, features = [
 ] }
 palette = "0.7.7"
 rand = "0.10"
-rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.6.7", features = ["derive"], optional = true }
@@ -52,13 +51,21 @@ oscili-process = { version = "0.1.0", path = "crates/oscili-process", features =
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 js-sys = "0.3"
-rfd = { version = "0.18", features = ["file-handle-inner"] }
-# Validate selected audio with the same decoder as Bevy, without panicking on bad files.
-rodio = { version = "0.22", default-features = false }
+oscili-web-schema = { version = "0.1.0", path = "crates/oscili-web-schema" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Blob", "Document", "Element", "File", "HtmlCanvasElement", "Storage", "WebGl2RenderingContext", "Window"] }
+web-sys = { version = "0.3", features = [
+    "AudioBuffer", "Document", "Element", "Headers", "HtmlCanvasElement",
+    "OfflineAudioContext", "ReadableStream", "ReadableStreamDefaultReader",
+    "RequestCache", "RequestInit", "Response", "Storage",
+    "WebGl2RenderingContext", "Window",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.18"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 fdk-aac = { version = "0.8.0", optional = true }

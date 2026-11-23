@@ -32,6 +32,17 @@
     <noscript>Oscili requires JavaScript and WebGL2.</noscript>
   </div>
   <script>
+    const canvas = document.querySelector('#oscili');
+    document.addEventListener('keydown', (event) => {
+      if (event.target !== canvas || event.altKey) return;
+      const paste = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v';
+      const shiftInsert = event.shiftKey && event.key === 'Insert';
+      if (paste || shiftInsert) {
+        // Winit cancels canvas keydowns. Let the browser dispatch paste to egui.
+        event.stopPropagation();
+      }
+    }, { capture: true });
+
     const message = document.querySelector('#oscili-message');
     const start = document.querySelector('#oscili-start');
     if (window.WebGL2RenderingContext) {

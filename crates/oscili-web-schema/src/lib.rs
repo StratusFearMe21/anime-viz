@@ -22,7 +22,8 @@ pub struct SongMetadata {
 pub struct SongListEntry {
     #[serde(flatten)]
     pub metadata: SongMetadata,
-    /// Opus download path relative to the server origin.
+    /// Audio download path relative to the server origin. The catalog retains
+    /// the `opus_url` field name for all supported formats.
     pub opus_url: String,
     /// MIDI download path relative to the server origin.
     pub midi_url: String,

@@ -4,6 +4,7 @@ use std::{
     io::{BufWriter, ErrorKind, Write},
     num::NonZeroUsize,
     path::Path,
+    sync::Mutex,
     thread,
 };
 
@@ -303,10 +304,22 @@ fn publish_midi(
 }
 
 pub(crate) fn open_environment() -> Result<Environment> {
-    Ok(ort::init()
+    // ort permits only one initialization, even after all job-local handles are dropped.
+    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut shared = ENVIRONMENT
+        .lock()
+        .map_err(|_| eyre::eyre!("ONNX Runtime environment lock is poisoned"))?;
+    if let Some(environment) = shared.as_ref() {
+        return Ok(environment.clone());
+    }
+
+    let environment = ort::init()
         .with_name("oscili-process")
         .with_telemetry(false)
-        .build()?)
+        .build()
+        .wrap_err("initialize ONNX Runtime environment")?;
+    *shared = Some(environment.clone());
+    Ok(environment)
 }
 
 pub(crate) fn default_threads() -> NonZeroUsize {
@@ -351,4 +364,22 @@ pub(crate) fn stage_wav(directory: &Path, audio: &Audio) -> Result<NamedTempFile
     }
     writer.finalize()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use ort::AsPointer;
+
+    use super::*;
+
+    #[test]
+    fn reuses_environment_after_a_worker_exits() -> Result<()> {
+        let first = thread::spawn(open_environment).join().unwrap()?;
+        let pointer = first.ptr();
+        drop(first);
+
+        let second = thread::spawn(open_environment).join().unwrap()?;
+        assert_eq!(second.ptr(), pointer);
+        Ok(())
+    }
 }

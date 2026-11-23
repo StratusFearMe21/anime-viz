@@ -108,12 +108,16 @@ static hosting. The Trunk entry point selects `oscili-bevy` with default Cargo
 features off, using Bevy's WebGL2 backend on Wasm. The scene's
 shaders, dancer clip and default settings are embedded in the Wasm bundle.
 Trunk compresses the release bundle and its loader decompresses it in the
-browser. Serve via HTTPS when deploying, and use Trunk's `--public-url` for
-subpaths. Start the Bevy app from the page's button click so browser user
-activation applies when Bevy opens its audio output.
+browser. Serve via HTTPS when deploying, use Trunk's `--public-url` for
+subpaths, and proxy the origin-root `/songs` routes to the API without
+buffering SSE. The development proxy in `Trunk.toml` targets port 3000.
+Start the Bevy app from the page's button click so browser user activation
+applies when Bevy opens its audio output.
 
 Run the HTTP API from the workspace root with
 `RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-web`.
+The server also serves the browser bundle at `/` from `dist/web/` under its
+working directory, using precompressed `.gz` files when clients accept gzip.
 The `oscili-web-schema` library defines the shared JSON request, response, SSE
 payload, and diagnostic types for Rust clients. Keep it independent of the HTTP
 server and processing pipeline.
@@ -123,11 +127,15 @@ with the full YouTube title and channel and a nullable `thumbnail_url` relative
 to the server origin. When a thumbnail is available, save `<basename>.jpg`
 scaled to fit 320 × 320 pixels, preserving aspect ratio and avoiding upscaling.
 Use `oscili_process::process_song` with a progress reporter to decode the Opus
-and produce the MIDI companion in the same directory. Successful completion
-returns URLs for the Opus and MIDI. Serve the matching Opus, MIDI, and optional
+and produce the MIDI companion in the same directory. Set `cleanup_stems` to
+`true` for web imports. Successful completion
+returns URLs for the Opus and MIDI. Serve matching audio, MIDI, and optional
 JPEG with byte-range support for completed songs. `GET /songs` reads each song
 directory's same-basename JSON and returns a title-sorted array of metadata and
-media URLs for songs with both Opus and MIDI files. Keep the raw metadata files,
+media URLs. Require same-basename MIDI and supported audio with a case-insensitive
+`.opus`, `.flac`, `.wav`, `.mp3`, `.ogg`, or `.oga` extension. Prefer Opus when
+multiple audio formats are present. Keep the catalog's `opus_url` key for the
+original audio URL and include songs without a JPEG. Keep the raw metadata files,
 partial downloads, and processing caches private. See
 [YouTube import API](README.md#youtube-import-api) for the client contract.
 
@@ -146,6 +154,7 @@ partial downloads, and processing caches private. See
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
 | `src/background/render.rs`, `src/background/background.wesl` | Shared span instance buffers, one background draw, procedural quad expansion and stepped Oklab edge shading |
 | `src/player.rs`, `src/player/browser.rs` | Native and browser pickers, audio/MIDI loading, MIDI tempo selection, transport, and playback replacement and completion |
+| `src/player/browser/` | egui song library, shared API payloads, YouTube import progress, and Web Audio Opus decoding |
 | `src/playback_clock.rs` | Shared source-song clock: audio-corrected Bevy elapsed time for playback, exact frame time for export |
 | `crates/oscili-media/src/midi.rs` | MIDI merging, companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
 | `crates/oscili-media/src/resample.rs` | Shared delay-compensated FFT conversion for interleaved and planar PCM |
@@ -344,7 +353,10 @@ partial downloads, and processing caches private. See
   `.velocity.mid`. Refresh transcriptions when their stem audio is newer
   and refresh velocity caches when their transcription changes.
   Serialize cache updates within a song directory and
-  publish each file atomically. Run native Beat This! on the copied full song
+  publish each file atomically. Keep the stem caches by default. With
+  `--cleanup-stems`, remove the stem audio, transcription and velocity caches
+  used by the run after publishing the merged companion, while holding the
+  song directory's processing lock. Run native Beat This! on the copied full song
   with the default DBN options. Build a standard
   MIDI tempo map from adjacent beat intervals at PPQ 1920, replacing source tempos.
   Convert original seconds through this complete map, preserving note/controller/
@@ -600,7 +612,9 @@ partial downloads, and processing caches private. See
   float32 WAVs with Oscili stem names. Keep `thiserror` in the library and
   `eyre`/`color-eyre` in the optional `cli` feature.
 - The default ONNX Runtime session policy applies to all native models in
-  `oscili-process`. On macOS, enable the `ort` CoreML feature and try CoreML
+  `oscili-process`. The full pipeline and CLI share one lazily initialized
+  environment for the process lifetime, including across web import jobs.
+  On macOS, enable the `ort` CoreML feature and try CoreML
   followed by CPU. On supported Linux and Windows builds, try CUDA, then
   OpenVINO, then CPU. Keep CUDA TF32 disabled. Register the standalone OpenVINO
   plugin from `OSCILI_OPENVINO_EP` or beside the executable, or use devices
@@ -631,9 +645,19 @@ partial downloads, and processing caches private. See
   default directory.
   Construction of the macOS dialog must happen on the main thread:
   `toolbar` has `NonSendMarker` for this reason. Preserve it.
-- On Wasm, Play… accepts one audio file and an optional same-basename
-  MIDI in a single selection. Read selected bytes in the browser and reuse
-  Bevy's `AudioSource`, the shared MIDI parser and the source-song clock.
+- On Wasm, Play… opens the scrollable library from `GET /songs` with titles,
+  channels and available thumbnails. Add Song accepts typed or pasted YouTube
+  links and renders the progress events streamed from `POST /songs/youtube`.
+  Keep the dialog open during imports through media loading, including when
+  the user presses Escape or clicks the backdrop. Close on success and allow
+  dismissal once an error is displayed.
+  `index.html` lets canvas paste shortcuts bypass Winit's keydown cancellation
+  so egui receives the browser's paste event. A library selection or successful
+  import downloads the audio and MIDI together and starts playback with the
+  existing MIDI visual lead-in. Decode the audio with
+  Web Audio and wrap its samples as float WAV for Bevy's `AudioSource`. Reuse
+  the shared MIDI parser and source-song clock. Surface API and media errors.
+  Start songs paused is a native setting.
   Browser seeks recreate the Bevy sink with a `PlaybackSettings` start position
   because a blocking sink seek would wait on the same browser event loop. Base
   the new sink's source-time anchor on the destination, retaining the song
@@ -643,8 +667,9 @@ partial downloads, and processing caches private. See
   absolute file path uses `load_builder().override_unapproved()`; do not globally
   allow arbitrary asset paths.
 - Loading and analysis complete before replacing the old song. Canceling the
-  picker or failing to load audio leaves the old song playing. Missing or bad
-  MIDI reports a status but still allows audio-only playback and dancing.
+  native picker or failing to load a song leaves the old song playing. On
+  native builds, missing or bad MIDI reports a status and allows audio-only
+  playback and dancing. The browser library requires both audio and MIDI.
   The MIDI loading task also builds immutable `MidiPlaybackData`: shared
   `Arc<MidiSequence>`, FIFO release pairings, sorted approaches, note count and
   preroll seconds. Keep this preparation off the main thread and retain the

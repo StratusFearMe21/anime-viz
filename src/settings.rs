@@ -1126,9 +1126,14 @@ fn show_settings_with_capabilities(
                                 .step_by(0.01),
                         );
                         ui.small("Applies live. Speed and pitch change together; 1.00× is normal.");
-                        ui.separator();
-                        ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
-                        ui.small("Applies to the next song loaded. Press Space to play or pause.");
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            ui.separator();
+                            ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
+                            ui.small(
+                                "Applies to the next song loaded. Press Space to play or pause.",
+                            );
+                        }
                         ui.separator();
                         number(
                             ui,

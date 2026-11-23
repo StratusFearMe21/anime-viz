@@ -11,7 +11,7 @@ use midly::{Format, Header, MetaMessage, Smf, Timing, TrackEvent, TrackEventKind
 use oscili_process::STEM_NAMES;
 use tempfile::tempdir;
 
-fn run(root: &Path, input: &Path) -> Output {
+fn run(root: &Path, input: &Path, extra_args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_oscili-process"))
         .args([
             "process",
@@ -21,6 +21,7 @@ fn run(root: &Path, input: &Path) -> Output {
             "1",
         ])
         .arg(input)
+        .args(extra_args)
         .current_dir(root)
         .output()
         .unwrap()
@@ -44,7 +45,7 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
     midi.save(&companion).unwrap();
     let previous = fs::read(&companion).unwrap();
 
-    let output = run(root, &input);
+    let output = run(root, &input, &[]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -75,7 +76,7 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
         }
     }
     // A drum cache using the previous loudness calculation needs regeneration.
-    let output = run(root, &input);
+    let output = run(root, &input, &[]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("mdx23c-drumsep.onnx"), "{stderr}");
@@ -90,7 +91,7 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
         ("other", "tsumugi-other_v1_5"),
         ("bass", "tsumugi-bass_v2"),
     ] {
-        let output = run(root, &input);
+        let output = run(root, &input, &[]);
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(&format!("{model}.onnx")), "{stderr}");
@@ -98,7 +99,7 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
 
         let raw = song_dir.join(format!("bumper_({name})_BS-Roformer-SW.{model}.mid"));
         midi.save(&raw).unwrap();
-        let output = run(root, &input);
+        let output = run(root, &input, &[]);
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("tsumugi-velocity.onnx"), "{stderr}");
@@ -106,11 +107,18 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
 
         midi.save(raw.with_extension("velocity.mid")).unwrap();
     }
-    let output = run(root, &input);
+    let output = run(root, &input, &["--cleanup-stems"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("beat-this-final0.onnx"), "{stderr}");
     assert_eq!(fs::read(&companion).unwrap(), previous);
+    for name in STEM_NAMES {
+        assert!(
+            song_dir
+                .join(format!("bumper_({name})_BS-Roformer-SW.wav"))
+                .is_file()
+        );
+    }
 
     let guitar = song_dir.join("bumper_(guitar)_BS-Roformer-SW.tsumugi-guitar_v1_5.mid");
     for (path, model) in [
@@ -131,7 +139,7 @@ fn reuses_current_stem_caches_and_preserves_the_companion_on_failure() {
             .unwrap()
             .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
             .unwrap();
-        let output = run(root, &input);
+        let output = run(root, &input, &[]);
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(model), "{stderr}");

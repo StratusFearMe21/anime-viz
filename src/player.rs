@@ -4,9 +4,11 @@ use std::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::{asset::LoadState, audio::Decodable};
 use bevy::{
-    audio::Source,
+    asset::LoadState,
+    audio::{Decodable, Source},
+};
+use bevy::{
     ecs::system::SystemParam,
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -22,7 +24,7 @@ use crate::{
 #[cfg(target_arch = "wasm32")]
 mod browser;
 #[cfg(target_arch = "wasm32")]
-use browser::{SongLoader, SongSelection, open_song_dialog};
+use browser::{SongLibrary, SongLoader};
 
 pub struct MusicPlayerPlugin;
 
@@ -51,9 +53,12 @@ impl Plugin for MusicPlayerPlugin {
 
 #[derive(Resource, Default)]
 pub struct MusicPlayer {
+    #[cfg(not(target_arch = "wasm32"))]
     dialog: Option<Task<Option<SongSelection>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pending: Option<PendingSong>,
+    #[cfg(target_arch = "wasm32")]
+    library: SongLibrary,
     current: Option<CurrentSong>,
     pub error: Option<String>,
 }
@@ -299,13 +304,13 @@ impl MusicPlayer {
     }
 
     pub fn is_busy(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.library.is_loading();
         #[cfg(not(target_arch = "wasm32"))]
-        if self.pending.is_some() {
-            return true;
-        }
-        self.dialog.is_some()
+        return self.pending.is_some() || self.dialog.is_some();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_song_dialog(&mut self) {
         if self.is_busy() {
             return;
@@ -315,6 +320,18 @@ impl MusicPlayer {
         self.dialog = Some(open_song_dialog());
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_song_dialog(&mut self) {
+        self.error = None;
+        self.library.open();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn show_song_library(&mut self, context: &bevy_egui::egui::Context) {
+        self.library.show(context);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn poll_selection(&mut self) -> Option<SongSelection> {
         let selection = block_on(poll_once(self.dialog.as_mut()?))?;
         self.dialog = None;
@@ -322,8 +339,13 @@ impl MusicPlayer {
     }
 
     pub fn status(&self) -> String {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.dialog.is_some() {
             return "Choose a song in the file dialog…".into();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.library.is_loading() {
+            return "Preparing song…".into();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pending) = &self.pending {
@@ -343,10 +365,11 @@ impl MusicPlayer {
 }
 
 fn song_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+    #[cfg(target_arch = "wasm32")]
+    let path = path.as_os_str();
+    #[cfg(not(target_arch = "wasm32"))]
+    let path = path.file_name().unwrap_or(path.as_os_str());
+    path.to_string_lossy().into_owned()
 }
 
 fn toggle_playback(
@@ -467,12 +490,13 @@ impl PendingSong {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 fn audio_duration(source: AudioSource) -> Result<f64, String> {
     std::panic::catch_unwind(|| decoded_duration(source.decoder()))
         .unwrap_or_else(|_| Err("Invalid or unsupported audio file".into()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decoded_duration(decoder: impl Source) -> Result<f64, String> {
     let rate = f64::from(decoder.sample_rate().get());
     let channels = f64::from(decoder.channels().get());
@@ -563,7 +587,7 @@ fn play_loaded_song(
         midi_status,
         visual_bpm,
         tempo_source,
-        paused: settings.start_songs_paused,
+        paused: !cfg!(target_arch = "wasm32") && settings.start_songs_paused,
         playback_speed,
         sample: loaded.sample,
         playback_data,

@@ -55,6 +55,9 @@ pub struct ProcessArgs {
     /// CPU inference threads (defaults to available parallelism, capped at eight).
     #[arg(long)]
     pub threads: Option<NonZeroUsize>,
+    /// Delete stem audio and MIDI caches after publishing the companion.
+    #[arg(long)]
+    pub cleanup_stems: bool,
 }
 
 #[derive(Args, Debug)]

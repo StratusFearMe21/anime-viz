@@ -11,7 +11,7 @@ use color_eyre::eyre::{ContextCompat, Report, WrapErr, eyre};
 use futures_util::stream::poll_fn;
 use oscili_web_schema::{ImportComplete, ImportError, ImportRequest, SongListEntry};
 use tokio::{fs, sync::mpsc, task::spawn_blocking};
-use tower_http::services::ServeFile;
+use tower_http::services::{ServeDir, ServeFile};
 use tracing::instrument;
 
 use crate::{
@@ -20,13 +20,21 @@ use crate::{
     youtube::{self, SONGS_DIR, event, song_file_url},
 };
 
-const SONG_EXTENSIONS: [&str; 2] = ["opus", "mid"];
+const AUDIO_FORMATS: [(&str, &str); 6] = [
+    ("opus", "audio/ogg"),
+    ("flac", "audio/flac"),
+    ("wav", "audio/wav"),
+    ("mp3", "audio/mpeg"),
+    ("ogg", "audio/ogg"),
+    ("oga", "audio/ogg"),
+];
 
 pub(super) fn router() -> Router<ApiState> {
     Router::new()
         .route("/songs", get(list_songs))
         .route("/songs/youtube", post(import_youtube))
         .route("/songs/{song}/{file}", get(song_file))
+        .fallback_service(ServeDir::new("dist/web").precompressed_gzip())
 }
 
 #[instrument]
@@ -44,7 +52,7 @@ async fn read_songs(root: &Path) -> Result<Vec<SongListEntry>, Report> {
     };
     let mut songs = Vec::new();
 
-    'entries: while let Some(entry) = entries
+    while let Some(entry) = entries
         .next_entry()
         .await
         .wrap_err_with(|| format!("Read entry in songs directory {}", root.display()))?
@@ -64,19 +72,14 @@ async fn read_songs(root: &Path) -> Result<Vec<SongListEntry>, Report> {
         }
 
         // Metadata can be published before the MIDI companion is ready.
-        for extension in ["json"].into_iter().chain(SONG_EXTENSIONS) {
-            let path = directory.join(format!("{basename}.{extension}"));
-            match fs::symlink_metadata(&path).await {
-                Ok(metadata) if metadata.is_file() => {}
-                Ok(_) => continue 'entries,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue 'entries,
-                Err(error) => {
-                    return Err(error).wrap_err_with(|| {
-                        format!("Read song file metadata for {}", path.display())
-                    });
-                }
-            }
+        if !has_song_file(&directory, basename, "json").await?
+            || !has_song_file(&directory, basename, "mid").await?
+        {
+            continue;
         }
+        let Some(audio_extension) = find_audio_extension(&directory, basename).await? else {
+            continue;
+        };
 
         let path = directory.join(format!("{basename}.json"));
         let bytes = match fs::read(&path).await {
@@ -87,7 +90,7 @@ async fn read_songs(root: &Path) -> Result<Vec<SongListEntry>, Report> {
             .wrap_err_with(|| format!("Parse song metadata {}", path.display()))?;
         songs.push(SongListEntry {
             metadata,
-            opus_url: song_file_url(basename, "opus"),
+            opus_url: song_file_url(basename, &audio_extension),
             midi_url: song_file_url(basename, "mid"),
         });
     }
@@ -99,6 +102,63 @@ async fn read_songs(root: &Path) -> Result<Vec<SongListEntry>, Report> {
             .then_with(|| a.opus_url.cmp(&b.opus_url))
     });
     Ok(songs)
+}
+
+async fn has_song_file(directory: &Path, basename: &str, extension: &str) -> Result<bool, Report> {
+    let path = directory.join(format!("{basename}.{extension}"));
+    match fs::symlink_metadata(&path).await {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).wrap_err_with(|| format!("Read song file metadata for {}", path.display()))
+        }
+    }
+}
+
+fn audio_format(extension: &str) -> Option<(usize, &'static str)> {
+    AUDIO_FORMATS
+        .iter()
+        .enumerate()
+        .find(|(_, (suffix, _))| extension.eq_ignore_ascii_case(suffix))
+        .map(|(priority, (_, mime))| (priority, *mime))
+}
+
+async fn find_audio_extension(directory: &Path, basename: &str) -> Result<Option<String>, Report> {
+    let read_error = || format!("Read song directory {}", directory.display());
+    let mut entries = fs::read_dir(directory).await.wrap_err_with(read_error)?;
+    let mut selected: Option<(usize, String)> = None;
+
+    while let Some(entry) = entries.next_entry().await.wrap_err_with(read_error)? {
+        let filename = entry.file_name();
+        let Some(extension) = filename
+            .to_str()
+            .and_then(|name| song_extension(name, basename))
+        else {
+            continue;
+        };
+        let Some((priority, _)) = audio_format(extension) else {
+            continue;
+        };
+        if selected.as_ref().is_some_and(|(rank, suffix)| {
+            (priority, extension != AUDIO_FORMATS[priority].0, extension)
+                >= (*rank, suffix != AUDIO_FORMATS[*rank].0, suffix.as_str())
+        }) {
+            continue;
+        }
+        if entry
+            .file_type()
+            .await
+            .wrap_err_with(|| format!("Read song file metadata for {}", entry.path().display()))?
+            .is_file()
+        {
+            selected = Some((priority, extension.to_owned()));
+        }
+    }
+    Ok(selected.map(|(_, extension)| extension))
+}
+
+fn song_extension<'a>(filename: &'a str, basename: &str) -> Option<&'a str> {
+    filename.strip_prefix(basename)?.strip_prefix('.')
 }
 
 #[instrument(skip(state))]
@@ -156,16 +216,18 @@ async fn song_file(
     if !youtube::is_basename(&song) {
         return Err(eyre!("Invalid song basename {song:?}")).with_status_code(not_found);
     }
-    let (mime, required_extensions): (&str, &[&str]) = match file.strip_prefix(&song) {
-        Some(".opus") => ("audio/ogg", &SONG_EXTENSIONS),
-        Some(".mid") => ("audio/midi", &SONG_EXTENSIONS),
-        Some(".jpg") => ("image/jpeg", &["opus", "mid", "jpg"]),
-        _ => {
-            return Err(eyre!(
-                "Expected an Opus, MIDI, or JPEG filename for {song:?}, got {file:?}"
-            ))
-            .with_status_code(not_found);
-        }
+    let invalid_name =
+        || eyre!("Expected a supported audio, MIDI, or JPEG filename for {song:?}, got {file:?}");
+    let extension = song_extension(&file, &song)
+        .ok_or_else(invalid_name)
+        .with_status_code(not_found)?;
+    let mime = match extension {
+        "mid" => "audio/midi",
+        "jpg" => "image/jpeg",
+        _ => audio_format(extension)
+            .map(|(_, mime)| mime)
+            .ok_or_else(invalid_name)
+            .with_status_code(not_found)?,
     };
     let directory = Path::new(SONGS_DIR).join(&song);
     let metadata = fs::symlink_metadata(&directory)
@@ -180,7 +242,7 @@ async fn song_file(
         .with_status_code(not_found);
     }
 
-    for extension in required_extensions {
+    for extension in std::iter::once("mid").chain((extension != "mid").then_some(extension)) {
         let path = directory.join(format!("{song}.{extension}"));
         let metadata = fs::symlink_metadata(&path)
             .await
@@ -190,6 +252,16 @@ async fn song_file(
             return Err(eyre!("Expected a regular song file at {}", path.display()))
                 .with_status_code(not_found);
         }
+    }
+
+    if matches!(extension, "mid" | "jpg")
+        && find_audio_extension(&directory, &song)
+            .await
+            .with_status_code(not_found)?
+            .is_none()
+    {
+        return Err(eyre!("Expected a supported audio companion for {song:?}"))
+            .with_status_code(not_found);
     }
 
     let mime = mime
@@ -218,4 +290,54 @@ async fn song_file(
             .with_status_code(not_found);
     }
     Ok(response.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_includes_every_audio_format_without_artwork() -> Result<(), Report> {
+        let root = tempfile::tempdir()?;
+        for (basename, extensions) in [
+            ("FLAC", &["FLAC", "mid"][..]),
+            ("MP3", &["mp3", "mid"]),
+            ("Ogg", &["ogg", "mid"]),
+            ("Oga", &["oga", "mid"]),
+            ("Opus", &["opus", "flac", "mid"]),
+            ("WAV", &["wav", "mid"]),
+            ("No MIDI", &["flac"]),
+            ("Unsupported", &["aac", "mid"]),
+        ] {
+            let directory = root.path().join(basename);
+            fs::create_dir(&directory).await?;
+            let metadata = serde_json::json!({"title": basename, "thumbnail_url": null});
+            fs::write(
+                directory.join(format!("{basename}.json")),
+                metadata.to_string(),
+            )
+            .await?;
+            for extension in extensions {
+                fs::write(directory.join(format!("{basename}.{extension}")), []).await?;
+            }
+        }
+
+        let songs = read_songs(root.path()).await?;
+        let expected = [
+            ("FLAC", "FLAC"),
+            ("MP3", "mp3"),
+            ("Oga", "oga"),
+            ("Ogg", "ogg"),
+            ("Opus", "opus"),
+            ("WAV", "wav"),
+        ];
+        assert_eq!(songs.len(), expected.len());
+        for (song, (basename, extension)) in songs.iter().zip(expected) {
+            assert_eq!(song.metadata.title, basename);
+            assert_eq!(song.metadata.thumbnail_url, None);
+            assert_eq!(song.opus_url, song_file_url(basename, extension));
+            assert_eq!(song.midi_url, song_file_url(basename, "mid"));
+        }
+        Ok(())
+    }
 }

@@ -94,6 +94,7 @@ pub(super) fn import(
             file,
             models_dir,
             threads: None,
+            cleanup_stems: true,
         },
         &progress,
     )
