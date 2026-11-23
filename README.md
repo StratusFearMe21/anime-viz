@@ -242,6 +242,8 @@ To serve the browser bundle and the song API together, run
 `RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-web` from the workspace
 root and open `http://localhost:3000/`. The server reads `dist/web/` from its
 working directory and serves existing `.gz` copies to clients that accept gzip.
+Browsers can cache the bundle's JavaScript and Wasm files for up to one year,
+including gzip copies.
 
 Publish the contents of `dist/web/` over HTTPS and route `/songs` and its
 subpaths on the same origin to the API. Forward the import event stream without
@@ -249,6 +251,11 @@ buffering it. `trunk serve` proxies these routes to port 3000 for local
 development. Trunk's generated loader decompresses the release bundle in the
 browser. For a subpath deployment, pass `--public-url` with the full path prefix,
 such as `--public-url /oscili/`, and keep the API routes at the origin root.
+
+The Kubernetes deployment in `crates/oscili-web/helmfile.yaml` routes HTTPS
+through the Gateway to a Service with a manually managed EndpointSlice. Set
+`upstream.address` and `upstream.port` in the chart values to the IPv4 address
+and HTTP port of the Oscili web server reachable from the cluster.
 
 ## Export MP4 video
 
@@ -1306,8 +1313,9 @@ integrate beats across changes, including frame hitches.
 In-flight triangles keep their arrival deadlines. The bottom toolbar has no BPM adjustment.
 Audio-only songs use 120 BPM.
 
-The top and bottom toolbars hide in fullscreen and return when you leave it.
-An open Settings panel also hides during fullscreen and returns afterward.
+Click the fullscreen icon at the top right of the toolbar on desktop or in the
+browser. Both toolbars and any open Settings panel hide while fullscreen is
+active. Press **Esc** to exit fullscreen and bring them back.
 
 Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses a real-time deadline at the selected playback speed, and the animations then follow the shared playback clock, corrected against Bevy's `AudioSink::position()` in source-song seconds, with arrivals resolved on rendering frames. Final outgoing triangles finish their travel and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
 

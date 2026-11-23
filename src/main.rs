@@ -24,6 +24,7 @@ use clap::Parser;
 use clap::Subcommand;
 #[cfg(feature = "processing")]
 use clap::{Args, error::ErrorKind};
+use winit::window::Fullscreen;
 
 mod background;
 mod bloom;
@@ -199,6 +200,8 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
             DancerPlugin,
         ))
         .add_systems(EguiPrimaryContextPass, toolbar.run_if(toolbars_visible));
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_systems(Update, exit_fullscreen);
     #[cfg(target_arch = "wasm32")]
     app.add_systems(PostStartup, hide_browser_loading_status);
     configure_frame_schedules(&mut app);
@@ -287,7 +290,7 @@ fn toolbars_visible(
         return false;
     };
     window.mode == WindowMode::Windowed
-        // The window manager can enter fullscreen without changing Bevy's Window mode.
+        // The OS or browser can change fullscreen independently of Bevy's Window mode.
         && WINIT_WINDOWS.with_borrow(|windows| {
             windows
                 .get_window(entity)
@@ -295,11 +298,80 @@ fn toolbars_visible(
         })
 }
 
+fn set_fullscreen(entity: Entity, mode: Option<Fullscreen>) {
+    // Winit can report the actual fullscreen state after an OS or browser exit.
+    WINIT_WINDOWS.with_borrow(|windows| {
+        if let Some(window) = windows.get_window(entity)
+            && window.fullscreen() != mode
+        {
+            window.set_fullscreen(mode);
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn exit_fullscreen(
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<Entity, With<PrimaryWindow>>,
+    _main_thread: NonSendMarker,
+) {
+    if keys.just_pressed(KeyCode::Escape)
+        && let Ok(entity) = windows.single()
+    {
+        set_fullscreen(entity, None);
+    }
+}
+
+fn fullscreen_available() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|window| window.document())
+            .is_some_and(|document| {
+                document.fullscreen_enabled()
+                    || js_sys::Reflect::get(&document, &"webkitFullscreenEnabled".into())
+                        .is_ok_and(|value| value.as_bool() == Some(true))
+            })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    true
+}
+
+fn fullscreen_button(ui: &mut egui::Ui) -> egui::Response {
+    ui.add_enabled_ui(fullscreen_available(), |ui| {
+        let response = ui.add(egui::Button::new(()).min_size(egui::vec2(24.0, 0.0)));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Fullscreen")
+        });
+
+        let center = response.rect.center();
+        let stroke = egui::Stroke::new(1.5, ui.style().interact(&response).fg_stroke.color);
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let corner = center + 6.0 * egui::vec2(x, y);
+            ui.painter().line(
+                vec![
+                    corner - egui::vec2(4.0 * x, 0.0),
+                    corner,
+                    corner - egui::vec2(0.0, 4.0 * y),
+                ],
+                stroke,
+            );
+        }
+
+        response
+            .on_hover_text("Enter fullscreen (Esc to exit)")
+            .on_disabled_hover_text("Fullscreen is unavailable in this browser")
+    })
+    .inner
+}
+
 fn toolbar(
     mut contexts: EguiContexts,
     mut player: ResMut<MusicPlayer>,
     notes: Query<&MidiNoteEntity>,
     mut settings: SettingsUi,
+    windows: Query<Entity, With<PrimaryWindow>>,
     // Creating a native macOS file dialog must happen on the main thread.
     _main_thread: NonSendMarker,
 ) -> Result {
@@ -313,26 +385,35 @@ fn toolbar(
     );
 
     egui::Panel::top("toolbar").show(&mut viewport, |ui| {
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    cfg!(target_arch = "wasm32") || !player.is_busy(),
-                    egui::Button::new("Play…"),
-                )
-                .clicked()
-            {
-                player.open_song_dialog();
-            }
-            ui.separator();
-            if ui.button("Settings").clicked() {
-                settings.panel.open = !settings.panel.open;
-            }
-            ui.separator();
-            if player.is_busy() {
-                ui.spinner();
-            }
-            ui.weak(player.status());
-        });
+        let (_, fullscreen) = egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                if ui
+                    .add_enabled(
+                        cfg!(target_arch = "wasm32") || !player.is_busy(),
+                        egui::Button::new("Play…"),
+                    )
+                    .clicked()
+                {
+                    player.open_song_dialog();
+                }
+                ui.separator();
+                if ui.button("Settings").clicked() {
+                    settings.panel.open = !settings.panel.open;
+                }
+                ui.separator();
+                if player.is_busy() {
+                    ui.spinner();
+                }
+                ui.weak(player.status());
+            },
+            fullscreen_button,
+        );
+        if fullscreen.clicked()
+            && let Ok(entity) = windows.single()
+        {
+            set_fullscreen(entity, Some(Fullscreen::Borderless(None)));
+        }
         if let Some(error) = &player.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }

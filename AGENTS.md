@@ -111,6 +111,10 @@ Trunk compresses the release bundle and its loader decompresses it in the
 browser. Serve via HTTPS when deploying, use Trunk's `--public-url` for
 subpaths, and proxy the origin-root `/songs` routes to the API without
 buffering SSE. The development proxy in `Trunk.toml` targets port 3000.
+The Kubernetes Helmfile enables the Gateway HTTPRoute for the selectorless
+Service in `crates/oscili-web/nginx-lb`. Its manual EndpointSlice points to
+the external IPv4 web server configured by `upstream.address` and
+`upstream.port`. Preserve the unlimited request timeout for the import SSE route.
 Start the Bevy app from the page's button click so browser user activation
 applies when Bevy opens its audio output.
 
@@ -118,6 +122,8 @@ Run the HTTP API from the workspace root with
 `RUSTFLAGS="-Z threads=22" cargo +nightly run -p oscili-web`.
 The server also serves the browser bundle at `/` from `dist/web/` under its
 working directory, using precompressed `.gz` files when clients accept gzip.
+Send `Cache-Control: max-age=31536000` for JavaScript and Wasm assets, including
+gzip variants and 304 responses.
 The `oscili-web-schema` library defines the shared JSON request, response, SSE
 payload, and diagnostic types for Rust clients. Keep it independent of the HTTP
 server and processing pipeline.
@@ -716,10 +722,12 @@ partial downloads, and processing caches private. See
   keep systems within strict Clippy's argument-count limit. The custom egui
   viewport contains top/bottom panels without an opaque full-screen UI fill.
   Run `toolbar` only when `toolbars_visible` permits it: both toolbars and an open
-  Settings panel hide in fullscreen and return afterward. Check both Bevy's
-  `WindowMode` and the native winit fullscreen state, since window-manager
-  fullscreen changes need not update Bevy's mode. Native window access stays on
-  the main thread via `NonSendMarker`.
+  Settings panel hide in fullscreen and return afterward. The fullscreen icon at
+  the right end of the top toolbar requests borderless fullscreen through winit
+  on the current monitor or the browser canvas. Escape exits through winit on
+  desktop and through the browser on Wasm. Check both Bevy's `WindowMode` and
+  winit's fullscreen state so toolbar visibility tracks OS and browser changes.
+  Window access stays on the main thread via `NonSendMarker`.
 
 ## Audio, MIDI and musical timing
 

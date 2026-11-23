@@ -3,14 +3,17 @@ use std::{convert::Infallible, io::ErrorKind, path::Path};
 use axum::{
     Json, Router,
     extract::{Path as RoutePath, Request, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
     routing::{get, post},
 };
 use color_eyre::eyre::{ContextCompat, Report, WrapErr, eyre};
 use futures_util::stream::poll_fn;
 use oscili_web_schema::{ImportComplete, ImportError, ImportRequest, SongListEntry};
+use percent_encoding::percent_decode_str;
 use tokio::{fs, sync::mpsc, task::spawn_blocking};
+use tower::Layer;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::instrument;
 
@@ -34,7 +37,38 @@ pub(super) fn router() -> Router<ApiState> {
         .route("/songs", get(list_songs))
         .route("/songs/youtube", post(import_youtube))
         .route("/songs/{song}/{file}", get(song_file))
-        .fallback_service(ServeDir::new("dist/web").precompressed_gzip())
+        .fallback_service(
+            middleware::from_fn(cache_web_assets).layer(
+                ServeDir::new("dist/web")
+                    .precompressed_gzip()
+                    .precompressed_br(),
+            ),
+        )
+}
+
+async fn cache_web_assets(request: Request, next: Next) -> Response {
+    let path = percent_decode_str(request.uri().path()).decode_utf8_lossy();
+    let filename = path.rsplit('/').next().unwrap_or_default();
+    let filename = filename.strip_suffix(".gz").unwrap_or(filename);
+    let filename = filename.strip_suffix(".br").unwrap_or(filename);
+    let cacheable_extension = Path::new(filename)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("wasm")
+        });
+
+    let mut response = next.run(request).await;
+    if cacheable_extension
+        && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+    {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
 }
 
 #[instrument]
