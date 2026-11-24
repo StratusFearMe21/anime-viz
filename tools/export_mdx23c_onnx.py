@@ -21,7 +21,6 @@
 import argparse
 import json
 from pathlib import Path
-import tempfile
 
 from mdx23c import TFC_TDF_net
 from mdx23c.config import _dict_to_namespace
@@ -29,8 +28,13 @@ from mdx23c.model_hub import download_model_files, get_model_info
 import numpy as np
 import onnx
 import torch
+from torch import nn
 from torch.nn import functional as F
 import yaml
+
+from onnx_fourier import fourier, windowed_fourier
+from onnx_export import export_pair
+from onnx_verification import Verification, add_verification_arguments
 
 
 MODEL_KEY = "stems_from_kit"
@@ -38,39 +42,27 @@ STEMS = ("kick", "snare", "toms", "hh", "cymbals")
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "mdx23c-drumsep.onnx"
 
 
-class InverseDFT(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, spectrum):
-        complex_spectrum = torch.view_as_complex(spectrum.contiguous())
-        return torch.view_as_real(torch.fft.ifft(complex_spectrum))
-
-    @staticmethod
-    def symbolic(graph, spectrum):
-        result = graph.op("DFT", spectrum, axis_i=-2, inverse_i=1)
-        return result.setType(spectrum.type())
-
-
-class WaveformSTFT:
-    def __init__(self, upstream, samples):
+class WaveformSTFT(nn.Module):
+    def __init__(self, upstream, samples, optimized):
+        super().__init__()
         self.n_fft = upstream.n_fft
         self.hop = upstream.hop_length
         self.pad = self.n_fft // 2
         self.dim_f = upstream.dim_f
-        self.window = upstream.window
+        self.register_buffer("window", upstream.window)
+        self.stft = windowed_fourier(self.window, self.hop, optimized)
+        self.ifft = fourier(self.n_fft, optimized, inverse=True)
         self.samples = samples
         self.frames = samples // self.hop + 1
         self.overlap = self.n_fft // self.hop
         squared_window = self.window.square().expand(self.frames, -1)
-        self.envelope = self.overlap_add(squared_window)[self.pad : self.pad + samples]
+        self.register_buffer("envelope", self.overlap_add(squared_window)[self.pad : self.pad + samples])
 
-    def __call__(self, waveform):
+    def forward(self, waveform):
         padded = F.pad(waveform.reshape(2, self.samples), (self.pad, self.pad), mode="reflect")
-        spectrum = torch.stft(
-            padded, self.n_fft, hop_length=self.hop, window=self.window,
-            center=False, return_complex=False,
-        )
+        spectrum = self.stft(padded)
         # Preserve the upstream channel, real/imaginary, frequency, frame layout.
-        return spectrum[:, :self.dim_f].permute(0, 3, 1, 2).reshape(1, 4, self.dim_f, self.frames)
+        return spectrum[:, :, :self.dim_f].permute(0, 3, 2, 1).reshape(1, 4, self.dim_f, self.frames)
 
     def overlap_add(self, frames):
         # Sum hop-sized blocks from consecutive frames at their waveform offsets.
@@ -90,7 +82,7 @@ class WaveformSTFT:
         interior = positive[..., 1:-1, :].flip(-2)
         negative = torch.stack((interior[..., 0], -interior[..., 1]), dim=-1)
         full_spectrum = torch.cat((positive, negative), dim=-2)
-        frames = InverseDFT.apply(full_spectrum)[..., 0] * self.window
+        frames = self.ifft.inverse_real(full_spectrum) * self.window
         waveform = self.overlap_add(frames)[..., self.pad : self.pad + self.samples]
         return (waveform / self.envelope).unsqueeze(0)
 
@@ -131,16 +123,11 @@ def verification_waveform(samples, sample_rate):
     return (kick + 0.08 * noise * envelopes).unsqueeze(0)
 
 
-def verify_onnx(path, model, waveform, threads):
-    import onnxruntime as ort
-
+def verify_onnx(session, model, waveform):
     print("Running upstream PyTorch on the verification chunk.", flush=True)
     expected = model(waveform).numpy()
     print("Running ONNX Runtime on the same chunk.", flush=True)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = threads
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
-    actual, = session.run(["stems"], {"waveform": waveform.numpy()})
+    actual, = session.run(["stems"], {"waveform": waveform.numpy()}, "stereo chunk")
     if actual.shape != expected.shape:
         raise ValueError(f"expected output shape {expected.shape}, got {actual.shape}")
     for name, predicted, reference in zip(STEMS, actual[0], expected[0]):
@@ -150,7 +137,7 @@ def verify_onnx(path, model, waveform, threads):
 
 
 @torch.inference_mode()
-def export_model(checkpoint, config_path, output, verify):
+def export_model(checkpoint, config_path, output, verification):
     threads = min(torch.get_num_threads(), 8)
     torch.set_num_threads(threads)
     config, samples = load_config(config_path)
@@ -163,17 +150,16 @@ def export_model(checkpoint, config_path, output, verify):
     waveform = verification_waveform(samples, config.audio.sample_rate)
 
     print(f"Exporting one stereo chunk of {samples:,} samples at {config.audio.sample_rate:,} Hz.", flush=True)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".mdx23c-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
+    def write_graph(staged, optimized):
         upstream_stft = model.stft
-        model.stft = WaveformSTFT(upstream_stft, samples)
+        model.stft = WaveformSTFT(upstream_stft, samples, optimized)
         try:
             torch.onnx.export(
                 model, (waveform,), staged, input_names=["waveform"], output_names=["stems"],
                 opset_version=17, dynamo=False, external_data=False,
             )
         finally:
+            del model.stft
             model.stft = upstream_stft
 
         graph = onnx.load(staged)
@@ -187,9 +173,17 @@ def export_model(checkpoint, config_path, output, verify):
         onnx.save(graph, staged)
         del graph
         onnx.checker.check_model(str(staged), full_check=True)
-        if verify:
-            verify_onnx(staged, model, waveform, threads)
-        staged.replace(output)
+
+    def verify_pair(staged, baseline):
+        session = verification.session(
+            staged, baseline, threads, rtol=3e-3, atol=2e-4,
+        )
+        verify_onnx(session, model, waveform)
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=(checkpoint, config_path),
+    )
 
 
 def main(argv=None):
@@ -203,7 +197,7 @@ def main(argv=None):
         "-o", "--output", type=Path, default=DEFAULT_OUTPUT,
         help="Output ONNX (default: tools/checkpoints/mdx23c-drumsep.onnx)",
     )
-    parser.add_argument("--verify", action="store_true", help="Compare all five stems against upstream PyTorch")
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
     if args.output.suffix.lower() != ".onnx":
         parser.error("output must have an .onnx extension")
@@ -220,10 +214,9 @@ def main(argv=None):
                 parser.error(f"input file does not exist: {path}")
             if args.output.resolve() == path.resolve() or (args.output.exists() and args.output.samefile(path)):
                 parser.error(f"output would overwrite an input file: {path}")
-        export_model(checkpoint, config, args.output, args.verify)
+        export_model(checkpoint, config, args.output, Verification(args))
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {args.output}")
 
 
 if __name__ == "__main__":

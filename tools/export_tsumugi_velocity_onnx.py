@@ -6,7 +6,9 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
-import tempfile
+
+from onnx_export import export_pair
+from onnx_verification import Verification, add_verification_arguments
 
 import torch
 from torch import nn
@@ -36,11 +38,11 @@ def frame_count(waveform, hop):
 class DynamicBackbone(nn.Module):
     """Keep the sample and frame dimensions in the traced graph."""
 
-    def __init__(self, backbone):
+    def __init__(self, backbone, optimized):
         super().__init__()
         self.backbone = backbone
         extractor = backbone.feature_extractor
-        extractor.cqt = RealCQT(extractor.cqt)
+        extractor.cqt = RealCQT(extractor.cqt, optimized=optimized)
 
     def forward(self, audio):
         backbone = self.backbone
@@ -121,13 +123,8 @@ def example_inputs(waveform, rate, count, stem):
     )
 
 
-def verify_onnx(path, reference, waveform, rate, minimum):
+def verify_onnx(session, reference, waveform, rate, minimum):
     import numpy as np
-    import onnxruntime as ort
-
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = torch.get_num_threads()
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     short = minimum + 1237
     for name, audio, notes, stem in (
         ("full window", waveform, 19, "guitar"),
@@ -137,7 +134,8 @@ def verify_onnx(path, reference, waveform, rate, minimum):
     ):
         inputs = example_inputs(audio, rate, notes, stem)
         expected = reference(*inputs)
-        actual = session.run(list(OUTPUT_NAMES), dict(zip(INPUT_NAMES, (tensor.numpy() for tensor in inputs))))
+        values = dict(zip(INPUT_NAMES, (tensor.numpy() for tensor in inputs), strict=True))
+        actual = session.run(OUTPUT_NAMES, values, name)
         max_error = {}
         for label, result, target in zip(OUTPUT_NAMES, actual, expected):
             target = target.numpy()
@@ -156,7 +154,7 @@ def verify_onnx(path, reference, waveform, rate, minimum):
 
 
 @torch.no_grad()
-def export_model(checkpoint_path, output, verify):
+def export_model(checkpoint_path, output, verification):
     import onnx
 
     torch.set_num_threads(min(8, os.cpu_count() or 1))
@@ -169,10 +167,6 @@ def export_model(checkpoint_path, output, verify):
     minimum = max(1 + (size // 2) * (2 ** i) for i, size in enumerate(cqt.fft_sizes))
     waveform = verification_audio(max(8 * config.sample_rate, minimum + 1237), config.sample_rate)[0]
 
-    model = DynamicVelocityModel(config, backbone=deepcopy(reference.backbone)).eval()
-    model.load_state_dict(reference.state_dict(), strict=True)
-    model.backbone = DynamicBackbone(model.backbone)
-    wrapper = ExportableStemVelocity(model).eval()
     # The upstream gather creates a trace-sized batch index. A single example
     # note leaves that index broadcastable to any number of notes at runtime.
     inputs = example_inputs(waveform, config.sample_rate, 0, "guitar")
@@ -180,9 +174,11 @@ def export_model(checkpoint_path, output, verify):
     dynamic_axes["waveform"] = {1: "samples"}
 
     print(f"Exporting {checkpoint_path.name} at {config.sample_rate:,} Hz (minimum {minimum:,} samples).", flush=True)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".tsumugi-velocity-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
+    def write_graph(staged, optimized):
+        model = DynamicVelocityModel(config, backbone=deepcopy(reference.backbone)).eval()
+        model.load_state_dict(reference.state_dict(), strict=True)
+        model.backbone = DynamicBackbone(model.backbone, optimized)
+        wrapper = ExportableStemVelocity(model).eval()
         torch.onnx.export(
             wrapper, inputs, staged, input_names=list(INPUT_NAMES), output_names=list(OUTPUT_NAMES),
             dynamic_axes=dynamic_axes, opset_version=17, dynamo=False, external_data=False,
@@ -202,16 +198,24 @@ def export_model(checkpoint_path, output, verify):
         onnx.save(graph, staged)
         del graph
         onnx.checker.check_model(str(staged), full_check=True)
-        if verify:
-            verify_onnx(staged, StemVelocity(reference), waveform, config.sample_rate, minimum)
-        staged.replace(output)
+
+    def verify_pair(staged, baseline):
+        session = verification.session(
+            staged, baseline, torch.get_num_threads(), tolerances={"velocity_logits": (0, 1e-3), "velocity_expected": (0, 1e-2)},
+        )
+        verify_onnx(session, StemVelocity(reference), waveform, config.sample_rate, minimum)
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=(checkpoint_path,),
+    )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="Use a local velocity checkpoint")
     parser.add_argument("-o", "--output", type=Path, default=TOOLS_DIR / "checkpoints" / "tsumugi-velocity.onnx")
-    parser.add_argument("--verify", action="store_true", help="Compare ONNX Runtime results against upstream PyTorch")
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
     checkpoint = args.checkpoint or TSUMUGI_DIR / "checkpoints" / DEFAULT_VELOCITY_CHECKPOINT_FILENAME
     if args.output.suffix.lower() != ".onnx":
@@ -225,10 +229,9 @@ def main(argv=None):
     try:
         if args.checkpoint is None:
             ensure_velocity_checkpoint(checkpoint)
-        export_model(checkpoint, args.output, args.verify)
+        export_model(checkpoint, args.output, Verification(args))
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {args.output}")
 
 
 if __name__ == "__main__":

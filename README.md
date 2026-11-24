@@ -438,9 +438,12 @@ model shows a chunk or window count when available and a spinner for
 indeterminate work such as loading model weights.
 
 Put the following exports in `tools/checkpoints` relative to the working
-directory, or select another directory with `--models-dir PATH`. Keep
-SongFormer's external weights beside its ONNX graph. The pipeline uses the
-shared [ONNX Runtime provider order](#onnx-runtime-execution-providers).
+directory, or select another directory with `--models-dir PATH`. The exporters
+also write matching baseline graphs under `baseline-pre-cuda/` in that
+directory. Keep each SongFormer graph beside its external weights. The FP32
+exports use CUDA-friendly Fourier and CQT operations and support the shared
+[ONNX Runtime provider order](#onnx-runtime-execution-providers).
+[Re-export and verify on CUDA](tools/README.md#cuda-export-and-parity).
 `--threads N` sets the CPU inference thread count, which defaults to available
 parallelism capped at eight.
 
@@ -648,8 +651,8 @@ uv run --python 3.12 --script tools/export_transkun_onnx.py \
   --output tools/checkpoints/transkun-2.0.onnx --verify
 ```
 
-Use the explicit output above for the piano stage. The exporter defaults to
-`tools/checkpoints/BS-Roformer-SW.onnx`. See the
+The exporter defaults to `tools/checkpoints/transkun-2.0.onnx`, the path used
+by the piano stage. See the
 [export options and tensor format](tools/README.md#export-transkun-to-onnx).
 
 ## Export MDX23C DrumSep to ONNX
@@ -976,11 +979,18 @@ Supported Linux and Windows builds try **CUDA → OpenVINO → CPU**. CUDA
 requires a compatible driver, CUDA, and cuDNN. It runs in FP32 with TF32
 disabled. [CUDA execution provider requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
 
-If a provider cannot open the model, Oscili tries the next one. When an
-accelerator returns an inference error, including an out-of-memory error,
-Oscili retries the failed chunk on the next available provider and uses the
-replacement session for subsequent chunks. Explicit CPU loaders and
-caller-supplied sessions use the caller's provider selection.
+Automatic inference sends the requested ONNX graph to CUDA. OpenVINO, CoreML,
+and CPU use the same filename in the adjacent `baseline-pre-cuda/` directory
+when that copy exists. For example, the CPU fallback for
+`tools/checkpoints/songformer.onnx` is
+`tools/checkpoints/baseline-pre-cuda/songformer.onnx`. Keep each graph's
+external weights beside that graph. If the baseline copy is absent, the
+other providers open the requested graph.
+
+If a provider cannot open or validate its graph, Oscili tries the next
+provider. If an accelerator returns an inference error, Oscili retries the
+failed chunk with the next available provider and reuses the replacement
+session. Explicit CPU loaders open the exact path passed by the caller.
 
 To enable OpenVINO, set `OSCILI_OPENVINO_EP` to the standalone plugin library
 from the OpenVINO EP package. Keep the package's runtime libraries alongside the

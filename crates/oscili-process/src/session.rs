@@ -72,8 +72,17 @@ impl Provider {
 #[cfg(not(target_os = "macos"))]
 const OPENVINO_EP: &str = "OpenVINOExecutionProvider";
 
+pub(crate) fn pre_cuda_model_path(path: &Path) -> Option<PathBuf> {
+    let baseline = path
+        .parent()?
+        .join("baseline-pre-cuda")
+        .join(path.file_name()?);
+    baseline.is_file().then_some(baseline)
+}
+
 pub(crate) struct SessionConfig {
     path: PathBuf,
+    pre_cuda_path: Option<PathBuf>,
     environment: Environment,
     threads: NonZeroUsize,
 }
@@ -92,13 +101,29 @@ impl SessionConfig {
             source,
         })?;
         Ok(Self {
+            pre_cuda_path: pre_cuda_model_path(&path),
             path,
             environment: environment.clone(),
             threads,
         })
     }
 
-    fn open(&self, provider: Provider) -> ort::Result<Session> {
+    fn model_path(&self, provider: Provider) -> &Path {
+        match provider {
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+            ))]
+            Provider::Cuda => &self.path,
+            _ => self.pre_cuda_path.as_deref().unwrap_or(&self.path),
+        }
+    }
+
+    fn open(&self, provider: Provider, path: &Path) -> ort::Result<Session> {
         let builder = Session::builder(&self.environment)?
             .with_intra_threads(self.threads.get())?
             .with_no_environment_execution_providers()?
@@ -130,7 +155,9 @@ impl SessionConfig {
                 None,
             )?,
         };
-        builder.commit_from_file(&self.path)
+        // Resolve symlinks so external data is found beside the selected graph.
+        let resolved = path.canonicalize();
+        builder.commit_from_file(resolved.as_deref().unwrap_or(path))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -188,30 +215,40 @@ impl SessionConfig {
     }
 
     pub(crate) fn open_cpu(&self) -> Result<Session, Error> {
-        self.open(Provider::Cpu).map_err(|source| Error::LoadModel {
-            path: self.path.clone(),
-            source,
-        })
+        self.open(Provider::Cpu, &self.path)
+            .map_err(|source| Error::LoadModel {
+                path: self.path.clone(),
+                source,
+            })
     }
 
-    fn open_preferred(
+    fn open_preferred<M>(
         &self,
         providers: &'static [Provider],
-    ) -> Result<(Session, &'static [Provider]), Error> {
+        inspect: fn(&Session) -> Result<M, Error>,
+    ) -> Result<(Session, M, &'static [Provider]), Error> {
         for (index, provider) in providers.iter().enumerate() {
-            match self.open(*provider) {
-                Ok(session) => {
-                    tracing::info!("Using ONNX Runtime {} execution provider", provider.name());
-                    return Ok((session, &providers[index..]));
+            let path = self.model_path(*provider);
+            let result = self
+                .open(*provider, path)
+                .map_err(|source| Error::LoadModel {
+                    path: path.to_owned(),
+                    source,
+                })
+                .and_then(|session| Ok((inspect(&session)?, session)));
+            match result {
+                Ok((model, session)) => {
+                    tracing::info!(model = %path.display(), "Using ONNX Runtime {} execution provider", provider.name());
+                    return Ok((session, model, &providers[index..]));
                 }
-                Err(source) if matches!(provider, Provider::Cpu) => {
-                    return Err(Error::LoadModel {
-                        path: self.path.clone(),
-                        source,
-                    });
-                }
+                Err(error) if matches!(provider, Provider::Cpu) => return Err(error),
                 Err(error) => {
-                    tracing::info!(%error, "{} session unavailable", provider.name());
+                    tracing::info!(
+                        %error,
+                        cause = std::error::Error::source(&error).map(tracing::field::display),
+                        model = %path.display(),
+                        "{} session unavailable", provider.name()
+                    );
                 }
             }
         }
@@ -244,10 +281,13 @@ impl<M: Eq> InferenceSession<M> {
         config: SessionConfig,
         inspect: fn(&Session) -> Result<M, Error>,
     ) -> Result<Self, Error> {
-        let (session, providers) = config.open_preferred(PROVIDERS)?;
-        let mut result = Self::from_session(session, inspect)?;
-        result.fallback = (providers.len() > 1).then_some((config, providers));
-        Ok(result)
+        let (session, model, providers) = config.open_preferred(PROVIDERS, inspect)?;
+        Ok(Self {
+            session,
+            model,
+            inspect,
+            fallback: (providers.len() > 1).then_some((config, providers)),
+        })
     }
 
     pub(crate) fn from_session(
@@ -289,9 +329,10 @@ impl<M: Eq> InferenceSession<M> {
                         return Err(on_error(error));
                     };
                     tracing::warn!(%error, "{} inference failed on chunk {chunk}/{total}. Trying the next provider", providers[0].name());
-                    let (session, next) = config.open_preferred(&providers[1..])?;
-                    if (self.inspect)(&session)? != self.model {
-                        return Err(Error::ModelChanged(config.path.clone()));
+                    let (session, model, next) =
+                        config.open_preferred(&providers[1..], self.inspect)?;
+                    if model != self.model {
+                        return Err(Error::ModelChanged(config.model_path(next[0]).to_owned()));
                     }
                     self.session = session;
                     *providers = next;
@@ -344,4 +385,56 @@ pub(crate) fn tensor_output<'a, T: PrimitiveTensorElementType>(
         .get(name)
         .ok_or_else(|| invalid(name))?
         .try_extract_tensor::<T>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use ort::{inputs, value::Tensor};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    // Opset 17 graph: Identity(x: float32[1]) -> y: float32[1].
+    const IDENTITY_ONNX: &[u8] = b"\x08\x08:>\n\x10\n\x01x\x12\x01y\"\x08Identity\x12\x08identity\
+          Z\x0f\n\x01x\x12\n\n\x08\x08\x01\x12\x04\n\x02\x08\x01\
+          b\x0f\n\x01y\x12\n\n\x08\x08\x01\x12\x04\n\x02\x08\x01B\x04\n\x00\x10\x11";
+
+    #[test]
+    fn provider_fallback_uses_the_pre_cuda_graph() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let primary = directory.path().join("identity.onnx");
+        let baseline_dir = directory.path().join("baseline-pre-cuda");
+        let baseline = baseline_dir.join("identity.onnx");
+        fs::create_dir(&baseline_dir)?;
+        fs::write(&primary, b"invalid ONNX")?;
+        fs::write(&baseline, IDENTITY_ONNX)?;
+
+        let environment = ort::init().with_telemetry(false).build()?;
+        let config = SessionConfig::new(&primary, &environment, NonZeroUsize::MIN)?;
+        assert!(matches!(
+            config.open_cpu(),
+            Err(Error::LoadModel { path, .. }) if path == primary
+        ));
+        let mut session = InferenceSession::load(config, |_| Ok(()))?;
+        let value = session.run(
+            1,
+            1,
+            |session| {
+                let input = Tensor::from_array(([1], vec![7.0_f32]))?;
+                let outputs = session.run(inputs![input])?;
+                Ok(outputs["y"].try_extract_tensor::<f32>()?.1[0])
+            },
+            Error::from,
+        )?;
+        assert_eq!(value, 7.0);
+        drop(session);
+
+        fs::remove_file(baseline)?;
+        fs::write(&primary, IDENTITY_ONNX)?;
+        let config = SessionConfig::new(&primary, &environment, NonZeroUsize::MIN)?;
+        config.open_preferred(&[Provider::Cpu], |_| Ok(()))?;
+        Ok(())
+    }
 }

@@ -3,7 +3,8 @@ use std::{
     fs,
     io::{BufWriter, ErrorKind, Write},
     num::NonZeroUsize,
-    path::Path,
+    path::{Path, PathBuf},
+    slice,
     sync::Mutex,
     thread,
 };
@@ -17,6 +18,7 @@ use crate::{
     infer_beats, predict_tsumugi_velocity,
     process::process_song,
     progress::with_spinner,
+    session::pre_cuda_model_path,
     track_beats, transcribe_drums, transcribe_piano, transcribe_tsumugi,
 };
 use eyre::{OptionExt, Result, WrapErr, ensure};
@@ -81,24 +83,18 @@ fn separate(args: SeparateArgs, progress: &dyn ProgressReporter) -> Result<()> {
         .input
         .canonicalize()
         .wrap_err_with(|| format!("resolve audio {}", args.input.display()))?;
-    let model = args
-        .model
-        .canonicalize()
-        .wrap_err_with(|| format!("resolve model {}", args.model.display()))?;
     let destinations = STEM_NAMES.map(|name| {
         let mut filename = OsString::from(basename);
         filename.push(format!("_({name})_BS-Roformer-SW.wav"));
         args.output_dir.join(filename)
     });
-    for path in &destinations {
-        validate_output(path, &[&input, &model])?;
-    }
+    validate_inference_outputs(&destinations, &[&input], &[&args.model])?;
 
     let audio = Audio::open(&input)?;
     let environment = open_environment()?;
     let mut separator = with_spinner(progress, "Load BS-Roformer-SW", || {
         BsRoformer::load(
-            &model,
+            &args.model,
             &environment,
             args.threads.unwrap_or_else(default_threads),
         )
@@ -132,23 +128,20 @@ fn transcribe(
         .input
         .canonicalize()
         .wrap_err_with(|| format!("resolve audio {}", args.input.display()))?;
-    let model = args
-        .model
-        .canonicalize()
-        .wrap_err_with(|| format!("resolve model {}", args.model.display()))?;
-    validate_output(&args.output, &[&input, &model])?;
+    validate_inference_outputs(slice::from_ref(&args.output), &[&input], &[&args.model])?;
 
     let audio = Audio::open(&input)?;
     let threads = args.threads.unwrap_or_else(default_threads);
     let environment = open_environment()?;
     match engine {
         TranscriptionEngine::Transkun => {
-            let transcription = transcribe_piano(&audio, &model, &environment, threads, progress)?;
+            let transcription =
+                transcribe_piano(&audio, &args.model, &environment, threads, progress)?;
             publish_midi(&args.output, |writer| transcription.write_midi(writer))?;
         }
         TranscriptionEngine::Tsumugi => {
             let transcription =
-                transcribe_tsumugi(&audio, &model, &environment, threads, progress)?;
+                transcribe_tsumugi(&audio, &args.model, &environment, threads, progress)?;
             publish_midi(&args.output, |writer| transcription.write_midi(writer))?;
         }
     }
@@ -160,21 +153,17 @@ fn transcribe_drum_kit(args: TranscribeDrumsArgs, progress: &dyn ProgressReporte
         .input
         .canonicalize()
         .wrap_err_with(|| format!("resolve audio {}", args.input.display()))?;
-    let drumsep = args
-        .drumsep_model
-        .canonicalize()
-        .wrap_err_with(|| format!("resolve DrumSep model {}", args.drumsep_model.display()))?;
-    let adtof = args
-        .adtof_model
-        .canonicalize()
-        .wrap_err_with(|| format!("resolve ADTOF model {}", args.adtof_model.display()))?;
-    validate_output(&args.output, &[&input, &drumsep, &adtof])?;
+    validate_inference_outputs(
+        slice::from_ref(&args.output),
+        &[&input],
+        &[&args.drumsep_model, &args.adtof_model],
+    )?;
     let audio = Audio::open(&input)?;
     let environment = open_environment()?;
     let transcription = transcribe_drums(
         &audio,
-        &drumsep,
-        &adtof,
+        &args.drumsep_model,
+        &args.adtof_model,
         &environment,
         args.threads.unwrap_or_else(default_threads),
         progress,
@@ -191,11 +180,11 @@ fn predict_velocity(args: PredictVelocityArgs, progress: &dyn ProgressReporter) 
         .midi
         .canonicalize()
         .wrap_err_with(|| format!("resolve MIDI template {}", args.midi.display()))?;
-    let model = args
-        .model
-        .canonicalize()
-        .wrap_err_with(|| format!("resolve model {}", args.model.display()))?;
-    validate_output(&args.output, &[&input, &midi, &model])?;
+    validate_inference_outputs(
+        slice::from_ref(&args.output),
+        &[&input, &midi],
+        &[&args.model],
+    )?;
 
     let audio = Audio::open(&input)?;
     let template =
@@ -205,7 +194,7 @@ fn predict_velocity(args: PredictVelocityArgs, progress: &dyn ProgressReporter) 
         &audio,
         &template,
         &args.stem,
-        &model,
+        &args.model,
         &environment,
         args.threads.unwrap_or_else(default_threads),
         progress,
@@ -326,6 +315,38 @@ pub(crate) fn default_threads() -> NonZeroUsize {
     thread::available_parallelism()
         .unwrap_or(NonZeroUsize::MIN)
         .min(NonZeroUsize::new(8).unwrap())
+}
+
+fn validate_inference_outputs(
+    outputs: &[PathBuf],
+    inputs: &[&Path],
+    models: &[&Path],
+) -> Result<()> {
+    // Discover each pair through the requested path before resolving symlinks.
+    let mut model_inputs = Vec::new();
+    for &model in models {
+        let baseline = pre_cuda_model_path(model);
+        match model.canonicalize() {
+            Ok(path) => model_inputs.push(path),
+            Err(error) if error.kind() == ErrorKind::NotFound && baseline.is_some() => {}
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("resolve model {}", model.display()));
+            }
+        }
+        if let Some(baseline) = baseline {
+            model_inputs.push(
+                baseline
+                    .canonicalize()
+                    .wrap_err_with(|| format!("resolve model {}", baseline.display()))?,
+            );
+        }
+    }
+    let mut protected = inputs.to_vec();
+    protected.extend(model_inputs.iter().map(PathBuf::as_path));
+    for output in outputs {
+        validate_output(output, &protected)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_output(path: &Path, protected: &[&Path]) -> Result<()> {

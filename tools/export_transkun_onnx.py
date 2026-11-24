@@ -26,26 +26,19 @@ import json
 import math
 import os
 from pathlib import Path
-import tempfile
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from onnx_fourier import fourier
+from onnx_export import export_pair
+from onnx_verification import Verification, add_verification_arguments
+
 
 OUTPUT_NAMES = ("intervals", "velocities", "timing_offsets", "boundary_flags")
 TIMING_TOLERANCE_FRAMES = 5e-3
-DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "BS-Roformer-SW.onnx"
-
-
-class RealFFT(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, signal):
-        return torch.view_as_real(torch.fft.rfft(signal.squeeze(-1)))
-
-    @staticmethod
-    def symbolic(graph, signal):
-        return graph.op("DFT", signal, axis_i=-2, onesided_i=1)
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "transkun-2.0.onnx"
 
 
 @torch.jit.script
@@ -105,7 +98,7 @@ def timing_offsets(logits):
 
 
 class WaveformModel(nn.Module):
-    def __init__(self, model, samples):
+    def __init__(self, model, samples, optimized):
         super().__init__()
         self.model = model
         hop = model.hopSize
@@ -114,6 +107,7 @@ class WaveformModel(nn.Module):
         self.boundary_frame = round(samples / hop)
         self.hop = hop
         self.window = window
+        self.fft = fourier(window, optimized)
         self.left_pad = window // 2
         self.right_pad = (self.frames - 1) * hop + self.left_pad - samples
 
@@ -136,9 +130,9 @@ class WaveformModel(nn.Module):
         frames = blocks[:, self.frame_blocks].flatten(-2)
         centered = frames - frames.mean()
         frames = centered / (frames.std() + 1e-8)
-        signal = (frames.unsqueeze(-2) * self.windows).unsqueeze(-1)
-        # DFT uses the unnormalized FFT. Transkun uses orthonormal power.
-        power = RealFFT.apply(signal).square().sum(-1) / self.window
+        signal = frames.unsqueeze(-2) * self.windows
+        # Transkun uses orthonormal power.
+        power = self.fft(signal).square().sum(-1) / self.window
         mel = power.mean(dim=0) @ self.model.framewiseFeatureExtractor.freq2mels
         eps = self.model.framewiseFeatureExtractor.eps
         return (((mel + eps).log() - math.log(eps)) / -math.log(eps)).transpose(-1, -2)
@@ -219,13 +213,9 @@ def verification_audio(samples, sample_rate):
     return audio.unsqueeze(0)
 
 
-def verify_onnx(path, model, waveform, starts, boundary_frame):
+def verify_onnx(session, model, waveform, starts, boundary_frame):
     import numpy as np
-    import onnxruntime as ort
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = torch.get_num_threads()
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     stereo = torch.cat((waveform, 0.7 * waveform.roll(3, dims=-1)), dim=0)
     forced_starts = torch.arange(len(starts)) * boundary_frame // (len(starts) - 1)
     for name, audio, positions in (
@@ -234,7 +224,7 @@ def verify_onnx(path, model, waveform, starts, boundary_frame):
         ("silence", torch.zeros_like(waveform), starts),
     ):
         expected = reference_predictions(model, audio, positions, boundary_frame)
-        actual = session.run(list(OUTPUT_NAMES), {"waveform": audio.numpy(), "start_frames": positions.numpy()})
+        actual = session.run(OUTPUT_NAMES, {"waveform": audio.numpy(), "start_frames": positions.numpy()}, name)
         for label, result, reference in zip(OUTPUT_NAMES, actual, expected):
             if label == "timing_offsets":
                 # Upstream's FP32 continuous Bernoulli mean can cancel near 0.5.
@@ -246,7 +236,7 @@ def verify_onnx(path, model, waveform, starts, boundary_frame):
 
 
 @torch.no_grad()
-def export_model(checkpoint, config, output, samples, verify):
+def export_model(checkpoint, config, output, samples, verification):
     import onnx
 
     torch.set_num_threads(min(8, os.cpu_count() or 1))
@@ -255,14 +245,12 @@ def export_model(checkpoint, config, output, samples, verify):
         samples = math.ceil(model.segmentSizeInSecond * model.fs)
     if samples < model.hopSize:
         raise ValueError(f"chunk must contain at least one hop ({model.hopSize} samples)")
-    wrapper = WaveformModel(model, samples).eval()
     waveform = verification_audio(samples, model.fs)
     starts = torch.zeros(len(model.targetMIDIPitch), dtype=torch.long)
 
-    print(f"Exporting a {samples:,}-sample chunk at {model.fs:,} Hz ({wrapper.frames} frames).", flush=True)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".transkun-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
+    print(f"Exporting a {samples:,}-sample chunk at {model.fs:,} Hz ({math.ceil(samples / model.hopSize) + 1} frames).", flush=True)
+    def write_graph(staged, optimized):
+        wrapper = WaveformModel(model, samples, optimized).eval()
         # The TorchScript exporter preserves the decoder's tensor loops as ONNX Loop nodes.
         torch.onnx.export(
             wrapper, (waveform, starts), staged, input_names=["waveform", "start_frames"],
@@ -287,9 +275,17 @@ def export_model(checkpoint, config, output, samples, verify):
         onnx.save(graph, staged)
         del graph
         onnx.checker.check_model(str(staged), full_check=True)
-        if verify:
-            verify_onnx(staged, model, waveform, starts, wrapper.boundary_frame)
-        staged.replace(output)
+
+    def verify_pair(staged, baseline):
+        session = verification.session(
+            staged, baseline, torch.get_num_threads(), atol=TIMING_TOLERANCE_FRAMES,
+        )
+        verify_onnx(session, model, waveform, starts, round(samples / model.hopSize))
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=(checkpoint, config),
+    )
 
 
 def main(argv=None):
@@ -298,10 +294,10 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, help="Matching V2 .conf (default: bundled 2.0.conf)")
     parser.add_argument(
         "-o", "--output", type=Path, default=DEFAULT_OUTPUT,
-        help="Output ONNX (default: tools/checkpoints/BS-Roformer-SW.onnx)",
+        help="Output ONNX (default: %(default)s)",
     )
     parser.add_argument("--chunk-samples", type=int, help="Fixed chunk length (default: from model config)")
-    parser.add_argument("--verify", action="store_true", help="Compare ONNX Runtime results against PyTorch")
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
 
     pretrained = files("transkun.pretrained")
@@ -316,10 +312,9 @@ def main(argv=None):
         if path.resolve() == output.resolve() or (output.exists() and output.samefile(path)):
             parser.error(f"output would overwrite an input file: {path}")
     try:
-        export_model(checkpoint, config, output, args.chunk_samples, args.verify)
+        export_model(checkpoint, config, output, args.chunk_samples, Verification(args))
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {output}")
 
 
 if __name__ == "__main__":

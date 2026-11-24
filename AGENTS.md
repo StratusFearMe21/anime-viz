@@ -465,7 +465,7 @@ partial downloads, and processing caches private. See
 - `uv run --python 3.12 --script tools/export_transkun_onnx.py
   --output tools/checkpoints/transkun-2.0.onnx --verify` exports the bundled
   Transkun V2 checkpoint to the path used by the piano stage. The exporter runs
-  in an isolated CPU environment and defaults to `tools/checkpoints/BS-Roformer-SW.onnx`
+  in an isolated CPU environment and defaults to `tools/checkpoints/transkun-2.0.onnx`
   when `--output` is omitted.
   The single-file FP32 opset 17 graph takes one fixed-size PCM chunk (mono or
   stereo), plus per-pitch start frames. It includes signal preprocessing,
@@ -626,11 +626,25 @@ partial downloads, and processing caches private. See
   plugin from `OSCILI_OPENVINO_EP` or beside the executable, or use devices
   from a plugin already registered on the caller's environment. Prefer an
   OpenVINO GPU to an OpenVINO CPU and request FP32. Keep the bundled CUDA
-  runtime usable with the plugin. If an accelerator fails to open the model or
-  run a chunk, try the next provider in a fresh session. Retry only the failed
-  chunk and reuse the replacement session. Validate the model metadata and
-  tensor shapes on replacement. Caller-supplied sessions and `load_cpu` retain
-  their explicit provider selection.
+  runtime usable with the plugin. In the automatic provider chain, CUDA opens
+  the requested graph. Other providers prefer the same filename under
+  `baseline-pre-cuda/` inside the requested graph's parent directory. If that
+  copy is absent, use the requested graph. Keep external data alongside its
+  graph. If a provider fails to open or validate its graph, try the next one.
+  For inference errors, retry only the failed chunk and reuse the replacement
+  session after checking model metadata and tensor shapes. Explicit
+  `load_cpu` opens the caller's exact path and `from_session` uses the supplied
+  session.
+- Export both portable FP32 graphs from the same checkpoint by default. Write
+  the optimized graph to the requested output and the same-named baseline under
+  `baseline-pre-cuda/` beside it. Use batched matrix products for the CUDA-friendly
+  Fourier transforms and strided convolutions for Tsumugi's fused CQT.
+  The baseline uses ONNX STFT or DFT. Preserve matching waveform, frame and
+  tensor contracts. `--verify` checks the staged pair and upstream PyTorch on
+  CPU. `--verify-cuda` runs the optimized graph on CUDA with TF32 disabled.
+  `--verify-baseline DIR` adds the same-named previous graph on CPU.
+  Keep SongFormer's external data alongside both graphs. See
+  [CUDA export and parity](tools/README.md#cuda-export-and-parity).
 - The native pipeline uses Transkun for piano and MDX23C DrumSep with ADTOF
   for drums. Use the transcription-only `tsumugi-guitar_v1_5.onnx`,
   `tsumugi-vocal_harmony_v1_5.onnx`, `tsumugi-other_v1_5.onnx`, and

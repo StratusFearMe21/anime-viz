@@ -22,7 +22,6 @@ import argparse
 from importlib.resources import files
 import json
 from pathlib import Path
-import tempfile
 
 from adtof_pytorch import ADTOFFrameRNN, FRAME_RNN_THRESHOLDS, LABELS_5, PeakPicker, load_pytorch_weights
 from adtof_pytorch.audio import create_adtof_processor
@@ -32,41 +31,36 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from onnx_fourier import windowed_fourier
+from onnx_export import export_pair
+from onnx_verification import Verification, add_verification_arguments
+
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "adtof-plus.onnx"
 
 
 class WaveformModel(nn.Module):
-    def __init__(self, model, processor):
+    def __init__(self, model, processor, optimized):
         super().__init__()
         self.model = model
         self.window_samples = processor.n_fft
         self.hop_samples = processor.hop_length
-        self.register_buffer(
-            "window", torch.from_numpy(np.hanning(self.window_samples).astype(np.float32)),
-        )
+        window = torch.from_numpy(np.hanning(self.window_samples).astype(np.float32))
+        self.stft = windowed_fourier(window, self.hop_samples, optimized)
         self.register_buffer("filterbank", torch.from_numpy(processor.filterbank.T.copy()))
 
     def forward(self, waveform):
         # The upstream librosa frontend uses centered, zero-padded Hann windows.
         half_window = self.window_samples // 2
         padded = F.pad(waveform, (half_window, half_window))
-        spectrum = torch.stft(
-            padded, self.window_samples, hop_length=self.hop_samples, window=self.window,
-            center=False, return_complex=False,
-        )
+        spectrum = self.stft(padded.unsqueeze(0))[0]
         # Match the upstream magnitude filterbank by dropping the Nyquist bin.
-        magnitude = spectrum[:-1].square().sum(dim=-1).sqrt().T
+        magnitude = spectrum[:, :-1].square().sum(dim=-1).sqrt()
         features = torch.log10(1 + magnitude @ self.filterbank)
         return self.model(features[None, :, :, None])[0]
 
 
-def verify_onnx(path, model, processor):
-    import onnxruntime as ort
-
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = torch.get_num_threads()
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+def verify_onnx(session, model, processor):
     rng = np.random.default_rng(42)
     hop = processor.hop_length
     time = np.arange(157 * hop + 19, dtype=np.float32) / processor.sample_rate
@@ -84,7 +78,7 @@ def verify_onnx(path, model, processor):
         spectrogram = processor.apply_filterbank(processor.compute_stft(waveform)).T
         features = torch.from_numpy(spectrogram)[None, :, :, None]
         expected = model(features)[0].numpy()
-        actual, = session.run(["activations"], {"waveform": waveform})
+        actual, = session.run(["activations"], {"waveform": waveform}, name)
         expected_shape = (1 + len(waveform) // hop, len(LABELS_5))
         if actual.shape != expected_shape:
             raise ValueError(f"{name}: expected output shape {expected_shape}, got {actual.shape}")
@@ -96,16 +90,14 @@ def verify_onnx(path, model, processor):
 
 
 @torch.inference_mode()
-def export_model(weights, output, verify):
+def export_model(weights, output, verification):
     torch.set_num_threads(min(torch.get_num_threads(), 4))
     processor = create_adtof_processor()
     model = ADTOFFrameRNN(n_bins=processor.get_n_bins()).eval()
     load_pytorch_weights(model, str(weights), strict=True)
-    wrapper = WaveformModel(model, processor).eval()
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".adtof-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
+    def write_graph(staged, optimized):
+        wrapper = WaveformModel(model, processor, optimized).eval()
         torch.onnx.export(
             wrapper, (torch.zeros(100 * processor.hop_length),), staged,
             input_names=["waveform"], output_names=["activations"], opset_version=17,
@@ -123,9 +115,17 @@ def export_model(weights, output, verify):
         })
         onnx.checker.check_model(graph, full_check=True)
         onnx.save(graph, staged)
-        if verify:
-            verify_onnx(staged, model, processor)
-        staged.replace(output)
+
+    def verify_pair(staged, baseline):
+        session = verification.session(
+            staged, baseline, torch.get_num_threads(), rtol=1e-4, atol=2e-5,
+        )
+        verify_onnx(session, model, processor)
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=(weights,),
+    )
 
 
 def main(argv=None):
@@ -134,9 +134,7 @@ def main(argv=None):
         "-o", "--output", type=Path, default=DEFAULT_OUTPUT,
         help="Output ONNX (default: tools/checkpoints/adtof-plus.onnx)",
     )
-    parser.add_argument(
-        "--verify", action="store_true", help="Compare ONNX Runtime results against upstream PyTorch",
-    )
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
     if args.output.suffix.lower() != ".onnx":
         parser.error("output must have an .onnx extension")
@@ -147,10 +145,9 @@ def main(argv=None):
     if args.output.resolve() == weights.resolve() or (args.output.exists() and args.output.samefile(weights)):
         parser.error("output would overwrite the ADTOF weights")
     try:
-        export_model(weights, args.output, args.verify)
+        export_model(weights, args.output, Verification(args))
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {args.output}")
 
 
 if __name__ == "__main__":

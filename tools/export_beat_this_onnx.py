@@ -23,7 +23,6 @@
 
 import argparse
 from pathlib import Path
-import tempfile
 
 from beat_this.inference import load_model, split_predict_aggregate
 from beat_this.preprocessing import LogMelSpect
@@ -33,6 +32,10 @@ from rotary_embedding_torch import RotaryEmbedding
 import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
+
+from onnx_fourier import windowed_fourier
+from onnx_export import export_pair
+from onnx_verification import Verification, add_verification_arguments
 
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkpoints" / "beat-this-final0.onnx"
@@ -44,26 +47,23 @@ OUTPUT_NAMES = ("beat_logits", "downbeat_logits")
 
 
 class LogMelFrontend(nn.Module):
-    def __init__(self, upstream):
+    def __init__(self, upstream, optimized):
         super().__init__()
         mel = upstream.spect_class
         self.fft_size = mel.spectrogram.n_fft
         self.hop_samples = mel.spectrogram.hop_length
         self.log_multiplier = upstream.log_multiplier
-        self.register_buffer("window", mel.spectrogram.window)
+        self.stft = windowed_fourier(mel.spectrogram.window, self.hop_samples, optimized)
         self.register_buffer("filterbank", mel.mel_scale.fb)
 
     def forward(self, waveform: Tensor) -> Tensor:
-        # Use the upstream centered, reflect-padded Hann frontend. ONNX STFT
-        # takes real/imaginary pairs and needs explicit frame-length normalization.
+        # Retain the upstream centered, reflect-padded Hann frontend and
+        # normalize by the square root of the FFT length.
         half_window = self.fft_size // 2
         padded = F.pad(waveform.unsqueeze(0), (half_window, half_window), mode="reflect")
-        spectrum = torch.stft(
-            padded, self.fft_size, hop_length=self.hop_samples,
-            window=self.window, center=False, return_complex=False,
-        )[0]
+        spectrum = self.stft(padded)[0]
         magnitude = spectrum.square().sum(dim=-1).sqrt() / (self.fft_size ** 0.5)
-        return torch.log1p(self.log_multiplier * (magnitude.T @ self.filterbank))
+        return torch.log1p(self.log_multiplier * (magnitude @ self.filterbank))
 
 
 class ChunkModel(nn.Module):
@@ -126,16 +126,12 @@ def export_graph(path, model, frontend):
     )
 
 
-def verify_onnx(path, model, upstream, frontend):
-    import onnxruntime as ort
-
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = torch.get_num_threads()
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+def verify_onnx(session, model, upstream):
     generator = torch.Generator().manual_seed(42)
-    hop = frontend.hop_samples
+    spectrogram = upstream.spect_class.spectrogram
+    hop = spectrogram.hop_length
     for name, samples in (
-        ("minimum input", frontend.fft_size // 2 + 1),
+        ("minimum input", spectrogram.n_fft // 2 + 1),
         ("short waveform", 103 * hop + 11),
         ("last single-chunk frame count", HOP_FRAMES * hop - 1),
         ("first two-chunk frame count", HOP_FRAMES * hop),
@@ -149,7 +145,7 @@ def verify_onnx(path, model, upstream, frontend):
             spect=upstream(waveform), chunk_size=WINDOW_FRAMES, border_size=BORDER_FRAMES,
             overlap_mode="keep_first", model=model,
         )
-        actual = session.run(list(OUTPUT_NAMES), {"waveform": waveform.numpy()})
+        actual = session.run(OUTPUT_NAMES, {"waveform": waveform.numpy()}, name)
         maximum_error = 0.0
         for key, logits in zip(("beat", "downbeat"), actual, strict=True):
             if logits.shape != (samples // hop + 1,):
@@ -161,14 +157,12 @@ def verify_onnx(path, model, upstream, frontend):
 
 
 @torch.no_grad()
-def export_model(checkpoint, output, verify):
+def export_model(checkpoint, output, verification):
     torch.set_num_threads(min(torch.get_num_threads(), 4))
     upstream = LogMelSpect(sample_rate=SAMPLE_RATE)
-    frontend = LogMelFrontend(upstream).eval()
     model = load_model(str(checkpoint), device="cpu")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".beat-this-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
+    def write_graph(staged, optimized):
+        frontend = LogMelFrontend(upstream, optimized).eval()
         export_graph(staged, model, frontend)
         graph = onnx.load(staged)
         onnx.helper.set_model_props(graph, {
@@ -183,9 +177,17 @@ def export_model(checkpoint, output, verify):
         })
         onnx.checker.check_model(graph, full_check=True)
         onnx.save(graph, staged)
-        if verify:
-            verify_onnx(staged, model, upstream, frontend)
-        staged.replace(output)
+
+    def verify_pair(staged, baseline):
+        session = verification.session(
+            staged, baseline, torch.get_num_threads(), rtol=1e-3, atol=1e-3,
+        )
+        verify_onnx(session, model, upstream)
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=(checkpoint,) if isinstance(checkpoint, Path) else (),
+    )
 
 
 def main(argv=None):
@@ -196,9 +198,7 @@ def main(argv=None):
     parser.add_argument(
         "-o", "--output", type=Path, default=DEFAULT_OUTPUT, help="ONNX destination (default: %(default)s)",
     )
-    parser.add_argument(
-        "--verify", action="store_true", help="Compare CPU ONNX Runtime logits against upstream PyTorch",
-    )
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
     if args.output.suffix.lower() != ".onnx":
         parser.error("output must have an .onnx extension")
@@ -211,10 +211,9 @@ def main(argv=None):
         if args.output.exists() and args.output.samefile(checkpoint):
             parser.error("output would overwrite the checkpoint")
     try:
-        export_model(checkpoint or "final0", args.output, args.verify)
+        export_model(checkpoint or "final0", args.output, Verification(args))
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {args.output}")
 
 
 if __name__ == "__main__":

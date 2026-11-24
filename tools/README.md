@@ -15,6 +15,39 @@ pipeline and individual inference commands.
 The exporters below prepare the models for ONNX Runtime.
 [MIDI companions and required models](../README.md#midi-companions).
 
+## CUDA export and parity
+
+Each exporter writes a CUDA-friendly FP32 graph in `tools/checkpoints/` and
+a same-named FP32 baseline in `tools/checkpoints/baseline-pre-cuda/`. With
+`--output PATH`, it writes the baseline under `baseline-pre-cuda/` in the
+chosen output's parent directory. Keep each SongFormer graph beside its own
+`.data` file. Both graphs use the same weights, inputs, outputs, and metadata.
+The CUDA-friendly graphs use batched Fourier matrix products or fused CQT
+convolutions. The baseline graphs use standard ONNX STFT or DFT operators.
+[Automatic provider fallback](../README.md#onnx-runtime-execution-providers).
+
+`--verify` compares the two staged graphs on CPU and checks upstream PyTorch
+parity. `--verify-cuda` runs the optimized graph on CUDA with TF32 disabled
+and the staged baseline on CPU. `--verify-baseline DIR` also compares with a
+previous ONNX graph of the same name in `DIR` on CPU. The exporter publishes
+the pair after the requested checks pass.
+
+Use an `onnxruntime-gpu` installation compatible with the CUDA and cuDNN on
+your system. For the standalone uv exporters, install the GPU wheel into a
+separate directory and expose it through `PYTHONPATH`. This keeps the original
+exporter environment intact and makes Python import the GPU wheel first.
+The following command verifies the newly exported pair.
+
+```sh
+uv pip install --python 3.12 --target /tmp/oscili-ort-gpu-312 --no-deps onnxruntime-gpu==1.32.0
+PYTHONPATH=/tmp/oscili-ort-gpu-312 uv run --python 3.12 --script tools/export_beat_this_onnx.py \
+  --verify-cuda
+```
+
+Use the same options with the model-specific commands below. Build the
+GPU wheel overlay for the Python version selected by the exporter environment.
+[ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
+
 Stem loudness analysis runs natively in Rust, using `rodio`, `rayon` and `biquad`.
 `LOUDNESS_INTERVAL_BEATS` in `crates/oscili-process/src/process.rs` defaults to one quarter-note beat.
 Only piano, guitar, other and bass participate; drums and vocals are excluded
@@ -212,6 +245,8 @@ The native library and CLI handle whole-track inference with
 
 First [export the velocity graph](#export-tsumugi-velocity-prediction-to-onnx).
 Pass that file to `--velocity-model` when exporting a transcription variant.
+The combined baseline uses the paired velocity baseline when available.
+For a standalone velocity input, both graphs embed the supplied file.
 
 ```sh
 uv run --project tools/tsumugi --locked --with onnx==1.23.2 --with onnxruntime==1.32.0 \
@@ -293,8 +328,8 @@ uv run --python 3.12 --script tools/export_transkun_onnx.py \
 The exporter uses the Transkun 2.0.1 package's bundled `2.0.pt` weights and
 `2.0.conf` configuration. To use another V2 checkpoint, pass its `.pt` path
 and select its matching `.conf` with `--config`. The exporter defaults to
-`tools/checkpoints/BS-Roformer-SW.onnx`. The explicit `--output` above saves the
-model where the piano stage looks for it. The exporter checks the graph
+`tools/checkpoints/transkun-2.0.onnx`, the path used by the piano stage.
+The exporter checks the graph
 before replacing the destination. `--verify` compares intervals, velocities,
 and boundary flags exactly against PyTorch and allows 0.005 frames of timing
 error for differences in floating-point evaluation (about 0.12 ms at 44.1 kHz).

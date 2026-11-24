@@ -21,6 +21,7 @@ use crate::{
     },
     midi::{MergedTempoMap, StemRouting, Transcription, merge_transcriptions},
     progress::with_spinner,
+    session::pre_cuda_model_path,
     stem_loudness, track_beats, transcribe_drums, transcribe_piano,
 };
 
@@ -231,7 +232,11 @@ struct Pipeline<'a> {
 impl Pipeline<'_> {
     fn model(&self, filename: &str) -> Result<PathBuf> {
         let path = self.models.join(filename);
-        ensure!(path.is_file(), "missing ONNX model {}", path.display());
+        ensure!(
+            path.is_file() || pre_cuda_model_path(&path).is_some(),
+            "missing ONNX model {}",
+            path.display()
+        );
         Ok(path)
     }
 

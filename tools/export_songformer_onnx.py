@@ -7,11 +7,15 @@ import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 from unittest.mock import patch
 
 import torch
 from torch import nn
+from torch.nn import functional as F
+
+from onnx_export import export_pair
+from onnx_fourier import windowed_fourier
+from onnx_verification import Verification, add_verification_arguments
 
 MODEL_ID = "ASLP-lab/SongFormer"
 REVISION = "a75880ed1b7375ac71860ec6c4fc9c899cf99515"
@@ -45,22 +49,18 @@ def load_model(revision):
 class MelSpectrogram(nn.Module):
     """Use the upstream mel filters with an ONNX-compatible real/imaginary STFT."""
 
-    def __init__(self, frontend):
+    def __init__(self, frontend, optimized):
         super().__init__()
         mel = frontend.mel_stft
         spectrogram = mel.spectrogram
-        self.register_buffer("window", spectrogram.window)
-        self.fft_size = spectrogram.n_fft
-        self.hop_size = spectrogram.hop_length
+        self.padding = spectrogram.n_fft // 2
+        self.stft = windowed_fourier(spectrogram.window, spectrogram.hop_length, optimized)
         self.mel_scale = mel.mel_scale
         self.to_db = frontend.amplitude_to_db
 
     def forward(self, waveform):
-        spectrum = torch.stft(
-            waveform, self.fft_size, self.hop_size, window=self.window,
-            return_complex=False,
-        )
-        power = spectrum.square().sum(dim=-1)
+        waveform = F.pad(waveform, (self.padding, self.padding), mode="reflect")
+        power = self.stft(waveform).square().sum(dim=-1).transpose(-1, -2)
         return self.to_db(self.mel_scale(power))[..., :-1]
 
 
@@ -79,10 +79,10 @@ class RotaryPositions(nn.Module):
 
 
 class AudioEncoder(nn.Module):
-    def __init__(self, encoder):
+    def __init__(self, encoder, optimized):
         super().__init__()
         feature = "melspec_2048"
-        self.mel = MelSpectrogram(encoder.preprocessor_melspec_2048)
+        self.mel = MelSpectrogram(encoder.preprocessor_melspec_2048, optimized)
         self.mean = encoder.stat[f"{feature}_mean"]
         self.std = encoder.stat[f"{feature}_std"]
         self.conv = encoder.conv
@@ -100,10 +100,10 @@ class AudioEncoder(nn.Module):
 
 
 class AudioEmbeddings(nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, optimized):
         super().__init__()
-        self.musicfm = AudioEncoder(model.musicfm)
-        self.muq = AudioEncoder(model.muq.model)
+        self.musicfm = AudioEncoder(model.musicfm, optimized)
+        self.muq = AudioEncoder(model.muq.model, optimized)
 
     def forward(self, waveform):
         return self.musicfm(waveform), self.muq(waveform)
@@ -188,7 +188,7 @@ def reference_logits(model):
     return examples
 
 
-def export_graph(model, dataset_id, path):
+def export_graph(model, dataset_id, path, optimized):
     from x_transformers import x_transformers
 
     def trace_size(tensor, pattern):
@@ -200,7 +200,7 @@ def export_graph(model, dataset_id, path):
     # Trace the neural components and script the audio slicing so the final
     # partial local piece and the output length remain dynamic in ONNX.
     waveform = torch.zeros(1, SAMPLE_RATE)
-    encoder = torch.jit.trace(AudioEmbeddings(model).eval(), waveform, check_trace=False)
+    encoder = torch.jit.trace(AudioEmbeddings(model, optimized).eval(), waveform, check_trace=False)
     embeddings = torch.zeros(1, 25, model.songformer.config.input_dim_raw)
     with patch.object(x_transformers, "size", trace_size):
         head = torch.jit.trace(SectionHead(model, dataset_id).eval(), embeddings, check_trace=False)
@@ -252,29 +252,27 @@ def pack_weights(graph, graph_path, output_name):
     return target
 
 
-def verify(path, examples, threads):
+def verify(session, examples):
     import numpy as np
-    import onnxruntime as ort
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = threads
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     for waveform, expected in examples:
-        actual = session.run(list(OUTPUT_NAMES), {"waveform": waveform})
+        label = f"{waveform.shape[1] / SAMPLE_RATE:.3f} s waveform"
+        actual = session.run(OUTPUT_NAMES, {"waveform": waveform}, label)
         for name, got, want in zip(OUTPUT_NAMES, actual, expected, strict=True):
             np.testing.assert_allclose(got, want, rtol=3e-3, atol=3e-3, err_msg=name)
-        print(f"Verified {waveform.shape[1] / SAMPLE_RATE:.3f} s waveform against Hugging Face PyTorch", flush=True)
+        print(f"Verified {label} against Hugging Face PyTorch", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, default=DEFAULT_OUTPUT, help="ONNX destination")
     parser.add_argument("--revision", default=REVISION, help="Hugging Face revision (default: %(default)s)")
-    parser.add_argument("--verify", action="store_true", help="Compare ONNX Runtime CPU with upstream PyTorch")
+    add_verification_arguments(parser)
     parser.add_argument("--threads", type=int, default=8, help="CPU inference threads (default: %(default)s)")
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be positive")
+    verification = Verification(args)
 
     import onnx
 
@@ -292,13 +290,11 @@ def main():
             for index, masked in enumerate(model.dataset_id2label_mask[dataset_id])
             if not masked
         }
-        examples = reference_logits(model) if args.verify else []
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".songformer-") as directory:
-            path = Path(directory) / "export.onnx"
+        examples = reference_logits(model) if verification.enabled else []
+
+        def write_graph(path, optimized):
             print("Exporting the two audio encoders and section classifier", flush=True)
-            export_graph(model, dataset_id, path)
-            del model
+            export_graph(model, dataset_id, path, optimized)
             graph = onnx.load(path, load_external_data=False)
             function_output, boundary_output = graph.graph.output
             function_shape = function_output.type.tensor_type.shape.dim
@@ -317,14 +313,15 @@ def main():
             })
             onnx.save(graph, path)
             onnx.checker.check_model(str(path))
-            if examples:
-                verify(path, examples, args.threads)
-            if weights is not None:
-                final_weights = output.with_name(weights.name)
-                os.replace(weights, final_weights)
-                print(f"Wrote {final_weights}", flush=True)
-            os.replace(path, output)
-    print(f"Wrote {output}", flush=True)
+            return weights
+
+        def verify_pair(staged, baseline):
+            nonlocal model
+            model = None
+            session = verification.session(staged, baseline, args.threads, rtol=3e-3, atol=3e-3)
+            verify(session, examples)
+
+        export_pair(output, write_graph, verify_pair if verification.enabled else None)
 
 
 if __name__ == "__main__":

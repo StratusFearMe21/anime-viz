@@ -21,7 +21,9 @@ import argparse
 import json
 import os
 from pathlib import Path
-import tempfile
+
+from onnx_export import export_pair
+from onnx_verification import Verification, add_verification_arguments
 
 
 STEMS = ("bass", "drums", "other", "vocals", "guitar", "piano")
@@ -58,32 +60,11 @@ def load_config(path):
     return config
 
 
-def waveform_model(torch, model, samples):
+def waveform_model(torch, model, samples, optimized):
     from torch import nn
     from torch.nn import functional as F
 
-    class STFT(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, audio, window, n_fft, hop, frames):
-            spectrum = torch.stft(audio.squeeze(-1), n_fft, hop, window=window, center=False, return_complex=True)
-            return torch.view_as_real(spectrum.transpose(1, 2))
-
-        @staticmethod
-        def symbolic(graph, audio, window, n_fft, hop, frames):
-            step = graph.op("Constant", value_t=torch.tensor(hop))
-            length = graph.op("Constant", value_t=torch.tensor(n_fft))
-            spectrum = graph.op("STFT", audio, step, window, length, onesided_i=1)
-            return spectrum.setType(audio.type().with_sizes([2, frames, n_fft // 2 + 1, 2]))
-
-    class InverseDFT(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, spectrum, shape):
-            return torch.view_as_real(torch.fft.ifft(torch.view_as_complex(spectrum.contiguous())))
-
-        @staticmethod
-        def symbolic(graph, spectrum, shape):
-            transformed = graph.op("DFT", spectrum, axis_i=-2, inverse_i=1)
-            return transformed.setType(spectrum.type().with_sizes(shape))
+    from onnx_fourier import fourier, windowed_fourier
 
     class WaveformModel(nn.Module):
         def __init__(self):
@@ -104,6 +85,8 @@ def waveform_model(torch, model, samples):
                 self.register_buffer(f"{axis}_cos", angles.cos().repeat_interleave(2, dim=-1))
                 self.register_buffer(f"{axis}_sin", angles.sin().repeat_interleave(2, dim=-1))
             window = model.stft_window_fn()
+            self.stft = windowed_fourier(window, self.hop, optimized)
+            self.ifft = fourier(self.n_fft, optimized, inverse=True)
             self.register_buffer("window", window)
             envelope = self.overlap_add(window.square().expand(self.frames, -1))
             self.register_buffer("window_envelope", envelope[self.pad : self.pad + samples])
@@ -144,7 +127,7 @@ def waveform_model(torch, model, samples):
         def forward(self, waveform):
             padded = F.pad(waveform.reshape(2, samples), (self.pad, self.pad), mode="reflect")
             # The mask network expects frequency, channel, then real/imaginary.
-            spectrum = STFT.apply(padded.unsqueeze(-1), self.window, self.n_fft, self.hop, self.frames)
+            spectrum = self.stft(padded)
             spectrum = spectrum.permute(1, 2, 0, 3)
             features = self.model.band_split(spectrum.flatten(1).unsqueeze(0))
 
@@ -167,28 +150,23 @@ def waveform_model(torch, model, samples):
             positive = torch.stack((real, imag), dim=-1)
             negative = torch.stack((real[:, :, 1:-1].flip(2), -imag[:, :, 1:-1].flip(2)), dim=-1)
             spectrum = torch.cat((positive, negative), dim=2).permute(0, 3, 1, 2, 4)
-            inverse_shape = [len(STEMS), 2, self.frames, self.n_fft, 2]
-            time_frames = InverseDFT.apply(spectrum, inverse_shape)[..., 0] * self.window
+            time_frames = self.ifft.inverse_real(spectrum) * self.window
             audio = self.overlap_add(time_frames)[..., self.pad : self.pad + samples]
             return (audio / self.window_envelope).reshape(1, len(STEMS), 2, samples)
 
     return WaveformModel().eval()
 
 
-def verify_onnx(path, model, waveform):
+def verify_onnx(session, model, waveform):
     import numpy as np
-    import onnxruntime as ort
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = min(8, os.cpu_count() or 1)
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     expected = model(waveform).numpy()
-    (actual,) = session.run(["stems"], {"waveform": waveform.numpy()})
+    (actual,) = session.run(["stems"], {"waveform": waveform.numpy()}, "stereo chunk")
     np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=2e-4, equal_nan=False)
     print(f"ONNX Runtime verified against PyTorch (max absolute error {np.max(np.abs(actual - expected)):.3g}).", flush=True)
 
 
-def export_model(checkpoint, config_path, output, chunk_samples, verify):
+def export_model(checkpoint, config_path, output, chunk_samples, verification):
     import onnx
     import torch
     from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer
@@ -205,31 +183,38 @@ def export_model(checkpoint, config_path, output, chunk_samples, verify):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
     model.load_state_dict(state, strict=True, assign=True)
     del state
-    wrapper = waveform_model(torch, model, chunk_samples)
     waveform = 0.1 * torch.randn((1, 2, chunk_samples), generator=torch.Generator().manual_seed(0))
 
     print(f"Exporting one stereo chunk of {chunk_samples} samples at 44,100 Hz.", flush=True)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".bs-roformer-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
-        with torch.no_grad():
-            torch.onnx.export(
-                wrapper, (waveform,), staged, input_names=["waveform"], output_names=["stems"],
-                opset_version=17, dynamo=False, external_data=False,
-            )
-            graph = onnx.load(staged)
-            onnx.helper.set_model_props(graph, {
-                "sample_rate": "44100",
-                "chunk_samples": str(chunk_samples),
-                "stem_names": json.dumps(STEMS),
-            })
-            onnx.save(graph, staged)
-            del graph
-            onnx.checker.check_model(str(staged), full_check=True)
-            if verify:
-                print("Comparing all six stems with the original PyTorch model.", flush=True)
-                verify_onnx(staged, model, waveform)
-        staged.replace(output)
+    @torch.no_grad()
+    def write_graph(staged, optimized):
+        wrapper = waveform_model(torch, model, chunk_samples, optimized)
+        torch.onnx.export(
+            wrapper, (waveform,), staged, input_names=["waveform"], output_names=["stems"],
+            opset_version=17, dynamo=False, external_data=False,
+        )
+        graph = onnx.load(staged)
+        onnx.helper.set_model_props(graph, {
+            "sample_rate": "44100",
+            "chunk_samples": str(chunk_samples),
+            "stem_names": json.dumps(STEMS),
+        })
+        onnx.save(graph, staged)
+        del graph
+        onnx.checker.check_model(str(staged), full_check=True)
+
+    @torch.no_grad()
+    def verify_pair(staged, baseline):
+        print("Comparing all six stems with the original PyTorch model.", flush=True)
+        session = verification.session(
+            staged, baseline, torch.get_num_threads(), rtol=3e-3, atol=2e-4,
+        )
+        verify_onnx(session, model, waveform)
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=(checkpoint, config_path),
+    )
 
 
 def main(argv=None):
@@ -241,7 +226,7 @@ def main(argv=None):
         help="Output ONNX (default: tools/checkpoints/BS-Roformer-SW.onnx)",
     )
     parser.add_argument("--chunk-samples", type=int, help="Fixed input chunk length (default: from the YAML)")
-    parser.add_argument("--verify", action="store_true", help="Compare outputs against PyTorch in ONNX Runtime")
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
 
     config = args.config or args.checkpoint.with_suffix(".yaml")
@@ -254,10 +239,9 @@ def main(argv=None):
     if output.suffix.lower() != ".onnx":
         parser.error("output must have an .onnx extension")
     try:
-        export_model(args.checkpoint, config, output, args.chunk_samples, args.verify)
+        export_model(args.checkpoint, config, output, args.chunk_samples, Verification(args))
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
-    print(f"Saved {output}")
 
 
 if __name__ == "__main__":

@@ -8,11 +8,15 @@ import math
 import os
 from pathlib import Path
 import sys
-import tempfile
+
+from onnx_export import baseline_path, export_pair
+from onnx_verification import Verification, add_verification_arguments, open_session
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from onnx_fourier import BaselineWindowedFourierTransform
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -42,40 +46,32 @@ from instrument_agnostic_amt.taxonomy.instrument_classes import (  # noqa: E402
 from instrument_agnostic_amt.velocity.stems import STEM_CLASS_BY_NAME  # noqa: E402
 
 
-class STFT(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, audio, window, fft_size, hop, frames):
-        spectrum = torch.stft(audio.squeeze(-1), fft_size, hop, window=window,
-                              center=False, return_complex=True)
-        return torch.view_as_real(spectrum.transpose(-1, -2))
-
-    @staticmethod
-    def symbolic(graph, audio, window, fft_size, hop, frames):
-        step = graph.op("Constant", value_t=torch.tensor(hop))
-        length = graph.op("Constant", value_t=torch.tensor(fft_size))
-        return graph.op("STFT", audio, step, window, length, onesided_i=1).setType(
-            audio.type().with_sizes([2, frames, fft_size // 2 + 1, 2])
-        )
-
-
 class RealCQT(nn.Module):
-    """Reuse the checkpoint frontend's filters with real-valued ONNX operations."""
+    """Use the checkpoint's CQT filters with separate or fused Fourier analysis."""
 
-    def __init__(self, cqt, samples=None):
+    def __init__(self, cqt, samples=None, *, optimized):
         super().__init__()
         self.hop_length = cqt.hop_length
         self.fft_sizes = cqt.fft_sizes
         self.resamplers = cqt.resamplers
         self.frames = None if samples is None else math.ceil(samples / self.hop_length)
-        self.stage_frames = [
-            None if samples is None else math.ceil(samples / (2 ** i)) // (self.hop_length // (2 ** i)) + 1
-            for i in range(len(self.fft_sizes))
-        ]
-        for i in range(len(self.fft_sizes)):
-            kernel = getattr(cqt, f"cqt_kernel_{i}").T
-            self.register_buffer(f"kernel_real_{i}", kernel.real.contiguous())
-            self.register_buffer(f"kernel_imag_{i}", kernel.imag.contiguous())
-            self.register_buffer(f"window_{i}", getattr(cqt, f"window_{i}"))
+        self.optimized = optimized
+        self.baseline_stfts = nn.ModuleList()
+        for i, fft_size in enumerate(self.fft_sizes):
+            kernel = getattr(cqt, f"cqt_kernel_{i}")
+            window = getattr(cqt, f"window_{i}")
+            if optimized:
+                # Multiplying a frame's one-sided DFT by the CQT kernel
+                # equals a time-domain dot product with this zero-extended DFT.
+                weights = torch.fft.fft(kernel.to(torch.complex128), n=fft_size) * window
+                weights = torch.cat((weights.real, weights.imag)).float().unsqueeze(1)
+                self.register_buffer(f"weights_{i}", weights)
+            else:
+                self.baseline_stfts.append(BaselineWindowedFourierTransform(
+                    window, self.hop_length // (2 ** i),
+                ))
+                self.register_buffer(f"kernel_real_{i}", kernel.T.real.contiguous())
+                self.register_buffer(f"kernel_imag_{i}", kernel.T.imag.contiguous())
 
     def forward(self, audio):
         frames = self.frames
@@ -85,14 +81,17 @@ class RealCQT(nn.Module):
         for i, fft_size in enumerate(self.fft_sizes):
             hop = self.hop_length // (2 ** i)
             padded = F.pad(audio, (fft_size // 2, fft_size // 2), mode="reflect")
-            spectrum = STFT.apply(padded.unsqueeze(-1), getattr(self, f"window_{i}"),
-                                  fft_size, hop, self.stage_frames[i])
-            real, imag = spectrum[:, :frames].unbind(dim=-1)
-            kernel_real = getattr(self, f"kernel_real_{i}")
-            kernel_imag = getattr(self, f"kernel_imag_{i}")
-            cqt_real = real @ kernel_real - imag @ kernel_imag
-            cqt_imag = real @ kernel_imag + imag @ kernel_real
-            octaves.append((cqt_real.square() + cqt_imag.square()).sqrt().transpose(-1, -2))
+            if self.optimized:
+                projected = F.conv1d(padded.unsqueeze(1), getattr(self, f"weights_{i}"), stride=hop)
+                cqt_real, cqt_imag = projected[..., :frames].chunk(2, dim=1)
+            else:
+                spectrum = self.baseline_stfts[i](padded)[:, :frames]
+                real, imag = spectrum[..., 0], spectrum[..., 1]
+                kernel_real = getattr(self, f"kernel_real_{i}")
+                kernel_imag = getattr(self, f"kernel_imag_{i}")
+                cqt_real = (real @ kernel_real - imag @ kernel_imag).transpose(-1, -2)
+                cqt_imag = (real @ kernel_imag + imag @ kernel_real).transpose(-1, -2)
+            octaves.append((cqt_real.square() + cqt_imag.square()).sqrt())
             if i < len(self.resamplers):
                 audio = self.resamplers[i](audio.unsqueeze(1)).squeeze(1)
         return torch.cat(octaves[::-1], dim=1)
@@ -155,7 +154,7 @@ def interval_mean(features, track, begin, end):
 
 
 class WaveformModel(nn.Module):
-    def __init__(self, model, samples):
+    def __init__(self, model, samples, optimized):
         super().__init__()
         self.model = deepcopy(model)
         self.samples = samples
@@ -163,7 +162,7 @@ class WaveformModel(nn.Module):
         self.slots = model.config.num_pitch_slots
         self.frames = math.ceil(samples / self.hop)
         feature_extractor = self.model.backbone.feature_extractor
-        feature_extractor.cqt = RealCQT(feature_extractor.cqt, samples)
+        feature_extractor.cqt = RealCQT(feature_extractor.cqt, samples, optimized=optimized)
         self.interval_instruments = model._use_interval_instrument_head
 
     def forward(self, waveform, valid_audio_samples, start_frames):
@@ -376,16 +375,12 @@ def attach_velocity(transcription, velocity_path, config, samples, stem):
     return metadata, stem_id
 
 
-def verify_onnx(path, model, waveform, starts, velocity_path=None, stem=None):
+def verify_onnx(session, model, waveform, starts, velocity_path=None, stem=None):
     import numpy as np
-    import onnxruntime as ort
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = torch.get_num_threads()
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     velocity = None
     if velocity_path is not None:
-        velocity = ort.InferenceSession(str(velocity_path), sess_options=options, providers=["CPUExecutionProvider"])
+        velocity = open_session(velocity_path, torch.get_num_threads())
         velocity_metadata = velocity.get_modelmeta().custom_metadata_map
         minimum = int(velocity_metadata["min_samples"])
         classes = stem_class_ids(velocity_metadata)
@@ -414,7 +409,7 @@ def verify_onnx(path, model, waveform, starts, velocity_path=None, stem=None):
             stem_input = np.array(stem_id, dtype=np.int64)
             if stem is None:
                 inputs["stem_class_id"] = stem_input
-        results = session.run(None, inputs)
+        results = session.run(None, inputs, name)
         for label, actual, reference in zip(OUTPUT_NAMES, results, expected):
             error = f"{name} {label}"
             reference = reference.numpy()
@@ -445,7 +440,7 @@ def verify_onnx(path, model, waveform, starts, velocity_path=None, stem=None):
 
 
 @torch.no_grad()
-def export_model(checkpoint, model_type, output, samples, verify, velocity_path=None, stem=None):
+def export_model(checkpoint, model_type, output, samples, verification, velocity_path=None, stem=None):
     import onnx
 
     torch.set_num_threads(min(8, os.cpu_count() or 1))
@@ -458,14 +453,18 @@ def export_model(checkpoint, model_type, output, samples, verify, velocity_path=
         samples = round(int(training_args.get("window_ms") or 8000) * config.sample_rate / 1000)
     if samples < minimum:
         raise ValueError(f"chunk must contain at least {minimum:,} samples for the checkpoint's CQT")
-    wrapper = WaveformModel(model, samples).eval()
     audio = verification_audio(samples, config.sample_rate)
     starts = torch.zeros(config.pitch_query_count * config.num_pitch_slots, dtype=torch.long)
     print(f"Exporting {checkpoint.name}: {samples:,} stereo samples at {config.sample_rate:,} Hz.", flush=True)
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".tsumugi-", dir=output.parent) as directory:
-        staged = Path(directory) / "model.onnx"
+    baseline_velocity = velocity_path
+    if velocity_path is not None:
+        paired_velocity = baseline_path(velocity_path)
+        if paired_velocity.is_file():
+            baseline_velocity = paired_velocity
+
+    def write_graph(staged, optimized):
+        wrapper = WaveformModel(model, samples, optimized).eval()
         torch.onnx.export(
             wrapper, (audio, torch.tensor(samples), starts), staged,
             input_names=["waveform", "valid_audio_samples", "start_frames"],
@@ -489,8 +488,9 @@ def export_model(checkpoint, model_type, output, samples, verify, velocity_path=
             "instrument_classes": json.dumps(INSTRUMENT_CLASSES[:config.num_instrument_classes]),
             "instrument_probability_mode": "softmax" if training_args.get("instrument_loss_type") == "ce" else "sigmoid",
         }
-        if velocity_path is not None:
-            velocity, stem_id = attach_velocity(graph, velocity_path, config, samples, stem)
+        velocity_graph = velocity_path if optimized else baseline_velocity
+        if velocity_graph is not None:
+            velocity, stem_id = attach_velocity(graph, velocity_graph, config, samples, stem)
             metadata.update({
                 "model": "tsumugi-v1-with-velocity",
                 "velocity_checkpoint": velocity["checkpoint"],
@@ -504,9 +504,17 @@ def export_model(checkpoint, model_type, output, samples, verify, velocity_path=
         onnx.save(graph, staged)
         del graph
         onnx.checker.check_model(str(staged), full_check=True)
-        if verify:
-            verify_onnx(staged, model, audio, starts, velocity_path, stem)
-        staged.replace(output)
+
+    def verify_pair(staged, baseline):
+        session = verification.session(
+            staged, baseline, torch.get_num_threads(), atol=5e-3,
+        )
+        verify_onnx(session, model, audio, starts, velocity_path, stem)
+
+    export_pair(
+        output, write_graph, verify_pair if verification.enabled else None,
+        protected=tuple(path for path in (checkpoint, velocity_path, baseline_velocity) if path is not None),
+    )
 
 
 def main(argv=None):
@@ -521,7 +529,7 @@ def main(argv=None):
                         help="Attach an export from export_tsumugi_velocity_onnx.py and return MIDI velocities")
     parser.add_argument("--stem", choices=(*STEM_CLASS_BY_NAME, "unknown"),
                         help="Embed this stem class in the combined graph (requires --velocity-model)")
-    parser.add_argument("--verify", action="store_true", help="Compare ONNX Runtime results against PyTorch")
+    add_verification_arguments(parser)
     args = parser.parse_args(argv)
 
     if args.stem is not None and args.velocity_model is None:
@@ -550,14 +558,14 @@ def main(argv=None):
                 parser.error(f"output would overwrite the model input: {source}")
         exports.append((model_type, checkpoint, output))
 
+    verification = Verification(args)
     try:
         for model_type, checkpoint, output in exports:
             if args.checkpoint is None:
                 _ensure_checkpoint(checkpoint, model_type=model_type)
             export_model(
-                checkpoint, model_type, output, args.chunk_samples, args.verify, args.velocity_model, args.stem,
+                checkpoint, model_type, output, args.chunk_samples, verification, args.velocity_model, args.stem,
             )
-            print(f"Saved {output}", flush=True)
     except Exception as error:
         parser.exit(1, f"error: {error}\n")
 
