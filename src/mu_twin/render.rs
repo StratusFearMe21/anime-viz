@@ -143,6 +143,8 @@ pub(super) enum Shape {
     Diamond,
     Rim,
     Wisp,
+    Arc,
+    Chevron,
 }
 #[derive(Default)]
 pub(super) struct LightBatch {

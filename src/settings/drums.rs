@@ -1,4 +1,4 @@
-use super::{DrumRule, DrumTarget, MuPercussionLayout, MuPercussionSettings};
+use super::{DrumRule, DrumSurface, DrumTarget, MuPercussionLayout, MuPercussionSettings};
 
 impl DrumTarget {
     pub(crate) const FAMILIES: [Self; 12] = [
@@ -123,7 +123,7 @@ impl MuPercussionSettings {
     pub(crate) fn set_rule(&mut self, rule: DrumRule) {
         let rules = self.instruments.to_mut();
         let index = rules.iter().position(|r| r.target == rule.target);
-        if rule.placement.is_none() && rule.level == 1. {
+        if rule.placement.is_none() && rule.surface.is_none() && rule.level == 1. {
             if let Some(i) = index {
                 rules.remove(i);
             }
@@ -134,7 +134,7 @@ impl MuPercussionSettings {
         }
     }
 
-    pub(crate) fn routing(&self, key: u8) -> (MuPercussionLayout, f32) {
+    pub(crate) fn routing(&self, key: u8) -> (MuPercussionLayout, f32, DrumSurface) {
         let family = DrumTarget::family(key);
         let bus = match family {
             DrumTarget::Kick => self.kick,
@@ -150,7 +150,8 @@ impl MuPercussionSettings {
         } else {
             self.brightness * bus * group.level * note.level
         };
-        (layout, gain)
+        let surface = note.surface.or(group.surface).unwrap_or(self.surface);
+        (layout, gain, surface)
     }
 }
 
@@ -164,33 +165,61 @@ mod tests {
         let mut settings: VisualSettings =
             toml::from_str("[background.mu_percussion]\nlayout='Bands'\nsnare=0.75").unwrap();
         let kit = &mut settings.background.mu_percussion;
-        assert_eq!(kit.routing(38), (MuPercussionLayout::Bands, 0.75));
+        assert_eq!(
+            kit.routing(38),
+            (MuPercussionLayout::Bands, 0.75, DrumSurface::Graphic)
+        );
         kit.set_rule(DrumRule {
             target: DrumTarget::Snare,
             placement: Some(MuPercussionLayout::Corners),
+            surface: Some(DrumSurface::StrikeMarks),
             level: 0.8,
         });
         kit.set_rule(DrumRule {
             target: DrumTarget::Midi(40),
             placement: Some(MuPercussionLayout::FollowLights),
+            surface: Some(DrumSurface::EchoContours),
             level: 0.5,
         });
         kit.set_rule(DrumRule {
             target: DrumTarget::Clap,
             placement: Some(MuPercussionLayout::Off),
+            surface: None,
             level: 1.,
         });
         let loaded: VisualSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         let mut kit = loaded.background.mu_percussion;
-        assert_eq!(kit.routing(38), (MuPercussionLayout::Corners, 0.6));
-        assert_eq!(kit.routing(40), (MuPercussionLayout::FollowLights, 0.3));
-        assert_eq!(kit.routing(39), (MuPercussionLayout::Off, 0.));
-        assert_eq!(kit.routing(42), (MuPercussionLayout::Bands, 1.));
+        assert_eq!(
+            kit.routing(38),
+            (MuPercussionLayout::Corners, 0.6, DrumSurface::StrikeMarks)
+        );
+        assert_eq!(
+            kit.routing(40),
+            (
+                MuPercussionLayout::FollowLights,
+                0.3,
+                DrumSurface::EchoContours
+            )
+        );
+        assert_eq!(
+            kit.routing(39),
+            (MuPercussionLayout::Off, 0., DrumSurface::Graphic)
+        );
+        assert_eq!(
+            kit.routing(42),
+            (MuPercussionLayout::Bands, 1., DrumSurface::Graphic)
+        );
         kit.set_rule(DrumRule {
             target: DrumTarget::Midi(40),
             ..DrumRule::default()
         });
         assert_eq!(kit.routing(40), kit.routing(38));
         assert_eq!(kit.instruments.len(), 2);
+        kit.set_rule(DrumRule {
+            target: DrumTarget::Kick,
+            surface: Some(DrumSurface::EchoContours),
+            ..Default::default()
+        });
+        assert_eq!(kit.routing(36).2, DrumSurface::EchoContours);
     }
 }

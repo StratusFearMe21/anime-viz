@@ -135,7 +135,7 @@ impl PercussionFrame<'_> {
     pub fn draw(&self, batch: &mut LightBatch, score: &MuScore, anchor: Vec2) {
         let rhythm = section_motion(self.stages, self.seconds, self.settings.section_response);
         for drum in score.drums_at(self.seconds).filter(|d| d.energy > 0.001) {
-            let (placement, gain) = self.settings.routing(drum.pitch);
+            let (placement, gain, surface) = self.settings.routing(drum.pitch);
             if gain <= 0. {
                 continue;
             }
@@ -147,21 +147,21 @@ impl PercussionFrame<'_> {
                     if next.kind != drum.kind || next.ordinal <= drum.ordinal {
                         return false;
                     }
-                    let (route, level) = self.settings.routing(next.pitch);
+                    let (route, level, _) = self.settings.routing(next.pitch);
                     route == placement && level > 0.
                 }) {
                     continue;
                 }
-                self.rim_pulse(batch, &drum, gain);
+                self.rim_pulse(batch, &drum, gain, surface);
             } else if let Some(layout) = Layout::for_setting(placement) {
-                self.draw_edge(batch, &drum, &layout, rhythm, gain);
+                self.draw_edge(batch, &drum, &layout, rhythm, gain, surface);
             } else {
-                self.draw_voice(batch, &drum, anchor, placement, gain);
+                self.draw_voice(batch, &drum, anchor, placement, gain, surface);
             }
         }
     }
 
-    fn rim_pulse(&self, batch: &mut LightBatch, drum: &Drum, gain: f32) {
+    fn rim_pulse(&self, batch: &mut LightBatch, drum: &Drum, gain: f32, surface: DrumSurface) {
         let unit = self.viewport.min_element();
         let half = self.viewport * 0.5 - Vec2::splat(unit * 0.06);
         let r = (unit * 0.045).min(half.min_element() * 0.5);
@@ -217,7 +217,7 @@ impl PercussionFrame<'_> {
         let span = (unit * span * self.settings.size).min(0.46 * half_lap);
         let width = (unit * width * self.settings.size).max(1.0);
         let energy = gain * drum.energy;
-        if self.settings.surface == DrumSurface::Liquid {
+        if surface != DrumSurface::Graphic {
             let travel = if drum.kind == DrumTarget::Kick {
                 0.21
             } else {
@@ -234,7 +234,12 @@ impl PercussionFrame<'_> {
                     0.066
                 })
             .max(2.);
-            liquid_hit(batch, drum, center, tangent, r, color * energy);
+            HitMark {
+                center,
+                axis: tangent,
+                radius: r,
+            }
+            .draw(batch, drum, surface, color * energy, self.viewport);
             return;
         }
         let stroke = |batch: &mut LightBatch, mid: f32, length: f32| {
@@ -288,6 +293,7 @@ impl PercussionFrame<'_> {
         anchor: Vec2,
         placement: MuPercussionLayout,
         gain: f32,
+        surface: DrumSurface,
     ) {
         use MuPercussionLayout::*;
         let stage = super::Stage::new(self.viewport);
@@ -339,9 +345,14 @@ impl PercussionFrame<'_> {
         let energy = gain * drum.energy;
         let color = tint(profile.hue) * energy;
         let draw = |batch: &mut LightBatch, pos: Vec2, sign: f32| {
-            if self.settings.surface == DrumSurface::Liquid {
+            if surface != DrumSurface::Graphic {
                 let axis = Vec2::from_angle(phase + 0.40 * age) * Vec2::new(sign, 1.);
-                liquid_hit(batch, drum, pos, axis, radius, color);
+                HitMark {
+                    center: pos,
+                    axis,
+                    radius,
+                }
+                .draw(batch, drum, surface, color, self.viewport);
             } else {
                 voice_mark(batch, drum, pos, radius, color, sign);
             }
@@ -359,6 +370,7 @@ impl PercussionFrame<'_> {
         layout: &Layout,
         rhythm: Vec3,
         gain: f32,
+        surface: DrumSurface,
     ) {
         let profile = Profile::for_pitch(drum.pitch);
         let unit = self.viewport.min_element();
@@ -381,16 +393,14 @@ impl PercussionFrame<'_> {
             for angle in [azimuth, azimuth + PI] {
                 let point = |r, a| edge_point(self.viewport, r, a, size * 2.7);
                 let head = point(radius, angle);
-                if self.settings.surface == DrumSurface::Liquid {
+                if surface != DrumSurface::Graphic {
                     let axis = Vec2::from_angle(angle).perp();
-                    liquid_hit(
-                        batch,
-                        drum,
-                        head,
+                    HitMark {
+                        center: head,
                         axis,
-                        (size * (2.5 + layout.spread)).max(2.),
-                        color,
-                    );
+                        radius: (size * (2.5 + layout.spread)).max(2.),
+                    }
+                    .draw(batch, drum, surface, color, self.viewport);
                     continue;
                 }
                 voice_mark(
@@ -475,6 +485,79 @@ impl PercussionFrame<'_> {
                     }
                 }
             }
+        }
+    }
+}
+
+struct HitMark {
+    center: Vec2,
+    axis: Vec2,
+    radius: f32,
+}
+
+impl HitMark {
+    fn draw(
+        self,
+        batch: &mut LightBatch,
+        drum: &Drum,
+        surface: DrumSurface,
+        color: Vec3,
+        viewport: Vec2,
+    ) {
+        use DrumTarget::*;
+        let Self {
+            center,
+            axis,
+            radius,
+        } = self;
+        if surface == DrumSurface::Liquid {
+            liquid_hit(batch, drum, center, axis, radius, color);
+            return;
+        }
+        // Reserve room for the widest mark before placing it on a rim/corner.
+        let r = radius.min(viewport.min_element() * 0.16);
+        let extent = Vec2::splat(r * 1.25 + 1.);
+        let limit = (viewport * 0.5 - extent).max(Vec2::ZERO);
+        let p = center.clamp(-limit, limit);
+        let age = drum.age;
+        // Copies, spread and aspect follow the articulation. A closed hat has one
+        // tight edge, a clap splits into three layers, and a crash opens into a fan.
+        let (count, fan, aspect) = match drum.kind {
+            Kick => (2, 0., 0.86),
+            Snare => (2, 0.95, 0.46),
+            Clap => (3, 0.55, 0.48),
+            ClosedHat => (1, 0., 0.34),
+            OpenHat => (2, 0.58, 0.48),
+            Tom => (2, 0.28, 0.95),
+            Crash => (3, 0.90, 0.73),
+            Ride => (2, 0.34, 0.60),
+            Stick => (1, 0., 0.64),
+            Shaker => (3, 0.30, 0.32),
+            Hand => (2, 0.70, 0.68),
+            Other | Midi(_) => (1, 0., 0.78),
+        };
+        for i in 0..count {
+            let index = i as f32;
+            let centered = index - (count - 1) as f32 * 0.5;
+            let direction = axis.rotate(Vec2::from_angle(centered * fan * (0.65 + 0.35 * age)));
+            let (point, length, shape) = if surface == DrumSurface::EchoContours {
+                let spread = 0.44 + 0.54 * (age * (2. - age));
+                (p, r * spread * (1. - index * 0.24), Shape::Arc)
+            } else {
+                let reach = 0.13 + 0.28 * age;
+                (
+                    p + direction * centered * reach * r,
+                    r * (0.56 + 0.16 * age),
+                    Shape::Chevron,
+                )
+            };
+            batch.quad(
+                point,
+                direction * length,
+                direction.perp() * length * aspect,
+                color * (1.2 - index * 0.25),
+                shape,
+            );
         }
     }
 }
@@ -735,6 +818,63 @@ mod tests {
     }
 
     #[test]
+    fn shape_overrides_reach_every_placement_and_replay_the_same_hit() {
+        use crate::{
+            midi::{MidiSequence, NoteKind, TimedNote},
+            settings::DrumRule,
+        };
+        let seq = MidiSequence {
+            notes: [36, 38]
+                .map(|key| TimedNote {
+                    seconds: 1.,
+                    approach_seconds: 1.,
+                    track: 0,
+                    channel: 9,
+                    key,
+                    velocity: 108,
+                    kind: NoteKind::On,
+                })
+                .to_vec(),
+            ..default()
+        };
+        let score = MuScore::new(&seq, &[None, None]);
+        for layout in [
+            MuPercussionLayout::EdgePulse,
+            MuPercussionLayout::FollowLights,
+            MuPercussionLayout::Bands,
+        ] {
+            let mut settings = MuPercussionSettings {
+                layout,
+                surface: DrumSurface::EchoContours,
+                ..default()
+            };
+            settings.set_rule(DrumRule {
+                target: DrumTarget::Snare,
+                surface: Some(DrumSurface::StrikeMarks),
+                ..default()
+            });
+            let draw = |seconds| {
+                let mut batch = LightBatch::default();
+                PercussionFrame {
+                    settings: &settings,
+                    viewport: Vec2::new(225., 600.),
+                    seconds,
+                    beat: 2.,
+                    stages: &[],
+                }
+                .draw(&mut batch, &score, Vec2::new(105., 274.));
+                batch
+            };
+            let early = draw(1.03);
+            for kind in [Shape::Arc, Shape::Chevron] {
+                assert!(early.records().iter().any(|r| r[6] == kind as u8 as f32));
+            }
+            assert_ne!(early.records(), draw(1.12).records());
+            assert_eq!(early.records(), draw(1.03).records());
+        }
+    }
+
+    #[test]
     fn moving_the_notes_moves_only_the_following_instrument() {
         use crate::{
             midi::{MidiSequence, NoteKind, TimedNote},
@@ -762,6 +902,7 @@ mod tests {
         settings.set_rule(DrumRule {
             target: DrumTarget::Kick,
             placement: Some(MuPercussionLayout::FollowLights),
+            surface: None,
             level: 1.,
         });
         let draw = |anchor| {

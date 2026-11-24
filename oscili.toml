@@ -302,7 +302,7 @@ backdrop = 0.25
 accents = 1.22
 
 [background.mu_percussion]
-surface = "Liquid"
+surface = "Graphic"
 instruments = []
 layout = "EdgePulse"
 brightness = 1.0

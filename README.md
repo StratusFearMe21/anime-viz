@@ -44,13 +44,23 @@ while Oscili is open.
 
 ### Compare transcriptions
 
-Select a **(Compare)** track in **Songs** to open **Preview → Compare all**.
+The native window starts in **Compare all** with **Compare with Smart Mix**
+checked. Select a **(Compare)** track in **Songs** to play the views together.
 MuScriptor Large, Dettato, Tsumugi mix, Tsumugi stems and an available Ravewave
 score each drive their own Mu twin pane. The count beneath each pane separates
 melodic onsets from drum hits. Play, pause, seek, jump to a section or solo a
 source through the sidebar. Every pane shares the recording, clock, camera
 texture, section markers and effect choices. Narrow windows wrap the previews.
 **⌘S** (Ctrl+S on Windows/Linux) hides or shows the sidebar.
+
+To try the comparison from a fresh checkout, run the included 16-second
+**Phrase Study**. Its original synth and drum loop has four illustrative MIDI
+variations with different timing and omissions. The model names identify the
+four comparison slots. The example scores were hand-authored.
+
+```sh
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- compare examples/phrase-study/phrase-study.mp3
+```
 
 **Ravewave** is the original Oscili processor running on Capybara's
 `capy-wsl` GPU worker. The four Metal preview scores come from Cassette's
@@ -1083,11 +1093,16 @@ Depth moves and scales the round lights together. Tiny blue-white sparkles
 are born along the instrument paths and drift away as the colored body flows.
 
 Open **Percussion** in the sidebar (⌘S on macOS) to place each drum. With
-the default **Border pulse** placement and **Liquid** hit shape, kicks swell
-warmly along the rim and snares split into two cool filaments at the corners.
-Claps separate into three wisps, closed hats flicker, open hats fan out and toms
-bloom into overlapping lights. Choose **Graphic** for the bars, rings and strokes.
-Choose an **Instrument**, then set its **Placement** and **Hit level**.
+the default **Border pulse** placement and **Graphic** hit shape, kicks light
+up the rim and snares split into two strokes around a corner.
+**Echo contours** expands open rings around the hit. **Strike marks** sends
+short, glowing chevrons apart. A closed hat gets one mark, a snare two,
+and a clap three. **Liquid** gives the kit soft filaments and glints.
+Set **Default hit shape** for the kit, or select an **Instrument** and change
+its **Hit shape**, **Placement**, or **Hit level**. Each individual MIDI key
+can also inherit its family's shape.
+The [percussion preview](examples/phrase-study/percussion.webp) shows the same
+beat from Phrase Study with each graphic treatment.
 **Follow the notes** and **Orbit the notes** use the moving melodic lights.
 **Corner relay** moves hits between corners. **Border orbit**, **Border bands**,
 **Lantern**, **Sparks**, and **Compass** offer additional border patterns.

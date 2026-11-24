@@ -159,19 +159,24 @@ game's `text::tests` filter and Q/T controls do not apply here.
   alongside MIDI off-thread for native and export. Use MIDI-driven motion when
   absent or malformed. An audio-only song supplies no Mu lights.
   Border pulse uses hit ordinals for warm kick travel and cool, split corner snares.
-  Apply the Liquid or Graphic hit shape at each placement. Liquid uses soft
-  wisps and glints. Graphic retains the geometric profiles. The optional drop
+  Apply the selected hit shape at every placement. Graphic is the default.
+  Echo contours draws expanding capped arcs, Strike marks draws chevrons,
+  and Liquid uses soft wisps and glints. The optional drop
   cue samples a four-beat build and 1.5-beat release from the primary companion.
   Use explicit drop markers or a sustained kick and bass return after a rest
   with snare-roll, section-boundary or waveform evidence. Share cues across panes.
   Auditioning a cue seeks the existing transport to the beginning of its build.
   Each GM percussion family retains its hit envelope.
-  Resolve placement from an exact drum key, then its family, then the default.
+  Resolve placement and shape independently from an exact drum key, then its
+  family, then the corresponding kit default.
   Multiply their levels with the existing gain groups. Follow and orbit placements
   track active projected note heads; border layouts use the actual pane bounds.
   The sidebar offers keys from the visible scores. Changes update paused frames.
 
-- Native **Compare all** and `compare FILE [--at SECONDS]` share a single transport.
+- The native window opens in **Compare all** with **Compare with Smart Mix**
+  enabled. A song with no comparison scores uses its companion. Headless export
+  selects the companion unless explicitly rendering a mix.
+  Native **Compare all** and `compare FILE [--at SECONDS]` share a single transport.
   Load the fixed MIDI variants from the audio's sibling `<basename>.scores/`
   with the song's loading task. Keep the comparison lanes independent and
   their texture, section timing and settings shared. Hide an absent Ravewave

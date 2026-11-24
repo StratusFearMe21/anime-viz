@@ -173,6 +173,7 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
         app.insert_resource(settings);
     }
     app.insert_resource(ClearColor(Color::BLACK))
+        .insert_resource(mu_twin::comparison::Studio::native())
         // Keep the visualizer smooth on a second monitor while another app has focus.
         .insert_resource(WinitSettings::continuous())
         .add_plugins((

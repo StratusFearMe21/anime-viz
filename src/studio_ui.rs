@@ -65,8 +65,17 @@ fn preview_picker(
     studio: &mut Studio,
     settings: &mut SettingsUi,
     scores: Option<&Scores>,
+    has_song: bool,
 ) {
-    let mut choice = (settings.values.background.scene, studio.preview);
+    // The empty native window can offer comparison before a song is chosen.
+    // Preserve the saved scene for a first song with just a companion MIDI.
+    let scene = if studio.waiting_for_comparison(has_song) {
+        SceneStyle::MuTwin
+    } else {
+        settings.values.background.scene
+    };
+    let initial = (scene, studio.preview);
+    let mut choice = initial;
     if choice.0 == SceneStyle::Standard {
         choice.1 = Preview::Companion;
     }
@@ -111,7 +120,7 @@ fn preview_picker(
                 }
             }
         });
-    if choice.0 != settings.values.background.scene {
+    if choice != initial && choice.0 != settings.values.background.scene {
         settings.values.background.scene = choice.0;
     }
     studio.preview = choice.1;
@@ -454,8 +463,11 @@ pub(crate) fn toolbar(
                         }
                         ui.separator();
                         ui.strong("Preview");
-                        preview_picker(ui, &mut studio, &mut settings, scores);
-                        if settings.values.background.scene == SceneStyle::MuTwin {
+                        let has_song = player.current_path().is_some();
+                        preview_picker(ui, &mut studio, &mut settings, scores, has_song);
+                        if settings.values.background.scene == SceneStyle::MuTwin
+                            || studio.waiting_for_comparison(has_song)
+                        {
                             ui.separator();
                             let mut background = settings.values.background.clone();
                             if studio.preview == Preview::Compare {
@@ -587,6 +599,20 @@ mod tests {
             assert_eq!(toggle_shortcut(&ctx, &shortcut), expected);
             ctx.end_pass().textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn native_comparison_opens_with_the_mix_and_export_uses_the_companion() {
+        let mut native = Studio::native();
+        assert!(native.preview == Preview::Compare && native.uses_mix());
+        assert!(native.waiting_for_comparison(false));
+        assert!(!native.waiting_for_comparison(true));
+        native.compare_mix = false;
+        assert!(!native.uses_mix());
+        native.preview = Preview::Smart;
+        assert!(native.uses_mix());
+        let export = Studio::default();
+        assert!(export.preview == Preview::Companion && !export.uses_mix());
     }
 
     #[test]

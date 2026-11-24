@@ -98,6 +98,18 @@ impl Default for Studio {
 }
 
 impl Studio {
+    pub fn native() -> Self {
+        Self {
+            preview: Preview::Compare,
+            compare_mix: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn waiting_for_comparison(&self, has_song: bool) -> bool {
+        !has_song && matches!(self.preview, Preview::Compare | Preview::Smart)
+    }
+
     pub fn uses_mix(&self) -> bool {
         self.preview == Preview::Smart || self.preview == Preview::Compare && self.compare_mix
     }

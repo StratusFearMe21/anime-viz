@@ -139,7 +139,7 @@ fn read_chord_display<'de, D: serde::Deserializer<'de>>(
 
 settings_type! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum DrumSurface { Liquid, Graphic }
+    pub enum DrumSurface { Liquid, Graphic, EchoContours, StrikeMarks }
 }
 settings_type! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +185,7 @@ settings_type! {
     pub struct DrumRule {
         pub target: DrumTarget,
         pub placement: Option<MuPercussionLayout>,
+        pub surface: Option<DrumSurface>,
         pub level: f32,
     }
 }
@@ -193,6 +194,7 @@ impl Default for DrumRule {
         Self {
             target: DrumTarget::Kick,
             placement: None,
+            surface: None,
             level: 1.,
         }
     }

@@ -566,15 +566,13 @@ pub(crate) fn mu_percussion_controls(
         (Compass, "Compass"),
         (Off, "Off"),
     ];
-    choice(
-        ui,
-        "Hit shape",
-        &mut settings.surface,
-        &[
-            (DrumSurface::Liquid, "Liquid"),
-            (DrumSurface::Graphic, "Graphic"),
-        ],
-    );
+    const SHAPES: &[(DrumSurface, &str)] = &[
+        (DrumSurface::Graphic, "Graphic"),
+        (DrumSurface::EchoContours, "Echo contours"),
+        (DrumSurface::StrikeMarks, "Strike marks"),
+        (DrumSurface::Liquid, "Liquid"),
+    ];
+    choice(ui, "Default hit shape", &mut settings.surface, SHAPES);
     choice(ui, "Default placement", &mut settings.layout, PLACEMENTS);
     ui.separator();
     let id = ui.make_persistent_id("percussion target");
@@ -606,6 +604,23 @@ pub(crate) fn mu_percussion_controls(
     ui.data_mut(|data| data.insert_temp(id, target));
     let original = settings.rule(target);
     let mut rule = original;
+    let inherited_shape = if matches!(target, DrumTarget::Midi(_)) {
+        "Use family shape"
+    } else {
+        "Use default shape"
+    };
+    let shape_label = SHAPES
+        .iter()
+        .find(|(s, _)| Some(*s) == rule.surface)
+        .map_or(inherited_shape, |(_, name)| *name);
+    egui::ComboBox::from_label("Hit shape")
+        .selected_text(shape_label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut rule.surface, None, inherited_shape);
+            for &(shape, label) in SHAPES {
+                ui.selectable_value(&mut rule.surface, Some(shape), label);
+            }
+        });
     let inherit = if matches!(target, DrumTarget::Midi(_)) {
         "Use family placement"
     } else {

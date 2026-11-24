@@ -97,6 +97,25 @@ fn lamp_at(l: Lamp, p: vec2<f32>) -> vec3<f32> {
         return (c*mist+mix(c,vec3(strength),0.36)*filament)*(1.0-smoothstep(0.68,1.0,r));
     }
     if kind==3u {return c*(exp(-((r-0.62)*(r-0.62)*49.0))*0.74+exp(-r*r*4.0)*0.26);}
+    if kind==7u || kind==8u {
+        // Analytic distance to a capped arc or a pair of joined strokes.
+        // Scale the bright core to at least a pixel in a small comparison pane.
+        let folded=vec2(q.x,abs(q.y));
+        var d=0.0;
+        if kind==7u {
+            let tip=vec2(-0.43,0.56);
+            let behind=folded.x*tip.y < folded.y*tip.x;
+            d=select(abs(r-length(tip)),length(folded-tip),behind);
+        } else {
+            let tip=vec2(0.58,0.0);
+            let segment=vec2(-1.12,0.63);
+            let t=clamp(dot(folded-tip,segment)/dot(segment,segment),0.0,1.0);
+            d=length(folded-tip-segment*t);
+        }
+        let core=1.0-smoothstep(0.035,0.055+min(0.18,max(l.geometry.z,l.geometry.w)),d);
+        let glow=0.44*exp(-46.0*d*d)*(1.0-smoothstep(0.84,1.0,max(abs(q.x),abs(q.y))));
+        return mix(c,vec3(strength),0.45)*core+c*glow;
+    }
     return c*(1.0-smoothstep(0.1,1.0,abs(q.x)+abs(q.y)));
 }
 // Map the source hue around the theme's three stops. Untinted highlights retain
