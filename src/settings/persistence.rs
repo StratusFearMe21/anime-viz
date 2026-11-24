@@ -179,11 +179,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chord_display_restores_legacy_choices_and_saves_the_new_mode() {
+        assert_eq!(
+            BackgroundSettings::default().chord_display,
+            ChordDisplay::Hidden
+        );
+        for (old, expected) in [
+            (true, ChordDisplay::SingleLight),
+            (false, ChordDisplay::IndividualNotes),
+        ] {
+            let mut settings: VisualSettings =
+                toml::from_str(&format!("[background]\ngroup_chords={old}")).unwrap();
+            assert_eq!(settings.background.chord_display, expected);
+            settings.background.chord_display = ChordDisplay::BackgroundTint;
+            let saved = toml::to_string(&settings).unwrap();
+            assert!(!saved.contains("group_chords"));
+            assert_eq!(
+                toml::from_str::<VisualSettings>(&saved)
+                    .unwrap()
+                    .background
+                    .chord_display,
+                ChordDisplay::BackgroundTint
+            );
+        }
+    }
+
+    #[test]
     fn baked_defaults_and_all_category_defaults_match_the_manifest_configuration() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/oscili.toml"));
         let expected: VisualSettings = toml::from_str(source).unwrap();
         let defaults = VisualSettings::default();
         assert!(defaults == expected);
+        assert_eq!(defaults.background.mu_optics.backdrop, 0.25);
         assert_eq!(RenderingSettings::default(), expected.rendering);
         assert_eq!(TransitionSettings::default(), expected.transitions);
         assert_eq!(PaletteSettings::default(), expected.palettes);

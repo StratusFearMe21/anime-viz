@@ -1,6 +1,8 @@
 // Bevy's extracted windows contain deeply nested wgpu synchronization types.
 #![recursion_limit = "256"]
 
+extern crate alloc;
+
 use std::path::PathBuf;
 
 use bevy::{
@@ -16,7 +18,7 @@ use bevy::{
     window::{PresentMode, PrimaryWindow, WindowMode},
     winit::{WINIT_WINDOWS, WinitSettings},
 };
-use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
+use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 use clap::{Parser, Subcommand};
 
 mod audio_decode;
@@ -26,22 +28,27 @@ mod dancer;
 mod export;
 mod midi;
 mod midi_playback;
+mod mu_twin;
 mod note_outline;
 mod playback_clock;
 mod player;
 mod process;
 mod scene_theme;
 mod settings;
+mod song_library;
 mod stem_loudness;
+mod studio_ui;
+use studio_ui::toolbar;
 mod visualizer;
 
 use background::PitchBackgroundPlugin;
 use bloom::SceneBloomPlugin;
 use dancer::DancerPlugin;
-use midi_playback::{MidiNoteEntity, MidiPlaybackPlugin};
-use player::{MusicPlayer, MusicPlayerPlugin};
+use midi_playback::MidiPlaybackPlugin;
+use mu_twin::MuTwinPlugin;
+use player::MusicPlayerPlugin;
 use scene_theme::SceneThemePlugin;
-use settings::{LoadedSettings, SettingsUi, VisualSettings, VisualSettingsPlugin};
+use settings::{LoadedSettings, VisualSettings, VisualSettingsPlugin};
 use visualizer::VisualizerPlugin;
 
 #[derive(Parser, Debug)]
@@ -55,11 +62,32 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Open synchronized Mu twin previews for a prepared comparison song.
+    Compare {
+        file: PathBuf,
+        /// Start in Smart Mix using the saved source selection.
+        #[arg(long)]
+        smart_mix: bool,
+        /// Songs to play next, in this order.
+        #[arg(long, num_args=1.., value_name="FILE")]
+        queue: Vec<PathBuf>,
+        /// Start the shared transport at this source-song time in seconds.
+        #[arg(long, value_parser = song_position)]
+        at: Option<f64>,
+    },
     Process {
         file: PathBuf,
     },
     /// Render a song and its MIDI companion to an MP4 with audio.
     Render(export::RenderOptions),
+}
+
+fn song_position(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite() && *t >= 0.)
+        .ok_or_else(|| "Expected a finite, nonnegative source time in seconds".into())
 }
 
 fn main() {
@@ -78,6 +106,44 @@ fn main() {
     };
 
     match cli.command {
+        Some(Command::Compare {
+            file,
+            at,
+            smart_mix,
+            queue,
+        }) => {
+            let queue = queue
+                .iter()
+                .map(|p| {
+                    p.canonicalize().unwrap_or_else(|e| {
+                        eprintln!("Cannot queue {}: {e}", p.display());
+                        std::process::exit(1);
+                    })
+                })
+                .collect::<Vec<_>>();
+            let path = file.canonicalize().unwrap_or_else(|err| {
+                eprintln!("Cannot open {}: {err}", file.display());
+                std::process::exit(1);
+            });
+            visualizer_app_with_settings(settings)
+                .add_systems(
+                    Startup,
+                    move |mut player: ResMut<player::MusicPlayer>,
+                          mut studio: ResMut<mu_twin::comparison::Studio>,
+                          mut values: ResMut<VisualSettings>,
+                          server: Res<AssetServer>| {
+                        values.background.scene = settings::SceneStyle::MuTwin;
+                        studio.preview = if smart_mix {
+                            mu_twin::comparison::Preview::Smart
+                        } else {
+                            mu_twin::comparison::Preview::Compare
+                        };
+                        player.queue.extend(queue.iter().cloned());
+                        player.load_song_at(path.clone(), &server, at);
+                    },
+                )
+                .run();
+        }
         Some(Command::Process { file }) => {
             if let Err(error) = process::process_song(&file) {
                 eprintln!("Processing failed: {error}");
@@ -120,7 +186,7 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
                     ..default()
                 })
                 .set(AssetPlugin {
-                    // Only files explicitly chosen in the picker use a per-load override.
+                    // Only explicitly selected songs use a per-load override.
                     unapproved_path_mode: UnapprovedPathMode::Deny,
                     ..default()
                 })
@@ -136,8 +202,13 @@ fn visualizer_app_with_settings(settings: Option<LoadedSettings>) -> App {
             PitchBackgroundPlugin,
             VisualizerPlugin,
             DancerPlugin,
+            MuTwinPlugin,
         ))
-        .add_systems(EguiPrimaryContextPass, toolbar.run_if(toolbars_visible));
+        .init_resource::<studio_ui::Sidebar>()
+        .add_systems(
+            EguiPrimaryContextPass,
+            (toolbars_visible.pipe(studio_ui::window_mode), toolbar).chain(),
+        );
     configure_frame_schedules(&mut app);
     app
 }
@@ -220,75 +291,6 @@ fn toolbars_visible(
                 .get_window(entity)
                 .is_none_or(|window| window.fullscreen().is_none())
         })
-}
-
-fn toolbar(
-    mut contexts: EguiContexts,
-    mut player: ResMut<MusicPlayer>,
-    notes: Query<&MidiNoteEntity>,
-    mut settings: SettingsUi,
-    // Creating a native macOS file dialog must happen on the main thread.
-    _main_thread: NonSendMarker,
-) -> Result {
-    let context = contexts.ctx_mut()?;
-    let mut viewport = egui::Ui::new(
-        context.clone(),
-        "viewport".into(),
-        egui::UiBuilder::new()
-            .layer_id(egui::LayerId::background())
-            .max_rect(context.viewport_rect()),
-    );
-
-    egui::Panel::top("toolbar").show(&mut viewport, |ui| {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui
-                    .add_enabled(!player.is_busy(), egui::Button::new("Play…"))
-                    .clicked()
-                {
-                    player.open_song_dialog();
-                    ui.close();
-                }
-            });
-            ui.separator();
-            if ui.button("Settings").clicked() {
-                settings.panel.open = !settings.panel.open;
-            }
-            ui.separator();
-            if player.is_busy() {
-                ui.spinner();
-            }
-            ui.weak(player.status());
-        });
-        if let Some(error) = &player.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-    });
-
-    egui::Panel::bottom("playback_status").show(&mut viewport, |ui| {
-        ui.horizontal(|ui| {
-            if let Some(status) = player.midi_status() {
-                ui.small(status);
-                ui.separator();
-                ui.small(format!("Held notes: {}", notes.iter().count()))
-                    .on_hover_ui(|ui| {
-                        for held in &notes {
-                            ui.label(format!(
-                                "Pitch {} / channel {}",
-                                held.note.key,
-                                held.note.channel + 1
-                            ));
-                        }
-                    });
-            }
-        });
-    });
-
-    // egui takes mutable values even when no control changes. Only notify the
-    // rendering systems when the user actually edits a setting.
-    settings.show(context, &mut player);
-
-    Ok(())
 }
 
 #[cfg(test)]

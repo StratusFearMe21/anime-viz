@@ -871,6 +871,8 @@ mod tests {
                 NoteOutlinePlugin,
             ))
             .add_systems(Startup, setup)
+            .init_resource::<crate::studio_ui::Sidebar>()
+            .init_resource::<crate::mu_twin::comparison::Studio>()
             .add_systems(
                 bevy_egui::EguiPrimaryContextPass,
                 crate::toolbar.run_if(crate::toolbars_visible),

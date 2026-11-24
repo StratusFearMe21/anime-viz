@@ -29,6 +29,7 @@ use crate::{
     dancer::DancerPlugin,
     midi::{self, MidiSequence},
     midi_playback::{MidiPlayback, MidiPlaybackData, MidiPlaybackPlugin},
+    mu_twin::MuTwinPlugin,
     player::MusicPlayer,
     scene_theme::SceneThemePlugin,
     settings::{LoadedSettings, VisualSettingsPlugin},
@@ -71,7 +72,7 @@ pub(super) fn render_song(
     let sequence = match midi::load_companion(&source) {
         Ok(Some(companion)) => companion.sequence,
         Ok(None) => {
-            eprintln!("No MIDI companion; rendering the dancer without note shapes.");
+            eprintln!("No MIDI companion; rendering audio-only visuals.");
             MidiSequence::default()
         }
         Err(error) => {
@@ -107,6 +108,22 @@ pub(super) fn render_song(
         )
     );
     let mut app = render_app(options.resolution, context.render_creation, settings);
+    let data = if options.smart_mix {
+        let mut visual = app
+            .world_mut()
+            .resource_mut::<crate::settings::VisualSettings>();
+        visual.background.scene = crate::settings::SceneStyle::MuTwin;
+        let scores =
+            crate::mu_twin::comparison::Scores::load(&source, sequence.mu_texture.as_ref());
+        let mix = scores.mix(visual.background.smart_mix)?;
+        eprintln!(
+            "Smart Mix: {} notes ({} shared), {} drums",
+            mix.notes, mix.matched, mix.drums
+        );
+        MidiPlaybackData::new(sequence).with_mu_score(mix.score)
+    } else {
+        MidiPlaybackData::new(sequence)
+    };
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
         std::thread::yield_now();
@@ -128,7 +145,7 @@ pub(super) fn render_song(
     for _ in 0..40 {
         app.update();
     }
-    let playback = MidiPlayback::from_shared(Arc::new(MidiPlaybackData::new(sequence)));
+    let playback = MidiPlayback::from_shared(Arc::new(data));
     let preroll_frames = frame_count(playback.preroll_seconds(), options.fps);
     let song = app.world_mut().spawn(playback).id();
     app.insert_resource(MusicPlayer::for_export(song));
@@ -221,6 +238,7 @@ fn render_app(
             PitchBackgroundPlugin,
             VisualizerPlugin,
             DancerPlugin,
+            MuTwinPlugin,
         ));
     // No AudioPlugin, native audio device, egui context, toolbar, or player controls.
     crate::configure_frame_schedules(&mut app);

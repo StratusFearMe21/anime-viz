@@ -116,6 +116,25 @@ class DevicePolicyTests(unittest.TestCase):
 
 
 class InferenceRunnerTests(unittest.TestCase):
+    def test_provisioned_analysis_environment_only_handles_beats_and_sections(self):
+        with patch.dict(os.environ, {"OSCILI_ANALYSIS_PYTHON": "/test/python"}):
+            for stage in policy.STAGES:
+                command, _ = runner.worker_command(stage, "cuda", ["song.wav"])
+                self.assertEqual(command[0] == "/test/python", stage in {"sections", "beats"})
+                if command[0] == "/test/python":
+                    self.assertEqual(Path(command[1]), Path(runner.__file__).resolve())
+                self.assertIn("--worker", command)
+                self.assertIn("cuda", command)
+
+    def test_cuda_uvx_backend_can_be_pinned_for_the_server(self):
+        with patch.dict(os.environ, {}, clear=True):
+            command, _ = runner.worker_command("separate", "cuda", [])
+            self.assertEqual(command[command.index("--torch-backend") + 1], "auto")
+        with patch.dict(os.environ, {"OSCILI_UVX_CUDA_BACKEND": "cu130"}):
+            for backend, expected in [("cuda", "cu130"), ("cpu", "cpu"), ("xpu", "xpu")]:
+                command, _ = runner.worker_command("separate", backend, [])
+                self.assertEqual(command[command.index("--torch-backend") + 1], expected)
+
     def test_worker_environments_keep_xpu_and_cuda_torch_separate(self):
         cuda, environment = runner.worker_command("sections", "cuda", ["song.wav", "--json"])
         self.assertNotIn("--extra", cuda)

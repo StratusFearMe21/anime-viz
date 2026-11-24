@@ -271,6 +271,12 @@ fade_margin = 2.0
 fallback_track_blend = 0.5
 
 [background]
+scene = "Standard"
+section_themes = true
+riff_motion = "Steps"
+chord_display = "Hidden"
+anticipate_drops = false
+held_light = "Classic"
 enabled = true
 lightness = 0.15
 overlap_lightness = 25.0
@@ -283,3 +289,26 @@ duration_scale = 4.0
 fade_beats = 2.0
 movement_curve = "QuadraticOut"
 direction_split = 6
+
+[background.smart_mix]
+sources = [true, true, true, true, false]
+strategy = "Balanced"
+match_instruments = false
+
+[background.mu_optics]
+transition = "LiquidBloom"
+palette_mix = "ClearAccents"
+backdrop = 0.25
+accents = 1.22
+
+[background.mu_percussion]
+surface = "Liquid"
+instruments = []
+layout = "EdgePulse"
+brightness = 1.0
+size = 1.0
+section_response = 1.0
+kick = 1.0
+snare = 1.0
+hats = 1.0
+other = 1.0

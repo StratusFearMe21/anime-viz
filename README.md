@@ -37,7 +37,128 @@ tracking uses Beat This!, installed with the `tools` project.
 RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug"
 ```
 
-This opens the Oscili window. Choose **File → Play…**, select an MP3, WAV, Ogg/Vorbis, or FLAC file, and the song will play through Bevy's native audio backend. The picker opens in the application's current working directory; files can be selected from anywhere on disk. Selecting another song replaces the current track once loading succeeds; cancelling the picker leaves playback alone. Loading progress, playback completion, and file errors appear in the window. Close the window to exit.
+This opens the Oscili window. Open **Songs** to browse or search the MP3, WAV,
+Ogg/Vorbis, and FLAC tracks under `songs/`, including processed songs and
+Capybara imports. Click a track to play it. Use **Refresh** after adding files
+while Oscili is open.
+
+### Compare transcriptions
+
+Select a **(Compare)** track in **Songs** to open **Preview → Compare all**.
+MuScriptor Large, Dettato, Tsumugi mix, Tsumugi stems and an available Ravewave
+score each drive their own Mu twin pane. The count beneath each pane separates
+melodic onsets from drum hits. Play, pause, seek, jump to a section or solo a
+source through the sidebar. Every pane shares the recording, clock, camera
+texture, section markers and effect choices. Narrow windows wrap the previews.
+**⌘S** (Ctrl+S on Windows/Linux) hides or shows the sidebar.
+
+**Ravewave** is the original Oscili processor running on Capybara's
+`capy-wsl` GPU worker. The four Metal preview scores come from Cassette's
+PhoneEffectResources. The importer uses the lab's Capybara ADToF drum override
+for both Tsumugi variants when it is available. MuScriptor and Dettato retain
+their own drum events. Ravewave uses its merged six-stem MIDI and tempo map.
+
+To import another cached Metal study, use the song ID from PhoneEffectResources.
+The importer needs FFmpeg and reads the local lab checkout. To add the fifth
+score, pass `--worker-export` with a completed Oscili export. If the worker used
+a differently tagged copy, pass its original audio with `--worker-recording`.
+The importer verifies the source receipt and compares audio packet hashes and
+timing before publishing the study.
+
+```sh
+uv run --script tools/import_phone_study.py achromatic-yoi --lab ../GAB/experiments/visual-lab-native
+RUSTFLAGS="-Z threads=22" cargo +nightly run --features "bevy/dynamic_linking bevy/debug" -- compare "songs/Deathpact - ACHROMATIC (YOI) (Compare)/Deathpact - ACHROMATIC (YOI) (Compare).flac" --at 45
+```
+
+Choose **Smart Mix** under **Preview** to fuse transcriptions of the same recording.
+Open **Mix sources** to include or exclude each score. MuScriptor Large, Dettato,
+Tsumugi mix and Tsumugi stems start enabled. Ravewave is opt-in wherever its
+worker score is available. **Compare with Smart Mix** adds the fused result to
+the comparison grid. Each view follows the same audio and playhead.
+
+**Balanced** keeps agreement between independent model families and checks the
+recording for other plausible pitches. The Tsumugi mix and stem passes share a
+vote. Ravewave's Tsumugi instruments share that vote too. Its Transkun piano
+votes independently. **Model agreement** uses independent votes alone.
+**Adaptive blend** gives each independent family equal weight when placing an
+attack. When sources disagree, it listens for a fresh attack, a pitch change
+or a matching vocal line. Harmonics can fill a hole between two agreed riff
+notes or support a sustained note picked up by multiple passes.
+**Riff focus** favors short runs on one instrument. It keeps independent
+agreement and supported vocal lines, and is more selective about isolated notes.
+**Follow pitch changes**, **Follow vocal pitch** and **Overtone rescue** add
+evidence for legato changes, vocal contours and sustained harmonics respectively.
+**Keep everything** overlays every selected detection. **Merge nearby duplicates**
+combines corresponding attacks and can require matching instrument families.
+The evidence-based modes start from one drum track, preferring Capybara ADToF
+when a selected Tsumugi score contains it. Adaptive blend also fills a missing
+hit when two other detector families agree and the recording has a transient
+in the corresponding frequency band. An empty source selection clears the mix.
+**Save settings** retains the source switches and strategy.
+
+**Horizontal steps** sweeps outward and back over eight attacks. Each light
+travels sideways at the height of its note. **Follow the phrase** uses that
+sweep for repeats, trills and unclassified phrases, vertical steps for rising
+and falling runs, and an inward spiral for arpeggios.
+**Vertical pitch steps** keeps a riff in a narrow lane. Rising pitches climb,
+falling pitches descend and repeats bounce at the same height. Riff motion
+also offers **Fly down in steps**, **Spiral inward** and **Fly toward camera**.
+**Spiral jet** sends each attack from one point on a curling path. **Pattern
+stream** uses the same origin and follows the shape of a phrase. Repeated notes
+pulse in a narrow lane, trills fork, rising and falling runs travel vertically,
+and broken triads fan out.
+
+The Mu twin **Backdrop** brightness defaults to **0.25** under **Light levels**.
+
+**Chords** controls what a group of notes struck together contributes to Mu twin.
+Switch it while paused to compare the same position in every pane.
+
+| Chords | What you see |
+| --- | --- |
+| Hidden (default) | Only the independently played notes, riffs and percussion appear over the moving backdrop. |
+| Pulse on changes | The backdrop swells briefly when the harmony changes, then settles. Repeating a chord or moving it up an octave keeps it steady. |
+| Background tint | The harmony colors the existing backdrop. The color glides into the next chord and fades across a rest. |
+| One moving light | A separate light follows the combined voicing. |
+| Individual notes | The original note display includes the pitches in chords. |
+
+Both backdrop options ignore fleeting detections and tolerate a single added or
+omitted pitch class. Arpeggios with successive attacks keep their riff motion.
+Existing saved `group_chords` choices load as One moving light or Individual
+notes. Save settings to retain a new selection for playback and MP4 export.
+
+**Held notes** offers Classic, Breathing halos and Orbiting sparks. Each pane
+fits projected note heads and glow to the space available as the window resizes.
+**Section themes** uses the song's section markers and the palettes in Settings.
+The default **Liquid bloom** starts a soft wave of color before each change and
+carries the incoming palette across the lights. **Aurora veil** draws a sweeping
+curtain. **Star wipe** and **Color change only** are also available.
+**Clear accents** lets the theme tint the lights while preserving their brightness.
+Choose **Instrument colors** to keep each instrument's hue against a themed
+background, or **Full palette** to tint the whole scene. Under **Light levels**,
+adjust **Backdrop** and **Notes & hits** independently. Turn off **Section themes**
+to use the original Mu twin colors throughout.
+
+**Anticipate drops** optionally draws the lights inward for four beats and
+releases them on the landing. It reads explicit drop markers from the
+companion. It also checks for a sustained kick and bass return after a break,
+supported by a faster snare roll, a nearby chorus boundary, or a rise in
+the recording’s waveform level. This offline estimate can miss drops or cue
+an ordinary groove return. **Audition a drop cue** seeks to the start of its
+four-beat build. All panes use the same landing time.
+
+### Playback controls
+
+Click **+** beside a song in **Songs** to add it to **Up next**. The queue advances
+in order at the end of each recording. **Next** skips ahead. **Start songs paused**
+also applies to queued tracks. From the CLI, `compare FILE --smart-mix --queue FILE2 FILE3`
+opens Smart Mix with a queue. Use `render FILE --smart-mix` to export the
+selected sources and strategy at an exact frame rate.
+
+**File → Play…** opens the system picker in the application's current working
+directory and accepts audio from anywhere on disk. Selecting another song
+replaces the current track once loading succeeds. Cancelling the picker leaves
+playback alone. Loading progress, playback completion, and file errors appear
+in the window. Close the window to exit.
 
 Press **Space** to pause or resume the song and all its visuals, including in
 fullscreen. Space stays available for typing while a text field or menu has
@@ -45,7 +166,7 @@ keyboard focus. Enable **Settings → Playback → Start songs paused** to load 
 songs paused, then press Space to begin. This setting defaults to off and does
 not change the current song's playback state. Use **Save settings** to retain it.
 
-**Settings → Playback** has a seek bar above the speed control, with a
+The sidebar has a seek bar with a
 **Play/Pause** button alongside it and elapsed/total song time. Drag or click
 the bar to jump forward or backward. Seeking keeps the current speed and paused
 state, clears old visual effects, and aligns MIDI, the dancer and scene colors
@@ -289,6 +410,24 @@ separates the song into six stems and transcribes each one:
 | Vocals | Tsumugi `vocal_harmony_v1_5` | Tsumugi velocity model |
 | Other | Tsumugi `other_v1_5` | Tsumugi velocity model |
 | Bass | Tsumugi `bass_v2` | Tsumugi velocity model |
+
+### Process a saved Capybara track
+
+From the workspace root, run `tools/capybara/fetch-song fight-through-the-pain`.
+The command accepts an exact saved title, a saved-song ID, or a path relative to
+Capybara’s music directory, such as `'saved/fight-through-the-pain.m4a'`.
+The optional job runs Oscili’s original processor on Capybara and copies the
+ready FLAC and MIDI into `songs/`. Find it in **Songs**, or open the printed
+FLAC with **File → Play…**.
+
+Capybara reads Cassette’s saved music and can reuse its checksum-verified
+Beat This! checkpoint. Oscili keeps its own model cache and stem transcriptions
+on WSL and exports pairs to `C:\Gab\runtime\oscili\library`. Repeating a request
+for the same recording reuses the completed pair.
+See [Capybara deployment](tools/capybara/README.md) for installation and the
+server-side command.
+
+### Processing stages
 
 The command first runs `uv sync --locked` inside the pinned `tools/tsumugi`
 submodule, which has its own Python 3.12 environment and locked Torch dependencies.
@@ -829,11 +968,10 @@ uv run --project tools --extra xpu --locked python tools/track_beats.py path/to/
 Playback follows every companion MIDI tempo change. Note approaches span one
 musical beat through the tempo map; the dancer, scene wipes, expanding shapes
 integrate beats across changes, including frame hitches.
-In-flight triangles keep their arrival deadlines. The bottom toolbar has no BPM adjustment.
+In-flight triangles keep their arrival deadlines.
 Audio-only songs use 120 BPM.
 
-The top and bottom toolbars hide in fullscreen and return when you leave it.
-An open Settings panel also hides during fullscreen and returns afterward.
+The sidebar initially hides in fullscreen. Toggle it with **⌘S** on macOS or **Ctrl+S** on other platforms. Windowed and fullscreen views remember their visibility separately for this session.
 
 Playback includes enough visual lead-in for early notes, allowing even notes at time zero to travel in for a full beat. The lead-in uses a real-time deadline at the selected playback speed, and the animations then follow the shared playback clock, corrected against Bevy's `AudioSink::position()` in source-song seconds, with arrivals resolved on rendering frames. Final outgoing triangles finish their travel and bass circles finish expanding after audio completion; selecting another song clears the previous scene.
 
@@ -930,11 +1068,41 @@ Rapid transitions queue; slow frames catch up without replaying expired wipes.
 Only markers in the dedicated `Oscili SongFormer segments` track trigger stage
 changes. Songs without these markers keep their shuffled starting palette.
 
-Open **Settings** in the top toolbar for a resizable window with scrollable
+Open **Settings** in the resizable sidebar for scrollable
 Playback, Background, Note shapes, Dancer, Palettes, Transitions and
 Rendering categories. The controls expose visual timing, dimensions, easing,
 brightness, palette colors and rendering quality, retaining the defaults described
 above. Fields show their units and enforce valid ranges.
+
+Choose **Settings → Background → Scene → Mu twin** to try the mirrored light
+scene from Cassette’s iOS Effects preview. In **Fly down in steps**, a riff
+moves outward and back in eight steps, dipping at each onset. Chord tones
+share a station in **Individual notes** mode. Each stepped riff note stays visible for 120 ms after release.
+Held notes and isolated taps keep the **Classic** pitch-following orbit.
+Depth moves and scales the round lights together. Tiny blue-white sparkles
+are born along the instrument paths and drift away as the colored body flows.
+
+Open **Percussion** in the sidebar (⌘S on macOS) to place each drum. With
+the default **Border pulse** placement and **Liquid** hit shape, kicks swell
+warmly along the rim and snares split into two cool filaments at the corners.
+Claps separate into three wisps, closed hats flicker, open hats fan out and toms
+bloom into overlapping lights. Choose **Graphic** for the bars, rings and strokes.
+Choose an **Instrument**, then set its **Placement** and **Hit level**.
+**Follow the notes** and **Orbit the notes** use the moving melodic lights.
+**Corner relay** moves hits between corners. **Border orbit**, **Border bands**,
+**Lantern**, **Sparks**, and **Compass** offer additional border patterns.
+Choose **Off** to hide one instrument. The instrument menu includes 12 drum
+families and individual MIDI keys from the current preview. A key inherits its
+family's placement until you give it a placement of its own. **Percussion mix**
+holds the shared brightness, size, group levels and section response.
+Set **Scene** to **Standard** to return to the dancer and geometric notes.
+**Save settings** makes the selection available to the MP4 renderer.
+Ordinary processed songs use their companion MIDI for motion. When available,
+a sibling `<basename>.mu.json` can supply the original Cassette Lab track
+texture. The reader uses `duration`, `waveform`, and the
+`neural.mert2_instrument_l14` stream’s `rate`, `color`, and `motion` arrays.
+Both the player and the MP4 renderer use that texture for the moving background
+and camera depth.
 
 The complete [`oscili.toml`](oscili.toml) beside `Cargo.toml` supplies the built-in
 defaults for every setting. `build.rs` uses `databake` to turn that file into typed

@@ -37,9 +37,12 @@ pub struct TimedNote {
 
 #[derive(Debug, Default, Clone)]
 pub struct MidiSequence {
+    pub(crate) track_names: Vec<String>,
+    pub(crate) mu_texture: Option<crate::mu_twin::MuTexture>,
     pub notes: Vec<TimedNote>,
     pub loudest: Vec<LoudestTracks>,
     pub stages: Vec<SongStage>,
+    pub(crate) lab_stages: Vec<SongStage>,
     pub pitch_ranges: RegionPitchRanges,
     pub track_colors: TrackColors,
     /// First explicit MIDI tempo, in BPM; absent when the file has no tempo event.
@@ -760,16 +763,19 @@ fn combine_stem_tracks<'a>(
     Ok(merged)
 }
 
+pub(crate) const COMPANION_EXTENSIONS: [&str; 4] = ["mid", "midi", "MID", "MIDI"];
+
 pub fn load_companion(song: &Path) -> MidiLoadResult {
-    for extension in ["mid", "midi", "MID", "MIDI"] {
+    for extension in COMPANION_EXTENSIONS {
         let path = song.with_extension(extension);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        let sequence =
+        let mut sequence =
             MidiSequence::parse(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        sequence.mu_texture = crate::mu_twin::MuTexture::beside(song);
         return Ok(Some(CompanionMidi { path, sequence }));
     }
     Ok(None)
@@ -780,6 +786,7 @@ enum TickEventKind {
     Tempo(u32),
     Loudest,
     Stage(String),
+    LabStage(String),
     Note {
         channel: u8,
         key: u8,
@@ -795,11 +802,36 @@ struct TickEvent {
 }
 
 impl MidiSequence {
+    pub(crate) fn mu_stages(&self) -> &[SongStage] {
+        if self.stages.is_empty() {
+            &self.lab_stages
+        } else {
+            &self.stages
+        }
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let smf = Smf::parse(bytes).map_err(|error| error.to_string())?;
         // Reject zero divisions before calculating durations.
         seconds_per_tick(smf.header.timing, 500_000)?;
-        let mut sequence = Self::default();
+        let mut sequence = Self {
+            track_names: smf
+                .tracks
+                .iter()
+                .map(|track| {
+                    track
+                        .iter()
+                        .find_map(|event| match event.kind {
+                            TrackEventKind::Meta(MetaMessage::TrackName(name)) => {
+                                Some(String::from_utf8_lossy(name).into_owned())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                })
+                .collect(),
+            ..Self::default()
+        };
 
         if smf.header.format == Format::Sequential {
             let mut offset = 0.0;
@@ -914,8 +946,13 @@ impl MidiSequence {
         let map = TempoMap::new(&events, timing)?;
         self.push_tempo(offset, 120.0);
         for event in events {
-            if let TickEventKind::Stage(ref label) = event.kind {
-                self.stages.push(SongStage {
+            let section = match &event.kind {
+                TickEventKind::Stage(label) => Some((&mut self.stages, label)),
+                TickEventKind::LabStage(label) => Some((&mut self.lab_stages, label)),
+                _ => None,
+            };
+            if let Some((stages, label)) = section {
+                stages.push(SongStage {
                     seconds: offset + map.seconds_at(event.tick as f64),
                     label: label.clone(),
                 });
@@ -1025,6 +1062,12 @@ fn collect_track(
     events: &[TrackEvent<'_>],
     output: &mut Vec<TickEvent>,
 ) -> Result<u64, String> {
+    let lab = events.iter().any(|e| {
+        matches!(
+            e.kind,
+            TrackEventKind::Meta(MetaMessage::TrackName(b"Cassette SCALE sections"))
+        )
+    });
     let songformer = events.iter().any(|event| {
         matches!(event.kind,
         TrackEventKind::Meta(MetaMessage::TrackName(name)) if name == SONGFORMER_TRACK_NAME)
@@ -1036,6 +1079,9 @@ fn collect_track(
             .ok_or("MIDI tick position overflowed")?;
         let kind = match event.kind {
             TrackEventKind::Meta(MetaMessage::Tempo(tempo)) => TickEventKind::Tempo(tempo.as_int()),
+            TrackEventKind::Meta(MetaMessage::Marker(label)) if lab => {
+                TickEventKind::LabStage(String::from_utf8_lossy(label).into_owned())
+            }
             TrackEventKind::Meta(MetaMessage::Marker(label)) if songformer => {
                 TickEventKind::Stage(String::from_utf8_lossy(label).into_owned())
             }

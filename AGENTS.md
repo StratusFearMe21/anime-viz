@@ -94,7 +94,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | Path | Responsibility |
 | --- | --- |
 | `src/audio_decode.rs` | Offline Rodio PCM decoding for stem analysis and export rate conversion |
-| `src/main.rs` | App/plugin composition, File menu, Settings button, status and playback controls |
+| `src/main.rs` | App/plugin composition and CLI entry points |
 | `src/export.rs`, `src/export/` | Offline CLI frame stepping, offscreen HDR capture, GPU H.264, FDK AAC and MP4 muxing |
 | `src/export/options.rs` | CLI encoder controls, supported AAC rates and video-option validation |
 | `src/export/size.rs` | Target file-size parsing and approximate video bitrate budgeting |
@@ -103,9 +103,12 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `src/background.rs` | Moving C–B note regions, beat-based fading, Oklab overlap/short-edge lightness, duration-based travel, layout and resizing |
 | `src/background/render.rs`, `src/background/background.wesl` | Shared span instance buffers, one background draw, procedural quad expansion and stepped Oklab edge shading |
 | `src/player.rs` | Native picker, async audio/MIDI loading and MIDI tempo selection, Space pause/resume, playback replacement and completion |
+| `src/studio_ui.rs` | Resizable sidebar, song transport, section jumps and synchronized source previews |
+| `src/song_library.rs` | Searchable Songs menu and asynchronous discovery of local song files |
 | `src/playback_clock.rs` | Shared source-song clock: audio-corrected Bevy elapsed time for playback, exact frame time for export |
 | `src/midi.rs` | Companion lookup, `midly` parsing, tick-to-seconds timing, loudest-track timeline, track colors, regional pitch ranges and approach/preroll calculation |
 | `src/midi_playback.rs` | Audio clock, approach/onset messages and held note entities |
+| `src/mu_twin.rs`, `src/mu_twin/` | Mirrored HDR lights, trails and percussion driven by companion MIDI |
 | `src/scene_theme.rs` | SongFormer stage transitions, scene palettes and HDR star wipe |
 | `src/visualizer.rs` | Track colors, bass/drum classification, incoming/outgoing triangles, optional center-hit diamonds and expanding bass/drum outlines with distance-based stroke tapering |
 | `src/note_outline.rs` | Cached Lyon outlines/analytic outgoing triangles and per-note material uniforms |
@@ -123,11 +126,95 @@ game's `text::tests` filter and Q/T controls do not apply here.
 | `tools/predict_stem_velocity.py` | Explicit Tsumugi MIDI/audio stem pairing and velocity-only template export |
 | `tools/run_inference.py` | Per-stage Python environments, explicit device adapters and fresh-process accelerator fallback |
 | `tools/inference_device.py` | NVIDIA memory discovery, SongFormer VRAM gate and runtime device checks |
+| `tools/capybara/` | Optional on-demand preprocessing of Capybara’s saved music and a local command to fetch the completed pair |
 | `tools/render_loudest_stems.py` | Offline audio mix of the melodic stems selected by processed MIDI loudest markers |
 | `tools/tsumugi/` | Pinned upstream uv project for specialized transcription and velocity prediction |
 | `assets/animations/anime-dancer.json` | Baked animation and fixed stroke connectivity embedded in the executable with `include_str!` |
 
 ## Loading and playback
+
+- Settings → Background → Scene switches between Standard and Mu twin and
+  persists through the existing TOML settings. Older TOML files default to
+  Standard. Both playback and export use the scene selection on the single HDR
+  camera. Mu twin uses FIFO MIDI note releases prepared with playback data and
+  classifies three-onset runs per instrument, including repeated pitches and
+  staggered chords. Distinct riff onsets advance eight mirrored flight stations
+  with a 120 ms release. Isolated short notes and holds use the classic pitch
+  glide. Integrate depth, field lobes, note wakes and deterministic sparkle
+  births from source time. Bin primitives into screen tiles, screen-compose
+  in display colors and decode to linear HDR in one draw per visible pane.
+  Prepare the optional chord-grouped view from co-attacked, overlapping pitches
+  per MIDI track and channel (36 ms onset window). Combine the harmonic bed across tracks,
+  retain independent attacks and broken chords in their melodic tracks, and
+  allow the single moving light to follow the voicing, including changes on
+  release. Chords default to Hidden. Pulse on changes and Background tint apply
+  only to the existing field. Sample the precomputed spans in source time and
+  merge repeated voicings, inversions and single added/omitted pitch classes.
+  These three modes use the melodic tracks for the MIDI fallback camera.
+  Preserve independently attacked melody and drums, the original individual-
+  note view, source counts, and the two former boolean settings on load. Spiral jet and Pattern
+  stream share one projected origin. Classify repeated hits, trills, ascending
+  and descending runs, and broken triads from distinct onset stations.
+  The optional same-basename `.mu.json` Cassette instrument texture is loaded
+  alongside MIDI off-thread for native and export. Use MIDI-driven motion when
+  absent or malformed. An audio-only song supplies no Mu lights.
+  Border pulse uses hit ordinals for warm kick travel and cool, split corner snares.
+  Apply the Liquid or Graphic hit shape at each placement. Liquid uses soft
+  wisps and glints. Graphic retains the geometric profiles. The optional drop
+  cue samples a four-beat build and 1.5-beat release from the primary companion.
+  Use explicit drop markers or a sustained kick and bass return after a rest
+  with snare-roll, section-boundary or waveform evidence. Share cues across panes.
+  Auditioning a cue seeks the existing transport to the beginning of its build.
+  Each GM percussion family retains its hit envelope.
+  Resolve placement from an exact drum key, then its family, then the default.
+  Multiply their levels with the existing gain groups. Follow and orbit placements
+  track active projected note heads; border layouts use the actual pane bounds.
+  The sidebar offers keys from the visible scores. Changes update paused frames.
+
+- Native **Compare all** and `compare FILE [--at SECONDS]` share a single transport.
+  Load the fixed MIDI variants from the audio's sibling `<basename>.scores/`
+  with the song's loading task. Keep the comparison lanes independent and
+  their texture, section timing and settings shared. Hide an absent Ravewave
+  lane and mark unavailable lab scores explicitly. `tools/import_phone_study.py`
+  imports the four verified Cassette scores and optional Ravewave worker MIDI.
+  Ravewave is the Oscili processor on Capybara's WSL worker.
+- Smart Mix uses the comparison scores, with persistent switches for each source.
+  The default four lab sources are enabled and the optional worker is disabled.
+  Cluster same-pitch attacks within 65 ms, with at most one vote per source.
+  Treat both Tsumugi passes and the worker's Tsumugi instruments as one family.
+  For strategies that keep all events or merge duplicates, combine selected
+  drums with a 30 ms tolerance. Evidence-based strategies start with one drum
+  score from the enabled sources. Adaptive blend can fill a missing hit with
+  two other detector families and a band-specific transient. Adaptive blend
+  and Riff focus use per-family median timing and velocity. Both check vocal
+  pitch, audible attacks, legato changes and harmonics inside anchored runs.
+  Riff focus limits disputed attacks and pitch changes to riff runs and retains
+  the primary kit. Compare builds asynchronously and discards
+  obsolete results. Offline `render --smart-mix` builds the same score before
+  the first frame. The optional vocal contour must match the study receipt.
+  Vertical pitch steps use the next riff chord's nearest pitch, the source
+  onset time and a brief bounce on repeats. Horizontal steps keep the eight-attack
+  sideways sweep at the note height. Follow the phrase selects horizontal steps
+  for repeats, trills and plain phrases, pitch steps for climbs and falls, and
+  inward spirals for arpeggios. Held-note motion is independent.
+- Songs can append to the native playback queue. Complete or skip entries
+  through the existing asynchronous loading path, honoring Start songs paused.
+- Project and fit note heads, halos and wakes in the actual pane dimensions.
+  The riff and held-note choices apply to native and export. Use the existing
+  song palette order and transition timing for Mu twin. Liquid bloom and Aurora
+  veil blend the outgoing and incoming colors across the field. Star wipe and
+  marker-only color changes are also available. Keep the wave and percussion
+  anchored to song time on a seek. Shade the backdrop and accents independently
+  for the Clear accents, Instrument colors and Full palette modes. The default
+  Mu twin backdrop brightness is 0.25.
+  Read Cassette SCALE markers for Mu when a lab companion lacks SongFormer.
+  Keep Standard's SongFormer dispatch independent.
+
+- `tools/capybara/fetch-song` invokes the original Oscili processor on demand
+  for a saved Capybara song by exact title, saved-song ID or relative music path.
+  It retrieves a completed same-name FLAC/MIDI pair for local playback. Keep
+  Capybara’s music and shared Beat This! checkpoint read-only. Scope caches and
+  exports to Oscili, and keep Cassette and Navidrome’s services independent.
 
 - Global `--config FILE` selects a TOML visual settings file for native playback
   and `render`, before or after the subcommand. Validate explicit files before
@@ -380,14 +467,20 @@ game's `text::tests` filter and Q/T controls do not apply here.
   receives an explicit device from the Python dispatcher, independent of
   SongFormer's environment. Checkpoints auto-download to its ignored
   `checkpoints/` directory.
-- File → Play… opens an asynchronous native picker for MP3, WAV, Ogg/Vorbis, and
+- Sidebar → File → Play… opens an asynchronous native picker for MP3, WAV, Ogg/Vorbis, and
   FLAC, starting in `std::env::current_dir()` at the time it is opened. If the
   working directory cannot be resolved, retain the platform's default directory.
   Construction of the macOS dialog must happen on the main thread:
   `toolbar` has `NonSendMarker` for this reason. Preserve it.
-- `AssetPlugin` defaults to `UnapprovedPathMode::Deny`. Only the explicitly chosen
-  absolute file path uses `load_builder().override_unapproved()`; do not globally
-  allow arbitrary asset paths.
+- Songs searches the local `songs/` directory relative to the current working
+  directory. Scan and refresh on the I/O pool. Include nested imports and
+  audio-only tracks. Skip hidden staging files, separator stems and loudest
+  renders. Prefer a processed copy with its MIDI when a matching loose input
+  exists at the library root without MIDI. Both selectors request playback
+  through the same asynchronous loading path.
+- `AssetPlugin` defaults to `UnapprovedPathMode::Deny`. Apply
+  `load_builder().override_unapproved()` to the absolute path explicitly chosen
+  in Songs or the file picker. Keep global asset approval enabled.
 - Loading and analysis complete before replacing the old song. Canceling the
   picker or failing to load audio leaves the old song playing. Missing or bad
   MIDI reports a status but still allows audio-only playback and dancing.
@@ -409,7 +502,7 @@ game's `text::tests` filter and Q/T controls do not apply here.
   values use 1.0. Playback-category/global reset restores 1.0. Speed and pitch
   change together; do not add pitch-preserving processing or rewrite MIDI.
   Keep the song entity, Bevy audio sink and source-song timestamps intact.
-- Settings → Playback has a source-time seek bar above speed, elapsed/total time,
+- The sidebar has a source-time seek bar alongside Play/Pause, elapsed/total time,
   and an adjacent Play/Pause button. Disable transport until a song loads. Clamp
   seeks to the decoded sample duration; preserve pause and speed. Active seeks
   retain the song entity. Hold paused seeks until resume. Use `AudioSink::try_seek`
@@ -435,11 +528,10 @@ game's `text::tests` filter and Q/T controls do not apply here.
   the animated dancer holds its last pose.
 - UI runs on `EguiPrimaryContextPass`. `SettingsUi` groups resource parameters;
   keep systems within strict Clippy's argument-count limit. The custom egui
-  viewport contains top/bottom panels without an opaque full-screen UI fill.
-  Run `toolbar` only when `toolbars_visible` permits it: both toolbars and an open
-  Settings panel hide in fullscreen and return afterward. Check both Bevy's
-  `WindowMode` and the native winit fullscreen state, since window-manager
-  fullscreen changes need not update Bevy's mode. Native window access stays on
+  viewport contains a left sidebar and transparent preview labels. Keep the
+  sidebar shortcut active when hidden or fullscreen. Cmd+S (Ctrl+S elsewhere)
+  toggles once per keypress. Check both Bevy and winit fullscreen state and
+  remember each mode's visibility. Native window access stays on
   the main thread via `NonSendMarker`.
 
 ## Audio, MIDI and musical timing
@@ -1307,7 +1399,7 @@ four specialized model choices, four velocity runs, tempo-map embedding, native 
 loudness markers from real WAV fixtures, cached reruns, and failure
 recovery without replacing the previous merged MIDI.
 
-For render changes, also run the native app and check File → Play with a matching
+For render changes, also run the native app and check File → Play… with a matching
 audio/MIDI pair, playback preroll, scene palettes, drum shapes, Full outline, live
 width/fade controls, and resizing. Check bloom at 0%, 50% and 100% with the black
 background, crisp toolbar, and dancer behind notes. Verify that bass/drum hits

@@ -4845,6 +4845,7 @@ dependencies = [
  "rayon",
  "rfd",
  "rodio",
+ "rustfft",
  "serde",
  "serde_json",
  "toml",

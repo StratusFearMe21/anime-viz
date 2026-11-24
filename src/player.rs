@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,6 +20,8 @@ use crate::{
 };
 
 pub struct MusicPlayerPlugin;
+
+pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "flac"];
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MusicPlayerSystems;
@@ -46,6 +49,7 @@ impl Plugin for MusicPlayerPlugin {
 
 #[derive(Resource, Default)]
 pub struct MusicPlayer {
+    pub(crate) queue: VecDeque<PathBuf>,
     dialog: Option<Task<Option<PathBuf>>>,
     pending: Option<PendingSong>,
     current: Option<CurrentSong>,
@@ -53,6 +57,7 @@ pub struct MusicPlayer {
 }
 
 struct PendingSong {
+    start_seconds: Option<f64>,
     path: PathBuf,
     sample: Handle<AudioSource>,
     midi_task: Task<PreparedMidiResult>,
@@ -203,6 +208,10 @@ impl MusicPlayer {
         self.current.as_ref().and_then(|song| song.entity)
     }
 
+    pub(crate) fn current_path(&self) -> Option<&Path> {
+        self.current.as_ref().map(|song| song.path.as_path())
+    }
+
     pub fn is_paused(&self) -> bool {
         self.current
             .as_ref()
@@ -271,7 +280,7 @@ impl MusicPlayer {
 
         let mut dialog = rfd::AsyncFileDialog::new()
             .set_title("Choose a song to play")
-            .add_filter("Audio", &["mp3", "wav", "ogg", "flac"]);
+            .add_filter("Audio", AUDIO_EXTENSIONS);
         if let Ok(directory) = std::env::current_dir() {
             dialog = dialog.set_directory(directory);
         }
@@ -282,6 +291,54 @@ impl MusicPlayer {
             IoTaskPool::get()
                 .spawn(async move { dialog.await.map(|file| file.path().to_path_buf()) }),
         );
+    }
+
+    pub(crate) fn load_selected_song(&mut self, path: PathBuf, server: &AssetServer) {
+        self.load_song_at(path, server, None);
+    }
+
+    pub(crate) fn load_song_at(
+        &mut self,
+        path: PathBuf,
+        server: &AssetServer,
+        start_seconds: Option<f64>,
+    ) {
+        if self.is_busy() {
+            return;
+        }
+
+        // The file picker and library menu both approve only the selected file.
+        let sample = server
+            .load_builder()
+            .override_unapproved()
+            .load(path.clone());
+        let midi_path = path.clone();
+        let midi_task = IoTaskPool::get().spawn(async move {
+            midi::load_companion(&midi_path).map(|companion| {
+                companion.map(|companion| PreparedCompanion {
+                    path: companion.path,
+                    data: Arc::new(MidiPlaybackData::for_song(companion.sequence, &midi_path)),
+                })
+            })
+        });
+        self.error = None;
+        self.pending = Some(PendingSong {
+            start_seconds,
+            path,
+            sample,
+            midi_task,
+            midi: None,
+            audio_task: None,
+            duration_seconds: None,
+        });
+    }
+
+    pub(crate) fn next_queued(&mut self, server: &AssetServer) {
+        if !self.is_busy()
+            && let Some(path) = self.queue.pop_front()
+        {
+            self.load_selected_song(path, server);
+        }
     }
 
     pub fn status(&self) -> String {
@@ -297,7 +354,7 @@ impl MusicPlayer {
             };
             format!("{state}: {}", song_name(&current.path))
         } else {
-            "Choose File > Play to load a song.".into()
+            "Open Songs to choose a track.".into()
         }
     }
 }
@@ -333,28 +390,7 @@ fn poll_song_dialog(mut player: ResMut<MusicPlayer>, server: Res<AssetServer>) {
 
     player.dialog = None;
     if let Some(path) = selection {
-        // The native picker explicitly approves this file, including paths outside assets/.
-        let sample = server
-            .load_builder()
-            .override_unapproved()
-            .load(path.clone());
-        let midi_path = path.clone();
-        let midi_task = IoTaskPool::get().spawn(async move {
-            midi::load_companion(&midi_path).map(|companion| {
-                companion.map(|companion| PreparedCompanion {
-                    path: companion.path,
-                    data: Arc::new(MidiPlaybackData::new(companion.sequence)),
-                })
-            })
-        });
-        player.pending = Some(PendingSong {
-            path,
-            sample,
-            midi_task,
-            midi: None,
-            audio_task: None,
-            duration_seconds: None,
-        });
+        player.load_selected_song(path, &server);
     }
 }
 
@@ -487,7 +523,7 @@ fn play_loaded_song(
                 playback_data,
                 duration_seconds,
                 position_seconds: 0.0,
-                requested_seek: None,
+                requested_seek: pending.start_seconds.map(|t| t.min(duration_seconds)),
                 audio_seek: None,
             });
         }
@@ -633,6 +669,7 @@ fn update_song_playback(
 }
 
 fn track_completion(
+    server: Res<AssetServer>,
     mut player: ResMut<MusicPlayer>,
     songs: Query<Option<&AudioSink>, With<Song>>,
     mut commands: Commands,
@@ -650,6 +687,9 @@ fn track_completion(
             current.entity = None;
             current.position_seconds = current.duration_seconds;
         }
+    }
+    if !player.queue.is_empty() && player.current.as_ref().is_none_or(|s| s.entity.is_none()) {
+        player.next_queued(&server);
     }
 }
 
@@ -754,6 +794,39 @@ mod tests {
             .unwrap()
             .entity
             .unwrap()
+    }
+
+    #[test]
+    fn finished_song_advances_queue_in_order_and_applies_loading_preferences() {
+        let fixture = Fixture::new();
+        let mut app = fixture.app();
+        app.world_mut()
+            .resource_mut::<VisualSettings>()
+            .start_songs_paused = true;
+        let first = fixture.song("first.wav");
+        let second = fixture.song("second.wav");
+        let third = fixture.song("third.wav");
+        select(&mut app, Some(first));
+        app.world_mut()
+            .resource_mut::<MusicPlayer>()
+            .queue
+            .extend([second.clone(), third.clone()]);
+        for next in [second, third] {
+            let current = current_entity(&app);
+            app.world_mut().despawn(current);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.update();
+                let player = app.world().resource::<MusicPlayer>();
+                if player.current_path() == Some(&next) {
+                    assert!(player.is_paused());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "queued song did not load");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(app.world().resource::<MusicPlayer>().queue.is_empty());
     }
 
     fn source_position(world: &World, song: Entity) -> f64 {

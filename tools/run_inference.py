@@ -23,14 +23,18 @@ RETRY_DEVICE = 75
 def worker_command(stage, backend, arguments):
     """Use each tool's own dependencies; do not modify the pinned submodule."""
     environment = dict(os.environ)
-    if stage in {"separate", "piano", "drums"}:
+    analysis_python = environment.get("OSCILI_ANALYSIS_PYTHON") if stage in {"sections", "beats"} else None
+    if analysis_python:
+        command = [analysis_python]
+    elif stage in {"separate", "piano", "drums"}:
         # onnxruntime-gpu has no macOS wheels; with [gpu] uv silently falls back
         # to the incompatible audio-separator 0.8. Torch models still use MPS.
         separator = "audio-separator[cpu]" if sys.platform == "darwin" else "audio-separator[gpu]"
         packages = {"separate": separator, "piano": "transkun",
                     "drums": "git+https://github.com/xavriley/adtof_plus_drum_transcription"}
+        cuda_backend = environment.get("OSCILI_UVX_CUDA_BACKEND", "auto")
         command = ["uvx", "--python", "3.11", "--torch-backend",
-                   "auto" if backend == "cuda" else "xpu" if backend == "xpu" else "cpu"]
+                   cuda_backend if backend == "cuda" else "xpu" if backend == "xpu" else "cpu"]
         if stage == "separate":
             command += ["--with", "audioread"]
         if stage in {"separate", "piano"}:
@@ -54,7 +58,9 @@ def worker_command(stage, backend, arguments):
         else:
             # Keep CUDA/MPS workers separate from the tools XPU environment.
             environment["UV_PROJECT_ENVIRONMENT"] = str(TOOLS / ".venv-inference")
-    command += ["python", str(Path(__file__).resolve()), "--worker", "--stage", stage,
+    if not analysis_python:
+        command.append("python")
+    command += [str(Path(__file__).resolve()), "--worker", "--stage", stage,
                 "--backend", backend, "--", *arguments]
     return command, environment
 

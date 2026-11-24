@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 || $1 == --help || $1 == -h ]]; then
+    printf 'Usage: oscili-process <saved title | song ID | relative music path>\n'
+    [[ $# == 1 ]]
+    exit
+fi
+
+state="$HOME/.local/share/oscili"
+export_dir="/mnt/c/Gab/runtime/oscili/library"
+mkdir -p "$state/runtime" "$export_dir"
+exec 9>"$state/process.lock"
+if ! flock -n 9; then
+    printf 'An Oscili job is already running on Capybara.\n' >&2
+    exit 75
+fi
+
+mounts=(
+    --mount 'type=bind,src=/mnt/c/Gab/runtime/music,dst=/music,readonly'
+    --mount "type=bind,src=$state/runtime,dst=/state"
+    --mount "type=bind,src=$export_dir,dst=/export"
+)
+if docker volume inspect gab_models >/dev/null 2>&1; then
+    mounts+=(--mount 'type=volume,src=gab_models,dst=/gab-models,readonly')
+fi
+catalog="/mnt/c/Gab/runtime/prepared-library/catalog.json"
+if [[ -f $catalog ]]; then
+    mounts+=(--mount "type=bind,src=$catalog,dst=/prepared-catalog.json,readonly")
+fi
+docker run --rm --init --gpus all --user "$(id -u):$(id -g)" \
+    "${mounts[@]}" oscili-process:local -- "$1"

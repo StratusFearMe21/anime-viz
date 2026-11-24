@@ -9,6 +9,7 @@ use bevy::prelude::*;
 
 use crate::{
     midi::{BeatTimeline, MidiSequence, NoteKind, SongStage, TimedNote},
+    mu_twin::{MuScore, comparison::Scores},
     playback_clock::{PlaybackClock, update_playback_clock},
     player::{MusicPlayer, MusicPlayerSystems},
     settings::VisualSettings,
@@ -100,6 +101,10 @@ impl MidiNoteEvent {
 pub struct MidiPlaybackData {
     pub sequence: Arc<MidiSequence>,
     pub note_count: usize,
+    mu_score: Arc<MuScore>,
+    comparisons: Arc<Scores>,
+    change_beats: Vec<f64>,
+    drop_beats: Vec<f64>,
     approaches: Vec<TimedNote>,
     note_ends: Vec<Option<f64>>,
     approach_ends: Vec<Option<f64>>,
@@ -107,9 +112,23 @@ pub struct MidiPlaybackData {
 }
 
 impl MidiPlaybackData {
+    pub(crate) fn with_mu_score(mut self, score: MuScore) -> Self {
+        self.mu_score = Arc::new(score);
+        self
+    }
+
+    pub fn for_song(sequence: MidiSequence, path: &std::path::Path) -> Self {
+        let comparisons = Arc::new(Scores::load(path, sequence.mu_texture.as_ref()));
+        Self {
+            comparisons,
+            ..Self::new(sequence)
+        }
+    }
+
     pub fn new(mut sequence: MidiSequence) -> Self {
         sequence.ensure_visual_mappings();
         let note_ends = note_end_times(&sequence.notes);
+        let mu_score = Arc::new(MuScore::new(&sequence, &note_ends));
         let mut approaches: Vec<_> = sequence
             .notes
             .iter()
@@ -123,7 +142,14 @@ impl MidiPlaybackData {
         Self {
             note_count: approaches.len(),
             preroll_seconds: sequence.preroll_seconds(),
+            change_beats: crate::mu_twin::theme::change_beats(
+                sequence.mu_stages(),
+                &sequence.tempos,
+            ),
+            drop_beats: crate::mu_twin::drops::cues(&sequence, &note_ends),
             sequence: Arc::new(sequence),
+            mu_score,
+            comparisons: Arc::default(),
             approaches,
             note_ends,
             approach_ends,
@@ -280,6 +306,44 @@ impl MidiPlayback {
         self.position
     }
 
+    /// Landing and start of the visual build, both in source-song seconds.
+    pub(crate) fn drop_cues(&self) -> impl ExactSizeIterator<Item = (f64, f64)> + '_ {
+        let clock = &self.data.sequence.tempos;
+        self.data.drop_beats.iter().map(|b| {
+            (
+                clock.seconds_at_beat(*b),
+                clock
+                    .seconds_at_beat(*b - crate::mu_twin::drops::BUILD_BEATS)
+                    .max(0.),
+            )
+        })
+    }
+
+    pub(crate) fn drop_motion(&self, beat: f64) -> Vec2 {
+        crate::mu_twin::drops::motion(&self.data.drop_beats, beat)
+    }
+
+    pub(crate) fn mu_change_beats(&self) -> &[f64] {
+        &self.data.change_beats
+    }
+
+    pub(crate) fn mu_stages_through(&self, seconds: f64) -> &[SongStage] {
+        let stages = self.data.sequence.mu_stages();
+        &stages[..stages.partition_point(|s| s.seconds <= seconds)]
+    }
+
+    pub(crate) fn shared_comparisons(&self) -> Arc<Scores> {
+        Arc::clone(&self.data.comparisons)
+    }
+
+    pub(crate) fn comparisons(&self) -> &Scores {
+        &self.data.comparisons
+    }
+
+    pub(crate) fn mu_score(&self) -> &MuScore {
+        &self.data.mu_score
+    }
+
     pub fn visual_beat_clock(&self) -> VisualBeatClock {
         VisualBeatClock(self.data.sequence.tempos.clone())
     }
@@ -362,7 +426,7 @@ impl MidiPlayback {
 
 /// Pair releases with the oldest held voice, matching `spawn_note_entities`.
 /// Cache by event index so even simultaneous identical note-ons keep their own end.
-fn note_end_times(notes: &[TimedNote]) -> Vec<Option<f64>> {
+pub(crate) fn note_end_times(notes: &[TimedNote]) -> Vec<Option<f64>> {
     let mut ends = vec![None; notes.len()];
     let mut active: HashMap<(usize, u8, u8), VecDeque<usize>> = HashMap::new();
     for (index, note) in notes.iter().enumerate() {

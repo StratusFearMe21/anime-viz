@@ -16,6 +16,9 @@ mod gpu;
 pub struct RenderOptions {
     /// Audio file; a same-basename MIDI companion supplies note visuals.
     pub file: PathBuf,
+    /// Render the selected Smart Mix from the recording's comparison scores.
+    #[arg(long)]
+    pub smart_mix: bool,
     /// Output dimensions in pixels (even WIDTHxHEIGHT).
     #[arg(long, default_value = "1920x1080")]
     pub resolution: Resolution,

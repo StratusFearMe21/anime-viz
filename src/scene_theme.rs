@@ -120,7 +120,7 @@ impl ScenePalette {
     fn wipe_tint(self) -> LinearRgba {
         self.wipe_tint_with(&PaletteSettings::default())
     }
-    fn wipe_tint_with(self, settings: &PaletteSettings) -> LinearRgba {
+    pub(crate) fn wipe_tint_with(self, settings: &PaletteSettings) -> LinearRgba {
         let rgb = self.colors_with(settings)[1].into_linear();
         LinearRgba::rgb(rgb.red, rgb.green, rgb.blue)
     }
@@ -260,6 +260,9 @@ impl Default for StageTheme {
 }
 
 impl StageTheme {
+    pub(crate) fn palette_for_section(&self, section: usize) -> ScenePalette {
+        self.palette_order[section % self.palette_order.len()]
+    }
     /// Snap to the destination stage without replaying wipes crossed by a seek.
     fn seek_to(
         &mut self,
@@ -568,7 +571,7 @@ fn setup_star(
 fn wipe_style(progress: f64, size: Vec2) -> (f32, f32) {
     wipe_style_with(progress, size, &TransitionSettings::default(), 0.55)
 }
-fn wipe_style_with(
+pub(crate) fn wipe_style_with(
     progress: f64,
     size: Vec2,
     settings: &TransitionSettings,
@@ -597,7 +600,11 @@ fn wipe_style_with(
 fn wipe_color(color: LinearRgba, opacity: f32) -> Color {
     wipe_color_with(color, opacity, &TransitionSettings::default())
 }
-fn wipe_color_with(color: LinearRgba, opacity: f32, settings: &TransitionSettings) -> Color {
+pub(crate) fn wipe_color_with(
+    color: LinearRgba,
+    opacity: f32,
+    settings: &TransitionSettings,
+) -> Color {
     // Leave headroom for additive bloom during the visible fade, adding HDR
     // glow near full opacity. Scale the captured color in linear RGB.
     let boost = settings

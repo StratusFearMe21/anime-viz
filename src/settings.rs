@@ -3,6 +3,7 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy::{post_process::bloom::BloomCompositeMode, render::view::Tonemapping, winit::UpdateMode};
 use bevy_egui::egui;
 
+mod drums;
 mod persistence;
 use persistence::{SettingsFile, poll_save};
 
@@ -29,8 +30,10 @@ macro_rules! rendering_enum {
 mod model;
 
 pub use model::{
-    BackgroundSettings, DancerVisualSettings, LayoutMode, MotionCurve, PaletteSettings,
-    RedrawPolicy, RenderingSettings, ScenePalette, ShapeSettings, TransitionSettings,
+    BackgroundSettings, ChordDisplay, DancerVisualSettings, DrumRule, DrumSurface, DrumTarget,
+    HeldLight, LayoutMode, MixStrategy, MotionCurve, MuOptics, MuPaletteMix, MuPercussionLayout,
+    MuPercussionSettings, MuTransition, PaletteSettings, RedrawPolicy, RenderingSettings,
+    RiffMotion, ScenePalette, SceneStyle, ShapeSettings, SmartMixSettings, TransitionSettings,
     VisualSettings,
 };
 
@@ -173,6 +176,24 @@ impl Default for BackgroundSettings {
     }
 }
 
+impl Default for SmartMixSettings {
+    fn default() -> Self {
+        DEFAULT_SETTINGS.background.smart_mix
+    }
+}
+
+impl Default for MuOptics {
+    fn default() -> Self {
+        DEFAULT_SETTINGS.background.mu_optics
+    }
+}
+
+impl Default for MuPercussionSettings {
+    fn default() -> Self {
+        DEFAULT_SETTINGS.background.mu_percussion
+    }
+}
+
 impl Default for ShapeSettings {
     fn default() -> Self {
         DEFAULT_SETTINGS.shapes
@@ -281,20 +302,15 @@ pub struct SettingsUi<'w> {
 }
 
 impl SettingsUi<'_> {
-    pub fn show(&mut self, context: &egui::Context, player: &mut MusicPlayer) {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         let mut values = self.values.clone();
-        match show_settings_with_capabilities(
-            context,
-            &mut self.panel,
+        settings_contents(
+            ui,
+            &mut self.panel.category,
             &mut values,
             &self.capabilities,
-            player.progress(),
             &mut self.file,
-        ) {
-            Some(TransportAction::TogglePause) => player.toggle_pause(),
-            Some(TransportAction::Seek(seconds)) => player.seek_to(seconds),
-            None => {}
-        }
+        );
         self.values.set_if_neq(values);
     }
 }
@@ -333,6 +349,23 @@ fn number<N: egui::emath::Numeric>(
 }
 
 fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
+    egui::ComboBox::from_label("Scene")
+        .selected_text(match s.scene {
+            SceneStyle::Standard => "Standard",
+            SceneStyle::MuTwin => "Mu twin",
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.scene, SceneStyle::Standard, "Standard");
+            ui.selectable_value(&mut s.scene, SceneStyle::MuTwin, "Mu twin");
+        });
+    ui.separator();
+    if s.scene == SceneStyle::MuTwin {
+        mu_effect_controls(ui, s);
+        ui.collapsing("Percussion", |ui| {
+            mu_percussion_controls(ui, &mut s.mu_percussion, 0)
+        });
+        return;
+    }
     ui.checkbox(&mut s.enabled, "Enable background note segments")
         .on_hover_text("Spawn moving pitch-class regions from dominant melodic tracks. Existing regions finish when disabled.");
     ui.small("Appearance updates live. Minimum, travel and fade durations apply to new notes.");
@@ -415,6 +448,200 @@ fn background_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
         0.01..=10.0,
         "",
     );
+}
+
+pub(crate) fn mu_effect_controls(ui: &mut egui::Ui, s: &mut BackgroundSettings) {
+    ui.checkbox(&mut s.section_themes, "Section themes");
+    if s.section_themes {
+        choice(
+            ui,
+            "Transition",
+            &mut s.mu_optics.transition,
+            &[
+                (MuTransition::LiquidBloom, "Liquid bloom"),
+                (MuTransition::Silk, "Aurora veil"),
+                (MuTransition::Star, "Star wipe"),
+                (MuTransition::ColorsOnly, "Color change only"),
+            ],
+        );
+        choice(
+            ui,
+            "Palette",
+            &mut s.mu_optics.palette_mix,
+            &[
+                (MuPaletteMix::ClearAccents, "Clear accents"),
+                (MuPaletteMix::InstrumentColors, "Instrument colors"),
+                (MuPaletteMix::FullPalette, "Full palette"),
+            ],
+        );
+    }
+    ui.collapsing("Light levels", |ui| {
+        ui.add(
+            egui::Slider::new(&mut s.mu_optics.backdrop, 0.0..=1.5)
+                .text("Backdrop")
+                .fixed_decimals(2),
+        );
+        ui.add(
+            egui::Slider::new(&mut s.mu_optics.accents, 0.25..=2.5)
+                .text("Notes & hits")
+                .fixed_decimals(2),
+        );
+    });
+    choice(
+        ui,
+        "Riff motion",
+        &mut s.riff_motion,
+        &[
+            (RiffMotion::HorizontalSteps, "Horizontal steps"),
+            (RiffMotion::FollowPhrase, "Follow the phrase"),
+            (RiffMotion::Spiral, "Spiral inward"),
+            (RiffMotion::SpiralJet, "Spiral jet"),
+            (RiffMotion::PatternStream, "Pattern stream"),
+            (RiffMotion::PitchSteps, "Vertical pitch steps"),
+            (RiffMotion::Steps, "Fly down in steps"),
+            (RiffMotion::FlyThrough, "Fly toward camera"),
+        ],
+    );
+    choice(
+        ui,
+        "Chords",
+        &mut s.chord_display,
+        &[
+            (ChordDisplay::Hidden, "Hidden"),
+            (ChordDisplay::ChangePulse, "Pulse on changes"),
+            (ChordDisplay::BackgroundTint, "Background tint"),
+            (ChordDisplay::SingleLight, "One moving light"),
+            (ChordDisplay::IndividualNotes, "Individual notes"),
+        ],
+    );
+    ui.checkbox(&mut s.anticipate_drops, "Anticipate drops")
+        .on_hover_text("Draw inward before a marked drop or a detected bass return.");
+    egui::ComboBox::from_label("Held notes")
+        .selected_text(match s.held_light {
+            HeldLight::Classic => "Classic",
+            HeldLight::Halos => "Breathing halos",
+            HeldLight::Satellites => "Orbiting sparks",
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.held_light, HeldLight::Classic, "Classic");
+            ui.selectable_value(&mut s.held_light, HeldLight::Halos, "Breathing halos");
+            ui.selectable_value(&mut s.held_light, HeldLight::Satellites, "Orbiting sparks");
+        });
+}
+
+pub(crate) fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: &mut T,
+    options: &[(T, &str)],
+) {
+    let text = options
+        .iter()
+        .find(|(key, _)| key == selected)
+        .map_or("", |(_, name)| *name);
+    egui::ComboBox::from_label(label)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            for &(key, name) in options {
+                ui.selectable_value(selected, key, name);
+            }
+        });
+}
+
+pub(crate) fn mu_percussion_controls(
+    ui: &mut egui::Ui,
+    settings: &mut MuPercussionSettings,
+    active_keys: u128,
+) {
+    use MuPercussionLayout::*;
+    const PLACEMENTS: &[(MuPercussionLayout, &str)] = &[
+        (EdgePulse, "Border pulse"),
+        (FollowLights, "Follow the notes"),
+        (Corners, "Corner relay"),
+        (OrbitNotes, "Orbit the notes"),
+        (Orbit, "Border orbit"),
+        (Bands, "Border bands"),
+        (Lantern, "Lantern"),
+        (Sparks, "Sparks"),
+        (Compass, "Compass"),
+        (Off, "Off"),
+    ];
+    choice(
+        ui,
+        "Hit shape",
+        &mut settings.surface,
+        &[
+            (DrumSurface::Liquid, "Liquid"),
+            (DrumSurface::Graphic, "Graphic"),
+        ],
+    );
+    choice(ui, "Default placement", &mut settings.layout, PLACEMENTS);
+    ui.separator();
+    let id = ui.make_persistent_id("percussion target");
+    let mut target = ui
+        .data(|data| data.get_temp::<DrumTarget>(id))
+        .unwrap_or(DrumTarget::Kick);
+    egui::ComboBox::from_label("Instrument")
+        .selected_text(target.label())
+        .show_ui(ui, |ui| {
+            for family in DrumTarget::FAMILIES {
+                ui.selectable_value(&mut target, family, family.label());
+            }
+            ui.separator();
+            ui.weak(if active_keys == 0 {
+                "MIDI keys"
+            } else {
+                "Keys in this preview"
+            });
+            for key in 0..128 {
+                let sound = DrumTarget::Midi(key);
+                if (active_keys == 0 && (35..=82).contains(&key))
+                    || active_keys & (1u128 << key) != 0
+                    || settings.instruments.iter().any(|r| r.target == sound)
+                {
+                    ui.selectable_value(&mut target, sound, sound.label());
+                }
+            }
+        });
+    ui.data_mut(|data| data.insert_temp(id, target));
+    let original = settings.rule(target);
+    let mut rule = original;
+    let inherit = if matches!(target, DrumTarget::Midi(_)) {
+        "Use family placement"
+    } else {
+        "Use default placement"
+    };
+    let place = PLACEMENTS
+        .iter()
+        .find(|(layout, _)| Some(*layout) == rule.placement)
+        .map_or(inherit, |(_, name)| *name);
+    egui::ComboBox::from_label("Placement")
+        .selected_text(place)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut rule.placement, None, inherit);
+            for &(layout, name) in PLACEMENTS {
+                ui.selectable_value(&mut rule.placement, Some(layout), name);
+            }
+        });
+    ui.add(
+        egui::Slider::new(&mut rule.level, 0.0..=2.5)
+            .text("Hit level")
+            .fixed_decimals(2),
+    );
+    if original != rule {
+        settings.set_rule(rule);
+    }
+    ui.collapsing("Percussion mix", |ui| {
+        number(ui, "Brightness", &mut settings.brightness, 0.0..=2.5, "×");
+        number(ui, "Size", &mut settings.size, 0.25..=2.5, "×");
+        ui.add(
+            egui::Slider::new(&mut settings.section_response, 0.0..=1.0).text("Section response"),
+        );
+        number(ui, "Kick", &mut settings.kick, 0.0..=2.5, "×");
+        number(ui, "Snare / clap", &mut settings.snare, 0.0..=2.5, "×");
+        number(ui, "Hi-hats", &mut settings.hats, 0.0..=2.5, "×");
+        number(ui, "Other percussion", &mut settings.other, 0.0..=2.5, "×");
+    });
 }
 
 fn shapes_controls(ui: &mut egui::Ui, s: &mut ShapeSettings) {
@@ -932,6 +1159,14 @@ enum TransportAction {
     Seek(f64),
 }
 
+pub(crate) fn transport(ui: &mut egui::Ui, player: &mut MusicPlayer) {
+    match transport_controls(ui, player.progress()) {
+        Some(TransportAction::TogglePause) => player.toggle_pause(),
+        Some(TransportAction::Seek(seconds)) => player.seek_to(seconds),
+        None => {}
+    }
+}
+
 fn transport_controls(
     ui: &mut egui::Ui,
     progress: Option<PlaybackProgress>,
@@ -1062,6 +1297,7 @@ impl VisualSettings {
     }
 }
 
+#[cfg(test)]
 fn show_settings_with_capabilities(
     context: &egui::Context,
     panel: &mut SettingsPanel,
@@ -1078,96 +1314,103 @@ fn show_settings_with_capabilities(
         .default_height(520.0)
         .min_size(egui::vec2(480.0, 300.0))
         .show(context, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for category in SettingsCategory::ALL {
-                    ui.selectable_value(&mut panel.category, category, category.label());
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt(panel.category)
-                .max_height((ui.available_height() - 80.0).max(120.0))
-                .show(ui, |ui| match panel.category {
-                    SettingsCategory::General => {
-                        action = transport_controls(ui, progress);
-                        ui.separator();
-                        ui.add(
-                            egui::Slider::new(&mut settings.playback_speed, 0.25..=2.0)
-                                .text("Playback speed")
-                                .suffix("×")
-                                .fixed_decimals(2)
-                                .step_by(0.01),
-                        );
-                        ui.small("Applies live. Speed and pitch change together; 1.00× is normal.");
-                        ui.separator();
-                        ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
-                        ui.small("Applies to the next song loaded. Press Space to play or pause.");
-                        ui.separator();
-                        number(
-                            ui,
-                            "Shared clock correction scale",
-                            &mut settings.clock_correction_seconds,
-                            0.001..=10.0,
-                            " s",
-                        );
-                        number(
-                            ui,
-                            "Direct catch-up frame threshold",
-                            &mut settings.smoothing_frame_limit,
-                            0.001..=10.0,
-                            " s",
-                        );
-                    }
-                    SettingsCategory::Background => {
-                        background_controls(ui, &mut settings.background)
-                    }
-                    SettingsCategory::Shapes => {
-                        shape_stroke_controls(ui, settings);
-                        ui.separator();
-                        shapes_controls(ui, &mut settings.shapes);
-                    }
-                    SettingsCategory::Dancer => {
-                        number(
-                            ui,
-                            "Outline stroke width",
-                            &mut settings.dancer_stroke_width,
-                            0.5..=20.0,
-                            " px",
-                        );
-                        dancer_controls(ui, &mut settings.dancer);
-                    }
-                    SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
-                    SettingsCategory::Transitions => {
-                        transitions_controls(ui, &mut settings.transitions)
-                    }
-                    SettingsCategory::Rendering => {
-                        ui.add(
-                            egui::Slider::new(&mut settings.bloom_amount, 0.0..=1.0)
-                                .text("Bloom amount")
-                                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
-                        );
-                        rendering_controls(ui, &mut settings.rendering, capabilities);
-                    }
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Reset category").clicked() {
-                    settings.reset_category(panel.category);
-                }
-                if ui.button("Reset all settings").clicked() {
-                    *settings = VisualSettings::default();
-                }
-                if ui
-                    .add_enabled(!file.is_saving(), egui::Button::new("Save settings"))
-                    .on_hover_text(file.save_tooltip())
-                    .clicked()
-                {
-                    file.save(settings.clone());
-                }
-            });
-            file.show_status(ui);
+            if panel.category == SettingsCategory::General {
+                action = transport_controls(ui, progress);
+            }
+            settings_contents(ui, &mut panel.category, settings, capabilities, file);
         });
     action
+}
+
+fn settings_contents(
+    ui: &mut egui::Ui,
+    category: &mut SettingsCategory,
+    settings: &mut VisualSettings,
+    capabilities: &RenderingCapabilities,
+    file: &mut SettingsFile,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for option in SettingsCategory::ALL {
+            ui.selectable_value(category, option, option.label());
+        }
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt(*category)
+        .max_height((ui.available_height() - 80.0).max(120.0))
+        .show(ui, |ui| match *category {
+            SettingsCategory::General => {
+                ui.add(
+                    egui::Slider::new(&mut settings.playback_speed, 0.25..=2.0)
+                        .text("Playback speed")
+                        .suffix("×")
+                        .fixed_decimals(2)
+                        .step_by(0.01),
+                );
+                ui.small("Applies live. Speed and pitch change together; 1.00× is normal.");
+                ui.separator();
+                ui.checkbox(&mut settings.start_songs_paused, "Start songs paused");
+                ui.small("Applies to the next song loaded. Press Space to play or pause.");
+                ui.separator();
+                number(
+                    ui,
+                    "Shared clock correction scale",
+                    &mut settings.clock_correction_seconds,
+                    0.001..=10.0,
+                    " s",
+                );
+                number(
+                    ui,
+                    "Direct catch-up frame threshold",
+                    &mut settings.smoothing_frame_limit,
+                    0.001..=10.0,
+                    " s",
+                );
+            }
+            SettingsCategory::Background => background_controls(ui, &mut settings.background),
+            SettingsCategory::Shapes => {
+                shape_stroke_controls(ui, settings);
+                ui.separator();
+                shapes_controls(ui, &mut settings.shapes);
+            }
+            SettingsCategory::Dancer => {
+                number(
+                    ui,
+                    "Outline stroke width",
+                    &mut settings.dancer_stroke_width,
+                    0.5..=20.0,
+                    " px",
+                );
+                dancer_controls(ui, &mut settings.dancer);
+            }
+            SettingsCategory::Palettes => palettes_controls(ui, &mut settings.palettes),
+            SettingsCategory::Transitions => transitions_controls(ui, &mut settings.transitions),
+            SettingsCategory::Rendering => {
+                ui.add(
+                    egui::Slider::new(&mut settings.bloom_amount, 0.0..=1.0)
+                        .text("Bloom amount")
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                );
+                rendering_controls(ui, &mut settings.rendering, capabilities);
+            }
+        });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Reset category").clicked() {
+            settings.reset_category(*category);
+        }
+        if ui.button("Reset all settings").clicked() {
+            *settings = VisualSettings::default();
+        }
+        if ui
+            .add_enabled(!file.is_saving(), egui::Button::new("Save settings"))
+            .on_hover_text(file.save_tooltip())
+            .clicked()
+        {
+            file.save(settings.clone());
+        }
+    });
+    file.show_status(ui);
 }
 
 #[cfg(test)]
@@ -1638,7 +1881,7 @@ mod tests {
             "Edge brightness boost",
             "Edge brightness coverage",
         ] {
-            let before = settings.background;
+            let before = settings.background.clone();
             let output = frame(&ctx, &mut panel, &mut settings, vec![]);
             let pos = output
                 .shapes

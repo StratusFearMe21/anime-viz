@@ -20,7 +20,10 @@ use bevy::{
 };
 use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 
-use crate::settings::{RenderingCapabilities, RenderingSettings, VisualSettings};
+use crate::{
+    mu_twin::MU_TWIN_LAYER,
+    settings::{RenderingCapabilities, RenderingSettings, SceneStyle, VisualSettings},
+};
 use bevy::{
     core_pipeline::core_2d::CORE_2D_DEPTH_FORMAT, render::renderer::RenderAdapter,
     winit::WinitSettings,
@@ -32,7 +35,7 @@ impl Plugin for SceneBloomPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RenderingCapabilities>()
             .add_systems(Startup, (detect_capabilities, setup_camera).chain())
-            .add_systems(Update, apply_bloom_amount);
+            .add_systems(Update, (apply_bloom_amount, apply_scene_layers));
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             // Without Bevy UI, egui only orders itself after the main pass.
@@ -156,10 +159,29 @@ fn setup_camera(
             },
             ..default()
         },
-        RenderLayers::from_layers(&[0, 1, 2, 3]),
+        scene_layers(settings.background.scene),
         bloom(settings.bloom_amount, &settings.rendering),
         PrimaryEguiContext,
     ));
+}
+
+fn scene_layers(scene: SceneStyle) -> RenderLayers {
+    match scene {
+        SceneStyle::Standard => RenderLayers::from_layers(&[0, 1, 2, 3]),
+        SceneStyle::MuTwin => RenderLayers::layer(MU_TWIN_LAYER),
+    }
+}
+
+fn apply_scene_layers(
+    settings: Res<VisualSettings>,
+    mut cameras: Query<&mut RenderLayers, With<SceneCamera>>,
+) {
+    if settings.is_changed() {
+        let layers = scene_layers(settings.background.scene);
+        for mut camera_layers in &mut cameras {
+            camera_layers.set_if_neq(layers.clone());
+        }
+    }
 }
 
 fn apply_bloom_amount(
@@ -168,10 +190,11 @@ fn apply_bloom_amount(
     mut clear_color: Option<ResMut<ClearColor>>,
     mut winit: Option<ResMut<WinitSettings>>,
     capabilities: Option<Res<RenderingCapabilities>>,
-    mut previous: Local<Option<(RenderingSettings, f32)>>,
+    mut previous: Local<Option<(RenderingSettings, f32, SceneStyle)>>,
 ) {
     let render = settings.rendering;
-    let next = (render, settings.bloom_amount);
+    let scene = settings.background.scene;
+    let next = (render, settings.bloom_amount, scene);
     if *previous == Some(next) {
         return;
     }
@@ -190,11 +213,11 @@ fn apply_bloom_amount(
         *camera_bloom = bloom(settings.bloom_amount, &render);
     }
     if let Some(clear_color) = &mut clear_color {
-        clear_color.0 = Color::srgb_u8(
-            render.background_color[0],
-            render.background_color[1],
-            render.background_color[2],
-        );
+        let [r, g, b] = render.background_color;
+        clear_color.0 = match scene {
+            SceneStyle::Standard => Color::srgb_u8(r, g, b),
+            SceneStyle::MuTwin => Color::BLACK,
+        };
     }
     if let Some(winit) = &mut winit {
         winit.focused_mode = render.focused_updates.mode(render.reactive_interval_ms);
@@ -207,6 +230,32 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::post_process::bloom::BloomCompositeMode;
+
+    #[test]
+    fn mu_twin_switches_the_existing_scene_camera_live() {
+        let mut app = App::new();
+        app.init_resource::<VisualSettings>()
+            .init_resource::<EguiGlobalSettings>()
+            .add_systems(Update, apply_scene_layers);
+        app.world_mut().run_system_once(setup_camera).unwrap();
+        let world = app.world_mut();
+        let mut camera = world.query_filtered::<Entity, With<SceneCamera>>();
+        let entity = camera.single(world).unwrap();
+
+        for style in [SceneStyle::MuTwin, SceneStyle::Standard] {
+            app.world_mut()
+                .resource_mut::<VisualSettings>()
+                .background
+                .scene = style;
+            app.update();
+            let world = app.world();
+            assert_eq!(camera.single(world).unwrap(), entity);
+            assert_eq!(
+                world.get::<RenderLayers>(entity).unwrap(),
+                &scene_layers(style)
+            );
+        }
+    }
 
     #[test]
     fn rendering_settings_update_the_scene_camera_and_keep_bloom_zero_dark() {

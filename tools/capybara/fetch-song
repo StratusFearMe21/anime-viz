@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 || $1 == --help || $1 == -h ]]; then
+    printf 'Usage: tools/capybara/fetch-song <saved title | song ID | relative music path>\n'
+    [[ $# == 1 ]]
+    exit
+fi
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+songs="$root/songs"
+mkdir -p "$songs"
+staging=$(mktemp -d "$songs/.capybara.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+connection=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes)
+selection=$(printf '%s' "$1" | base64 | tr -d '\r\n')
+ssh "${connection[@]}" capy-wsl \
+    "song=\$(printf '%s' '$selection' | base64 -d); exec \"\$HOME/.local/bin/oscili-process\" \"\$song\"" |
+    tee "$staging/job.log"
+
+folder=$(sed -n 's/^OSCILI_EXPORT=//p' "$staging/job.log")
+if [[ ! $folder =~ ^[^/]+-[0-9a-f]{12}$ ]]; then
+    printf 'Capybara returned no valid Oscili export.\n' >&2
+    exit 1
+fi
+name=${folder%-*}
+if [[ ! -d "$songs/$folder" ]]; then
+    scp "${connection[@]}" -r "capy-wsl:/mnt/c/Gab/runtime/oscili/library/$folder" "$staging/"
+    test -s "$staging/$folder/$name.flac"
+    test -s "$staging/$folder/$name.mid"
+    mv -n -- "$staging/$folder" "$songs/"
+fi
+test -s "$songs/$folder/$name.flac"
+test -s "$songs/$folder/$name.mid"
+printf 'Open in Oscili with File → Play…\n%s\n' "$songs/$folder/$name.flac"

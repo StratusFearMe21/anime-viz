@@ -104,8 +104,146 @@ settings_type! {
 }
 
 settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum SceneStyle {
+        Standard,
+        MuTwin,
+    }
+}
+
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum RiffMotion { Steps, HorizontalSteps, FollowPhrase, PitchSteps, Spiral, FlyThrough, SpiralJet, PatternStream }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ChordDisplay { Hidden, ChangePulse, BackgroundTint, SingleLight, IndividualNotes }
+}
+
+// Older saved settings used a boolean switch for the two foreground treatments.
+fn read_chord_display<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<ChordDisplay, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting {
+        Display(ChordDisplay),
+        GroupChords(bool),
+    }
+    Ok(match Setting::deserialize(input)? {
+        Setting::Display(mode) => mode,
+        Setting::GroupChords(true) => ChordDisplay::SingleLight,
+        Setting::GroupChords(false) => ChordDisplay::IndividualNotes,
+    })
+}
+
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum DrumSurface { Liquid, Graphic }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum MixStrategy { Balanced, Adaptive, RiffFocus, Agreement, PitchChanges, VocalContour, HarmonicRescue, AllEvents, Deduplicate }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SmartMixSettings {
+        pub sources: [bool; 5],
+        pub strategy: MixStrategy,
+        pub match_instruments: bool,
+    }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum HeldLight { Classic, Halos, Satellites }
+}
+
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum MuPercussionLayout {
+        EdgePulse,
+        Corners,
+        OrbitNotes,
+        Off,
+        FollowLights,
+        Orbit,
+        Bands,
+        Lantern,
+        Sparks,
+        Compass,
+    }
+}
+
+settings_type! {
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum DrumTarget {
+        #[default] Kick, Snare, Clap, ClosedHat, OpenHat, Tom, Crash, Ride, Stick, Shaker, Hand, Other, Midi(u8),
+    }
+}
+settings_type! {
     #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    pub struct DrumRule {
+        pub target: DrumTarget,
+        pub placement: Option<MuPercussionLayout>,
+        pub level: f32,
+    }
+}
+impl Default for DrumRule {
+    fn default() -> Self {
+        Self {
+            target: DrumTarget::Kick,
+            placement: None,
+            level: 1.,
+        }
+    }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum MuTransition { LiquidBloom, Silk, Star, ColorsOnly }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum MuPaletteMix { ClearAccents, InstrumentColors, FullPalette }
+}
+settings_type! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    pub struct MuOptics {
+        pub transition: MuTransition,
+        pub palette_mix: MuPaletteMix,
+        pub backdrop: f32,
+        pub accents: f32,
+    }
+}
+
+settings_type! {
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct MuPercussionSettings {
+        pub surface: DrumSurface,
+        pub layout: MuPercussionLayout,
+        pub instruments: std::borrow::Cow<'static, [DrumRule]>,
+        pub brightness: f32,
+        pub size: f32,
+        pub section_response: f32,
+        pub kick: f32,
+        pub snare: f32,
+        pub hats: f32,
+        pub other: f32,
+    }
+}
+
+settings_type! {
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct BackgroundSettings {
+        pub scene: SceneStyle,
+        pub riff_motion: RiffMotion,
+        #[serde(alias = "group_chords", deserialize_with = "read_chord_display")]
+        pub chord_display: ChordDisplay,
+        pub anticipate_drops: bool,
+        pub smart_mix: SmartMixSettings,
+        pub section_themes: bool,
+        pub mu_optics: MuOptics,
+        pub held_light: HeldLight,
+        pub mu_percussion: MuPercussionSettings,
         pub enabled: bool,
         pub lightness: f32,
         /// Oklab lightness percentage points added per additional overlapping note.
@@ -275,6 +413,34 @@ pub(super) fn validate(settings: &VisualSettings) -> Result<(), String> {
             "Redraw interval, star points or circle resolution is outside its settings range"
                 .into(),
         );
+    }
+    let optics = settings.background.mu_optics;
+    if !(0.0..=1.5).contains(&optics.backdrop) || !(0.25..=2.5).contains(&optics.accents) {
+        return Err("Mu twin backdrop or accent brightness is outside its range".into());
+    }
+    let percussion = &settings.background.mu_percussion;
+    let mut targets = std::collections::HashSet::new();
+    for rule in percussion.instruments.iter() {
+        if !targets.insert(rule.target)
+            || matches!(rule.target, DrumTarget::Midi(128..))
+            || !(0.0..=2.5).contains(&rule.level)
+        {
+            return Err("Invalid or duplicate Mu twin percussion instrument setting".into());
+        }
+    }
+    if ![
+        percussion.brightness,
+        percussion.kick,
+        percussion.snare,
+        percussion.hats,
+        percussion.other,
+    ]
+    .into_iter()
+    .all(|gain| (0.0..=2.5).contains(&gain))
+        || !(0.25..=2.5).contains(&percussion.size)
+        || !(0.0..=1.0).contains(&percussion.section_response)
+    {
+        return Err("Mu twin percussion settings are outside their ranges".into());
     }
     Ok(())
 }

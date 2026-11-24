@@ -1226,7 +1226,7 @@ mod tests {
         let style = BackgroundSettings {
             overlap_lightness: uniform.boosts.x * 100.0,
             edge_lightness: uniform.boosts.y * 100.0,
-            ..settings.background
+            ..settings.background.clone()
         };
         let bands = edge_bands(layout.across, uniform.layout.z);
         let mut tiles = Vec::new();
@@ -2724,6 +2724,8 @@ mod tests {
                     },
                 )
                 .add_systems(PreUpdate, drive)
+                .init_resource::<crate::studio_ui::Sidebar>()
+                .init_resource::<crate::mu_twin::comparison::Studio>()
                 .add_systems(
                     bevy_egui::EguiPrimaryContextPass,
                     crate::toolbar
